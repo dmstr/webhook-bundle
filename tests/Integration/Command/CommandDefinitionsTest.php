@@ -1,0 +1,71 @@
+<?php
+
+// file generated with AI assistance: Claude Code - 2026-11-30 21:46:11 UTC
+
+declare(strict_types=1);
+
+namespace Dmstr\Webhook\Tests\Integration\Command;
+
+use Symfony\Bundle\FrameworkBundle\Console\Application;
+use Symfony\Bundle\FrameworkBundle\Test\KernelTestCase;
+
+/**
+ * Kernel, no database: every `webhook:*` command built through the
+ * kernel's console application, with its definition merged with the
+ * application's global options (`--env`/`-e`, `--help`/`-h`, …). A
+ * colliding option name or shortcut fails here as it fails at run time
+ * ("An option with shortcut "e" already exists."), which a command tested
+ * in isolation never shows.
+ */
+final class CommandDefinitionsTest extends KernelTestCase
+{
+    private const array COMMANDS = [
+        'webhook:deliver',
+        'webhook:endpoint:create',
+        'webhook:endpoint:delete',
+        'webhook:endpoint:list',
+        'webhook:endpoint:show',
+        'webhook:endpoint:update',
+        'webhook:event:list',
+        'webhook:event:show',
+    ];
+
+    public function testEveryWebhookCommandMergesWithTheApplicationDefinition(): void
+    {
+        $application = new Application(self::bootKernel());
+        $global = $application->getDefinition();
+        // The guard is only meaningful while the kernel application has -e.
+        self::assertSame('env', $global->getOptionForShortcut('e')->getName());
+
+        $names = array_keys($application->all('webhook'));
+        sort($names);
+        self::assertSame(self::COMMANDS, $names);
+
+        foreach (self::COMMANDS as $name) {
+            $command = $application->find($name);
+            $command->mergeApplicationDefinition();
+            $definition = $command->getDefinition();
+            foreach ($global->getOptions() as $option) {
+                self::assertTrue($definition->hasOption($option->getName()), $name.' lacks --'.$option->getName());
+            }
+            foreach ($definition->getOptions() as $option) {
+                $shortcut = $option->getShortcut();
+                if (null === $shortcut || $global->hasOption($option->getName())) {
+                    continue;
+                }
+                foreach (explode('|', $shortcut) as $letter) {
+                    self::assertFalse($global->hasShortcut($letter), \sprintf('%s: -%s of --%s collides with a global option.', $name, $letter, $option->getName()));
+                }
+            }
+        }
+    }
+
+    public function testEndpointOptionOfTheEventListIsLongOnly(): void
+    {
+        $command = new Application(self::bootKernel())->find('webhook:event:list');
+        $command->mergeApplicationDefinition();
+
+        self::assertNull($command->getDefinition()->getOption('endpoint')->getShortcut());
+        self::assertSame('env', $command->getDefinition()->getOptionForShortcut('e')->getName());
+    }
+}

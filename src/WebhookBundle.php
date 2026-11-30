@@ -1,0 +1,171 @@
+<?php
+
+// file generated with AI assistance: Claude Code - 2026-11-27 21:41:27 UTC
+
+declare(strict_types=1);
+
+namespace Dmstr\Webhook;
+
+use Dmstr\Webhook\Adapter\AsWebhookAdapter;
+use Dmstr\Webhook\DependencyInjection\Compiler\RemoveDisabledAdaptersPass;
+use Dmstr\Webhook\Intake\DeliveryHandlerInterface;
+use Symfony\Component\Config\Definition\Configurator\DefinitionConfigurator;
+use Symfony\Component\DependencyInjection\ChildDefinition;
+use Symfony\Component\DependencyInjection\Compiler\PassConfig;
+use Symfony\Component\DependencyInjection\ContainerBuilder;
+use Symfony\Component\DependencyInjection\Loader\Configurator\ContainerConfigurator;
+use Symfony\Component\HttpKernel\Bundle\AbstractBundle;
+
+/**
+ * Incoming webhooks: one {@see Entity\WebhookEndpoint} per URL slug and
+ * source, and one {@see Entity\WebhookEvent} per accepted delivery.
+ *
+ * The bundle provides
+ *  - the endpoint entity with its audited admin CRUD
+ *    (`/api/admin/webhook_endpoints`, permission `webhook:endpoint:manage`),
+ *    the secret encrypted with {@see \Dmstr\ApiPlatformUtils\Service\CredentialEncryption}
+ *    and masked in every response ({@see Secret\WebhookEndpointSecrets});
+ *  - the event entity with its read-only admin list
+ *    (`/api/admin/webhook_events`, permission `webhook:event:read`), the
+ *    payload excluded from every serialization group;
+ *  - the migrations of both tables (namespace `Dmstr\Webhook\Migrations`);
+ *  - the permissions of {@see Security\WebhookPermissions}, announced at the
+ *    container tag `za7_core.permission`;
+ *  - the log channel `webhook` (when MonologBundle is registered);
+ *  - the adapter switch: services marked with {@see Adapter\AsWebhookAdapter}
+ *    are tagged `dmstr_webhook.adapter` and removed from the container
+ *    when their source is not enabled ({@see RemoveDisabledAdaptersPass});
+ *  - the intake `POST /webhook/{slug}/{secret?}` (route `dmstr_webhook_intake`,
+ *    config/routes.yaml; {@see Intake\WebhookIntake}) and its console twin
+ *    `webhook:deliver`, with the adapters `passthrough` (header token),
+ *    `passthrough_path` (secret path segment) and `standard_webhooks`
+ *    (signature), and the hand-off seam {@see DeliveryHandlerInterface}
+ *    (tag `dmstr_webhook.delivery_handler`, no implementation shipped);
+ *  - a Monolog processor that masks the secret path segment and secret
+ *    header values in every log record ({@see Log\WebhookSecretRedactionProcessor}).
+ *
+ * Configuration (`dmstr_webhook`), published as container parameters:
+ *  - `adapters`: map source => enabled flag; `passthrough` is enabled
+ *    unless set to false, every other source is disabled unless set to
+ *    true. Parameters `dmstr_webhook.adapters` (the full map) and
+ *    `dmstr_webhook.enabled_adapters` (list of enabled source names).
+ *  - `body_cap`: default maximum request body in bytes for endpoints without
+ *    their own cap, at most 1 MiB (1048576), the cap of the reverse proxy.
+ *    Parameter `dmstr_webhook.body_cap`.
+ *  - `rate_limit`: default deliveries per minute and endpoint for endpoints
+ *    without their own limit. Parameter `dmstr_webhook.rate_limit`.
+ */
+final class WebhookBundle extends AbstractBundle
+{
+    public const string ADAPTER_TAG = 'dmstr_webhook.adapter';
+    /** Tag of the {@see DeliveryHandlerInterface} services (autoconfigured). */
+    public const string DELIVERY_HANDLER_TAG = 'dmstr_webhook.delivery_handler';
+    public const string LOG_CHANNEL = 'webhook';
+    /** Source that is enabled unless the configuration switches it off. */
+    public const string DEFAULT_ADAPTER = 'passthrough';
+    /** Hard upper bound of every body cap: the request body limit of the reverse proxy. */
+    public const int MAX_BODY_CAP = 1048576;
+    public const int DEFAULT_RATE_LIMIT = 60;
+
+    protected string $extensionAlias = 'dmstr_webhook';
+
+    public function configure(DefinitionConfigurator $definition): void
+    {
+        $definition->rootNode()
+            ->children()
+                ->arrayNode('adapters')
+                    ->info('Enabled flag per source adapter, e.g. {passthrough: true, gitlab: true}. "passthrough" is on unless set to false; every other source is off unless set to true. A disabled adapter registers no service.')
+                    ->useAttributeAsKey('source')
+                    ->booleanPrototype()->end()
+                    ->defaultValue([])
+                ->end()
+                ->integerNode('body_cap')
+                    ->info('Default maximum request body in bytes for endpoints without their own cap; at most 1048576 (1 MiB), the limit of the reverse proxy.')
+                    ->min(1)
+                    ->max(self::MAX_BODY_CAP)
+                    ->defaultValue(self::MAX_BODY_CAP)
+                ->end()
+                ->integerNode('rate_limit')
+                    ->info('Default number of deliveries per minute and endpoint for endpoints without their own limit.')
+                    ->min(1)
+                    ->defaultValue(self::DEFAULT_RATE_LIMIT)
+                ->end()
+            ->end();
+    }
+
+    public function prependExtension(ContainerConfigurator $container, ContainerBuilder $builder): void
+    {
+        $builder->prependExtensionConfig('doctrine', [
+            'orm' => [
+                'mappings' => [
+                    'DmstrWebhook' => [
+                        'type' => 'attribute',
+                        'is_bundle' => false,
+                        'dir' => __DIR__.'/Entity',
+                        'prefix' => 'Dmstr\\Webhook\\Entity',
+                        'alias' => 'DmstrWebhook',
+                    ],
+                ],
+            ],
+        ]);
+
+        $builder->prependExtensionConfig('api_platform', [
+            'mapping' => [
+                'paths' => [__DIR__.'/Entity'],
+            ],
+        ]);
+
+        $builder->prependExtensionConfig('doctrine_migrations', [
+            'migrations_paths' => [
+                'Dmstr\\Webhook\\Migrations' => __DIR__.'/../migrations',
+            ],
+        ]);
+
+        // Dedicated log channel; services receive it as `LoggerInterface
+        // $webhookLogger` (named autowiring alias of MonologBundle) or with
+        // #[WithMonologChannel('webhook')].
+        if ($builder->hasExtension('monolog')) {
+            $builder->prependExtensionConfig('monolog', [
+                'channels' => [self::LOG_CHANNEL],
+            ]);
+        }
+    }
+
+    /**
+     * @param array{adapters: array<string, bool>, body_cap: int, rate_limit: int} $config
+     */
+    public function loadExtension(array $config, ContainerConfigurator $container, ContainerBuilder $builder): void
+    {
+        $adapters = $config['adapters'] + [self::DEFAULT_ADAPTER => true];
+        ksort($adapters);
+
+        $container->parameters()
+            ->set('dmstr_webhook.adapters', $adapters)
+            ->set('dmstr_webhook.enabled_adapters', array_keys(array_filter($adapters)))
+            ->set('dmstr_webhook.body_cap', $config['body_cap'])
+            ->set('dmstr_webhook.rate_limit', $config['rate_limit']);
+
+        $builder->registerAttributeForAutoconfiguration(
+            AsWebhookAdapter::class,
+            static function (ChildDefinition $definition, AsWebhookAdapter $attribute): void {
+                $definition->addTag(self::ADAPTER_TAG, ['source' => $attribute->source]);
+            },
+        );
+
+        $builder->registerForAutoconfiguration(DeliveryHandlerInterface::class)
+            ->addTag(self::DELIVERY_HANDLER_TAG);
+
+        $container->import(__DIR__.'/../config/services.yaml');
+    }
+
+    public function build(ContainerBuilder $container): void
+    {
+        parent::build($container);
+
+        // After the attribute autoconfiguration (priority 100), before the
+        // tagged iterators and locators are resolved (optimization passes).
+        $container->addCompilerPass(new RemoveDisabledAdaptersPass(), PassConfig::TYPE_BEFORE_OPTIMIZATION, 0);
+    }
+}
+
+// - revised 2026-11-27 (intake: delivery handler tag, class doc)

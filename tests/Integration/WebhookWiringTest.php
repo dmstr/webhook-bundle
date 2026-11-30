@@ -1,0 +1,276 @@
+<?php
+
+// file generated with AI assistance: Claude Code - 2026-11-30 21:46:11 UTC
+
+declare(strict_types=1);
+
+namespace Dmstr\Webhook\Tests\Integration;
+
+use Dmstr\Webhook\Entity\WebhookEndpoint;
+use Dmstr\Webhook\Secret\WebhookEndpointSecrets;
+use Dmstr\Webhook\Security\WebhookPermissions;
+use Dmstr\Webhook\Tests\Kernel\TestKernel;
+use Dmstr\Webhook\Tests\Kernel\TestPermissionVoter;
+use Dmstr\Webhook\Tests\Kernel\TestRoles;
+use Dmstr\Webhook\Validator\EnabledSourceType;
+use Dmstr\Webhook\Validator\IpAllowlist;
+use Dmstr\Webhook\Validator\WebhookSecret;
+use Dmstr\Webhook\WebhookBundle;
+use PHPUnit\Framework\Attributes\DataProvider;
+use Symfony\Bundle\FrameworkBundle\Test\KernelTestCase;
+use Symfony\Component\Routing\RouterInterface;
+use Symfony\Component\Security\Core\Authentication\Token\Storage\TokenStorageInterface;
+use Symfony\Component\Security\Core\Authentication\Token\UsernamePasswordToken;
+use Symfony\Component\Security\Core\Authorization\AuthorizationCheckerInterface;
+use Symfony\Component\Security\Core\User\InMemoryUser;
+use Symfony\Component\Validator\ConstraintViolationListInterface;
+use Symfony\Component\Validator\Validator\ValidatorInterface;
+
+/**
+ * Wiring of dmstr/webhook-bundle in the test kernel, without database: the
+ * configuration parameters, the permissions (registered at the tag
+ * `za7_core.permission` and decided by the host's voter; the test kernel
+ * maps them to ROLE_WEBHOOK_ADMIN, which only ROLE_ADMIN reaches; without a
+ * voter they are denied), the admin routes, no route of FrameworkBundle's
+ * webhook controller, the log channel, the secret service, and the property
+ * validation of an endpoint (secret format, IP allowlist, body cap, source
+ * type).
+ */
+final class WebhookWiringTest extends KernelTestCase
+{
+    private const string SECRET = 'wiring-secret-0123456789abcdefghijklmnop';
+
+    public function testConfigurationParameters(): void
+    {
+        $container = self::getContainer();
+
+        // The test kernel also enables the path and Standard Webhooks
+        // adapters (TestKernel::ADAPTERS), so the intake tests can prove
+        // every verification strategy; the bundle default (passthrough
+        // only) is WebhookBundleConfigurationTest.
+        self::assertSame(TestKernel::ADAPTERS, $container->getParameter('dmstr_webhook.adapters'));
+        self::assertSame(['passthrough' => true, 'passthrough_path' => true, 'standard_webhooks' => true], $container->getParameter('dmstr_webhook.adapters'));
+        self::assertSame(['passthrough', 'passthrough_path', 'standard_webhooks'], $container->getParameter('dmstr_webhook.enabled_adapters'));
+        self::assertSame(WebhookBundle::MAX_BODY_CAP, $container->getParameter('dmstr_webhook.body_cap'));
+        self::assertSame(60, $container->getParameter('dmstr_webhook.rate_limit'));
+    }
+
+    public function testPermissionsAreRegisteredAtTheTag(): void
+    {
+        self::assertSame('za7_core.permission', TestKernel::PERMISSION_TAG);
+        self::assertSame(['webhook:endpoint:manage', 'webhook:route:manage', 'webhook:event:read'], WebhookPermissions::ALL);
+
+        $container = self::getContainer();
+        $registered = $container->getParameter(TestKernel::PERMISSIONS_REGISTERED_PARAMETER);
+        self::assertIsArray($registered);
+        foreach (WebhookPermissions::ALL as $permission) {
+            self::assertContains($permission, $registered);
+        }
+        self::assertSame(TestRoles::PERMISSIONS, $container->getParameter(TestKernel::PERMISSION_MAP_PARAMETER));
+        self::assertTrue($container->has(TestPermissionVoter::class));
+    }
+
+    /**
+     * @return iterable<string, array{list<string>, string, bool}>
+     */
+    public static function decisions(): iterable
+    {
+        foreach (WebhookPermissions::ALL as $permission) {
+            yield $permission.' no role' => [[], $permission, false];
+            yield $permission.' user' => [[TestRoles::USER], $permission, false];
+            yield $permission.' editor' => [[TestRoles::EDITOR], $permission, false];
+            yield $permission.' developer' => [[TestRoles::DEVELOPER], $permission, false];
+            yield $permission.' webhook admin' => [[TestRoles::WEBHOOK_ADMIN], $permission, true];
+            yield $permission.' admin' => [[TestRoles::ADMIN], $permission, true];
+        }
+    }
+
+    /**
+     * @param list<string> $roles
+     */
+    #[DataProvider('decisions')]
+    public function testDecision(array $roles, string $permission, bool $expected): void
+    {
+        $container = self::getContainer();
+        $container->get(TokenStorageInterface::class)->setToken(
+            new UsernamePasswordToken(new InMemoryUser('alice', null, $roles), 'api', $roles),
+        );
+
+        self::assertSame($expected, $container->get(AuthorizationCheckerInterface::class)->isGranted($permission));
+    }
+
+    /**
+     * Without a voter that knows the permission strings every voter
+     * abstains, so `is_granted()` denies them for everyone.
+     *
+     * @param list<string> $roles
+     */
+    #[DataProvider('decisions')]
+    public function testEverythingIsDeniedWithoutAVoter(array $roles, string $permission, bool $grantedWithVoter): void
+    {
+        unset($grantedWithVoter);
+        self::bootKernel(['environment' => TestKernel::ENV_NO_VOTER]);
+        $container = self::getContainer();
+        self::assertFalse($container->has(TestPermissionVoter::class));
+        $roles = [...$roles, TestRoles::ADMIN];
+        $container->get(TokenStorageInterface::class)->setToken(
+            new UsernamePasswordToken(new InMemoryUser('alice', null, $roles), 'api', $roles),
+        );
+
+        self::assertFalse($container->get(AuthorizationCheckerInterface::class)->isGranted($permission));
+    }
+
+    public function testAdminRoutesExistAndNoFrameworkWebhookRoute(): void
+    {
+        /** @var RouterInterface $router */
+        $router = self::getContainer()->get('router');
+        $routes = iterator_to_array($router->getRouteCollection());
+        $paths = array_map(static fn ($route): string => $route->getPath(), $routes);
+
+        self::assertContains('/api/admin/webhook_endpoints.{_format}', $paths);
+        self::assertContains('/api/admin/webhook_endpoints/{id}.{_format}', $paths);
+        self::assertContains('/api/admin/webhook_events.{_format}', $paths);
+        self::assertContains('/api/admin/webhook_events/{id}.{_format}', $paths);
+        foreach ($routes as $name => $route) {
+            self::assertNotSame('_webhook_controller', $name);
+            self::assertStringNotContainsString('WebhookController', (string) $route->getDefault('_controller'), $name);
+        }
+
+        // The event resource is read-only.
+        foreach ($routes as $name => $route) {
+            if (str_starts_with($route->getPath(), '/api/admin/webhook_events')) {
+                self::assertSame(['GET'], $route->getMethods(), $name);
+            }
+        }
+    }
+
+    public function testLogChannelIsRegistered(): void
+    {
+        self::assertTrue(self::getContainer()->has('monolog.logger.'.WebhookBundle::LOG_CHANNEL));
+    }
+
+    public function testSecretServiceIsWired(): void
+    {
+        $secrets = self::getContainer()->get(WebhookEndpointSecrets::class);
+        $endpoint = new WebhookEndpoint()->setSecret(self::SECRET);
+
+        $secrets->storeNewSecret($endpoint);
+
+        self::assertSame(self::SECRET, $secrets->secret($endpoint));
+    }
+
+    /**
+     * @return iterable<string, array{list<string>, list<string>}>
+     */
+    public static function allowlists(): iterable
+    {
+        yield 'empty' => [[], []];
+        yield 'ipv4 and ipv6 addresses and ranges' => [['192.0.2.10', '192.0.2.0/24', '2001:db8::1', '2001:db8::/32'], []];
+        yield 'invalid entries' => [['192.0.2.0/24', '192.0.2.0/33', 'gitlab.example.com', '2001:db8::/129'], ['ipAllowlist[1]', 'ipAllowlist[2]', 'ipAllowlist[3]']];
+    }
+
+    /**
+     * @param list<string> $entries
+     * @param list<string> $expectedPaths
+     */
+    #[DataProvider('allowlists')]
+    public function testIpAllowlistValidation(array $entries, array $expectedPaths): void
+    {
+        $violations = $this->validator()->validateProperty(new WebhookEndpoint()->setIpAllowlist($entries), 'ipAllowlist');
+
+        self::assertSame($expectedPaths, self::paths($violations));
+        foreach ($violations as $violation) {
+            self::assertSame(IpAllowlist::INVALID_ENTRY_ERROR, $violation->getCode());
+        }
+    }
+
+    /**
+     * @return iterable<string, array{int|null, bool}>
+     */
+    public static function bodyCaps(): iterable
+    {
+        yield 'null takes the default' => [null, true];
+        yield 'one byte' => [1, true];
+        yield 'one mebibyte' => [1048576, true];
+        yield 'above one mebibyte' => [1048577, false];
+        yield 'zero' => [0, false];
+    }
+
+    #[DataProvider('bodyCaps')]
+    public function testBodyCapValidation(?int $bodyCap, bool $valid): void
+    {
+        $violations = $this->validator()->validateProperty(new WebhookEndpoint()->setBodyCap($bodyCap), 'bodyCap');
+
+        self::assertSame($valid, 0 === $violations->count());
+    }
+
+    public function testSecretValidation(): void
+    {
+        $validator = $this->validator();
+
+        $missing = $validator->validateProperty(new WebhookEndpoint(), 'secret');
+        self::assertSame([WebhookSecret::REQUIRED_ERROR], self::codes($missing));
+
+        $masked = $validator->validateProperty(new WebhookEndpoint()->setSecret(WebhookEndpoint::MASK), 'secret');
+        self::assertSame([WebhookSecret::REQUIRED_ERROR], self::codes($masked));
+
+        $short = $validator->validateProperty(new WebhookEndpoint()->setSecret('too-short'), 'secret');
+        self::assertSame([WebhookSecret::FORMAT_ERROR], self::codes($short));
+        foreach ($short as $violation) {
+            self::assertStringNotContainsString('too-short', (string) $violation->getMessage());
+            self::assertNull($violation->getInvalidValue());
+        }
+
+        self::assertSame([], self::codes($validator->validateProperty(new WebhookEndpoint()->setSecret(self::SECRET), 'secret')));
+        self::assertSame([], self::codes($validator->validateProperty(new WebhookEndpoint()->setSecret('whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw'), 'secret')));
+
+        // A stored secret: omitting or masking keeps it, null is rejected.
+        $stored = new WebhookEndpoint()->setSecret(self::SECRET);
+        self::getContainer()->get(WebhookEndpointSecrets::class)->storeNewSecret($stored);
+        self::assertSame([], self::codes($validator->validateProperty($stored, 'secret')));
+        self::assertSame([], self::codes($validator->validateProperty($stored->setSecret(WebhookEndpoint::MASK), 'secret')));
+        self::assertSame([WebhookSecret::REMOVAL_ERROR], self::codes($validator->validateProperty($stored->setSecret(null), 'secret')));
+    }
+
+    public function testSourceTypeMustBeAnEnabledAdapter(): void
+    {
+        $validator = $this->validator();
+
+        self::assertSame([], self::codes($validator->validateProperty(new WebhookEndpoint()->setSourceType('passthrough'), 'sourceType')));
+        self::assertSame([EnabledSourceType::NOT_ENABLED_ERROR], self::codes($validator->validateProperty(new WebhookEndpoint()->setSourceType('gitlab'), 'sourceType')));
+    }
+
+    private function validator(): ValidatorInterface
+    {
+        /** @var ValidatorInterface $validator */
+        $validator = self::getContainer()->get(ValidatorInterface::class);
+
+        return $validator;
+    }
+
+    /**
+     * @return list<string>
+     */
+    private static function paths(ConstraintViolationListInterface $violations): array
+    {
+        $paths = [];
+        foreach ($violations as $violation) {
+            $paths[] = $violation->getPropertyPath();
+        }
+
+        return $paths;
+    }
+
+    /**
+     * @return list<string|null>
+     */
+    private static function codes(ConstraintViolationListInterface $violations): array
+    {
+        $codes = [];
+        foreach ($violations as $violation) {
+            $codes[] = $violation->getCode();
+        }
+
+        return $codes;
+    }
+}

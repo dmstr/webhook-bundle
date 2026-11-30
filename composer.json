@@ -1,0 +1,86 @@
+{
+    "name": "dmstr/webhook-bundle",
+    "description": "Symfony bundle for incoming webhooks: endpoints per source (slug, encrypted write-only secret, IP allowlist, limits) with an audited admin API for API Platform, an event trail aligned with CloudEvents, and source adapters on the RequestParser contract of symfony/webhook, enabled per source by bundle configuration.",
+    "type": "symfony-bundle",
+    "license": "MIT",
+    "keywords": [
+        "webhook",
+        "cloudevents",
+        "standard-webhooks",
+        "api-platform",
+        "symfony",
+        "bundle"
+    ],
+    "authors": [
+        {
+            "name": "diemeisterei GmbH",
+            "homepage": "https://diemeisterei.de"
+        }
+    ],
+    "require": {
+        "php": ">=8.5",
+        "api-platform/core": "^4.4.8",
+        "dmstr/api-configuration-bundle": "^0.7",
+        "dmstr/api-platform-utils-bundle": "^0.6",
+        "doctrine/dbal": "^3.8",
+        "doctrine/doctrine-bundle": "^2.14",
+        "doctrine/doctrine-migrations-bundle": "^3.4",
+        "doctrine/migrations": "^3.9",
+        "doctrine/orm": "^3.3",
+        "gedmo/doctrine-extensions": "^3.20",
+        "psr/clock": "^1.0",
+        "psr/container": "^1.1 || ^2.0",
+        "psr/log": "^1.0 || ^2.0 || ^3.0",
+        "symfony/config": "^7.4",
+        "symfony/console": "^7.4",
+        "symfony/dependency-injection": "^7.4",
+        "symfony/doctrine-bridge": "^7.4",
+        "symfony/event-dispatcher": "^7.4",
+        "symfony/framework-bundle": "^7.4",
+        "symfony/http-foundation": "^7.4",
+        "symfony/http-kernel": "^7.4",
+        "symfony/rate-limiter": "^7.4",
+        "symfony/remote-event": "^7.4",
+        "symfony/serializer": "^7.4",
+        "symfony/uid": "^7.4",
+        "symfony/validator": "^7.4",
+        "symfony/webhook": "^7.4"
+    },
+    "require-dev": {
+        "ext-pdo_pgsql": "*",
+        "dmstr/doctrine-audit-log-bundle": "^0.4",
+        "dmstr/openapi-json-schema-bundle": "^0.5",
+        "monolog/monolog": "^3.0",
+        "phpunit/phpunit": "^12.0 || ^13.0",
+        "symfony/browser-kit": "^7.4",
+        "symfony/clock": "^7.4",
+        "symfony/http-client": "^7.4",
+        "symfony/lock": "^7.4",
+        "symfony/monolog-bundle": "^3.10",
+        "symfony/routing": "^7.4",
+        "symfony/security-bundle": "^7.4",
+        "symfony/yaml": "^7.4"
+    },
+    "suggest": {
+        "dmstr/doctrine-audit-log-bundle": "Provides a Gedmo loggable listener and log entry entity, so every endpoint change (including each secret rotation as a timestamp) is recorded with its actor.",
+        "monolog/monolog": "Version 3 is needed by `Dmstr\\Webhook\\Log\\WebhookSecretRedactionProcessor`, which masks webhook secrets in every log record where MonologBundle registers it.",
+        "symfony/cache": "Provides the cache pool `cache.rate_limiter` of FrameworkBundle, which holds the sliding-window counters of the endpoint rate limit (FrameworkBundle installs it; use a shared adapter such as Redis when several PHP containers serve the intake).",
+        "symfony/clock": "Registers the `clock` service of FrameworkBundle, which the Standard Webhooks adapter then uses for its replay window (system time without it); tests freeze it with `MockClock`.",
+        "symfony/lock": "Lets the endpoint rate limiter lock its sliding window, so concurrent deliveries of one endpoint do not overshoot the limit.",
+        "symfony/monolog-bundle": "Registers the log channel `webhook` the bundle writes rejected deliveries and failed hand-offs to, and the secret redaction processor.",
+        "symfony/security-bundle": "Provides the firewall the intake needs and the `is_granted()` checks of the admin API resources."
+    },
+    "autoload": {
+        "psr-4": {
+            "Dmstr\\Webhook\\": "src/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "Dmstr\\Webhook\\Tests\\": "tests/"
+        }
+    },
+    "config": {
+        "sort-packages": true
+    }
+}

@@ -1,0 +1,291 @@
+<?php
+
+// file generated with AI assistance: Claude Code - 2026-11-27 21:41:27 UTC
+
+declare(strict_types=1);
+
+namespace Dmstr\Webhook\Entity;
+
+use ApiPlatform\Doctrine\Orm\Filter\SearchFilter;
+use ApiPlatform\Metadata\ApiFilter;
+use ApiPlatform\Metadata\ApiProperty;
+use ApiPlatform\Metadata\ApiResource;
+use ApiPlatform\Metadata\Get;
+use ApiPlatform\Metadata\GetCollection;
+use ApiPlatform\OpenApi\Model\Operation as OpenApiOperation;
+use Dmstr\Webhook\OpenApi\OpenApiTag;
+use Dmstr\Webhook\Security\WebhookPermissions;
+use Doctrine\DBAL\Types\Types;
+use Doctrine\ORM\Mapping as ORM;
+use Symfony\Component\Serializer\Attribute\Groups;
+use Symfony\Component\Uid\Uuid;
+
+/**
+ * One accepted webhook delivery: the inbox and trail of an endpoint.
+ *
+ * The fields `id`, `source`, `type` and `time` follow CloudEvents
+ * (https://cloudevents.io/): `id` is assigned on receipt, `source` and `type`
+ * come from the adapter, `time` is the occurrence time the source reports,
+ * if any. `dedupeKey` is the adapter's idempotency key (e.g. the sender's
+ * message id, or a hash of the body); the unique index on (`endpoint_id`,
+ * `dedupe_key`) stores each delivery at most once. The intake inserts rows
+ * through DBAL (see the column constants) and treats a unique violation as a
+ * duplicate.
+ *
+ * The raw payload is in no serialization group: neither the list nor the
+ * item response contains it. Events are not audited, they are the trail
+ * themselves. Read-only; all operations require `webhook:event:read`.
+ */
+#[ORM\Entity]
+#[ORM\Table(name: self::TABLE)]
+#[ORM\UniqueConstraint(name: self::UNIQUE_DEDUPE_INDEX, columns: ['endpoint_id', 'dedupe_key'])]
+#[ORM\Index(name: 'idx_webhook_event_received_at', columns: ['received_at'])]
+#[ORM\Index(name: 'idx_webhook_event_status', columns: ['status'])]
+#[ApiResource(
+    operations: [
+        new GetCollection(),
+        new Get(),
+    ],
+    routePrefix: '/admin',
+    description: <<<'MD'
+        A webhook event is one accepted delivery to a **WebhookEndpoint**: when it arrived, its CloudEvents source and type, the key it was deduplicated by, and how far its processing got (status, reason, route, process instance, posted answer, error).
+
+        Read-only. The raw payload is not part of the response.
+        MD,
+    normalizationContext: ['groups' => [self::GROUP_LIST]],
+    security: "is_granted('".WebhookPermissions::EVENT_READ."')",
+    order: ['receivedAt' => 'DESC'],
+    paginationEnabled: true,
+    paginationItemsPerPage: 30,
+    openapi: new OpenApiOperation(tags: [OpenApiTag::WEBHOOKS]),
+)]
+#[ApiFilter(SearchFilter::class, properties: ['endpoint' => 'exact', 'status' => 'exact', 'type' => 'exact', 'dedupeKey' => 'exact'])]
+class WebhookEvent
+{
+    public const string TABLE = 'webhook_event';
+    public const string UNIQUE_DEDUPE_INDEX = 'uniq_webhook_event_endpoint_dedupe';
+    public const string GROUP_LIST = 'webhook_event:list';
+
+    public const string STATUS_RECEIVED = 'received';
+    public const string STATUS_IGNORED = 'ignored';
+    public const string STATUS_ROUTED = 'routed';
+    public const string STATUS_STARTED = 'started';
+    public const string STATUS_COMPLETED = 'completed';
+    public const string STATUS_FAILED = 'failed';
+    /** @var list<string> */
+    public const array STATUSES = [
+        self::STATUS_RECEIVED,
+        self::STATUS_IGNORED,
+        self::STATUS_ROUTED,
+        self::STATUS_STARTED,
+        self::STATUS_COMPLETED,
+        self::STATUS_FAILED,
+    ];
+
+    public const int MAX_SOURCE_LENGTH = 255;
+    public const int MAX_TYPE_LENGTH = 190;
+    public const int MAX_DEDUPE_KEY_LENGTH = 255;
+    public const int MAX_REASON_LENGTH = 255;
+    public const int MAX_REFERENCE_LENGTH = 255;
+
+    #[ORM\Id]
+    #[ORM\Column(type: 'uuid')]
+    #[ApiProperty(identifier: true, description: 'CloudEvents `id`, assigned on receipt.')]
+    #[Groups([self::GROUP_LIST])]
+    private Uuid $id;
+
+    #[ORM\ManyToOne(targetEntity: WebhookEndpoint::class)]
+    #[ORM\JoinColumn(name: 'endpoint_id', referencedColumnName: 'id', nullable: false, onDelete: 'CASCADE')]
+    #[ApiProperty(description: 'The endpoint that received the delivery (IRI).')]
+    #[Groups([self::GROUP_LIST])]
+    private WebhookEndpoint $endpoint;
+
+    #[ORM\Column(type: Types::STRING, length: self::MAX_SOURCE_LENGTH)]
+    #[ApiProperty(description: 'CloudEvents `source`: where the event happened, as the adapter names it.')]
+    #[Groups([self::GROUP_LIST])]
+    private string $source;
+
+    #[ORM\Column(type: Types::STRING, length: self::MAX_TYPE_LENGTH)]
+    #[ApiProperty(description: 'CloudEvents `type`: the kind of event, as the adapter names it.')]
+    #[Groups([self::GROUP_LIST])]
+    private string $type;
+
+    #[ORM\Column(name: 'event_time', type: Types::DATETIMETZ_IMMUTABLE, nullable: true)]
+    #[ApiProperty(description: 'CloudEvents `time`: when the event happened according to the source; null if the source does not say.')]
+    #[Groups([self::GROUP_LIST])]
+    private ?\DateTimeImmutable $time;
+
+    #[ORM\Column(type: Types::STRING, length: 20, options: ['default' => self::STATUS_RECEIVED])]
+    #[ApiProperty(description: 'received, ignored, routed, started, completed or failed.', schema: ['type' => 'string', 'enum' => self::STATUSES])]
+    #[Groups([self::GROUP_LIST])]
+    private string $status = self::STATUS_RECEIVED;
+
+    #[ORM\Column(type: Types::STRING, length: self::MAX_REASON_LENGTH, nullable: true)]
+    #[ApiProperty(description: 'Why the event has its status, e.g. why it was ignored.')]
+    #[Groups([self::GROUP_LIST])]
+    private ?string $reason = null;
+
+    #[ORM\Column(name: 'dedupe_key', type: Types::STRING, length: self::MAX_DEDUPE_KEY_LENGTH)]
+    #[ApiProperty(description: 'Idempotency key of the delivery, unique per endpoint.')]
+    #[Groups([self::GROUP_LIST])]
+    private string $dedupeKey;
+
+    #[ORM\Column(type: Types::STRING, length: self::MAX_REFERENCE_LENGTH, nullable: true)]
+    #[ApiProperty(description: 'The route that matched the event.')]
+    #[Groups([self::GROUP_LIST])]
+    private ?string $route = null;
+
+    #[ORM\Column(name: 'process_instance_id', type: Types::STRING, length: self::MAX_REFERENCE_LENGTH, nullable: true)]
+    #[ApiProperty(description: 'Id of the process instance started for the event.')]
+    #[Groups([self::GROUP_LIST])]
+    private ?string $processInstanceId = null;
+
+    #[ORM\Column(name: 'reply_reference', type: Types::STRING, length: self::MAX_REFERENCE_LENGTH, nullable: true)]
+    #[ApiProperty(description: 'Reference of the answer posted to the source.')]
+    #[Groups([self::GROUP_LIST])]
+    private ?string $replyReference = null;
+
+    #[ORM\Column(type: Types::TEXT, nullable: true)]
+    #[ApiProperty(description: 'Error of a failed processing step.')]
+    #[Groups([self::GROUP_LIST])]
+    private ?string $error = null;
+
+    /** The raw request body; in no serialization group (never in a list response). */
+    #[ORM\Column(type: Types::TEXT)]
+    private string $payload;
+
+    #[ORM\Column(name: 'received_at', type: Types::DATETIMETZ_IMMUTABLE)]
+    #[ApiProperty(description: 'When the delivery was accepted.')]
+    #[Groups([self::GROUP_LIST])]
+    private \DateTimeImmutable $receivedAt;
+
+    public function __construct(
+        WebhookEndpoint $endpoint,
+        string $dedupeKey,
+        string $payload,
+        string $source,
+        string $type,
+        ?\DateTimeImmutable $time = null,
+        ?\DateTimeImmutable $receivedAt = null,
+        ?Uuid $id = null,
+    ) {
+        $this->id = $id ?? Uuid::v7();
+        $this->endpoint = $endpoint;
+        $this->dedupeKey = $dedupeKey;
+        $this->payload = $payload;
+        $this->source = $source;
+        $this->type = $type;
+        $this->time = $time;
+        $this->receivedAt = $receivedAt ?? new \DateTimeImmutable();
+    }
+
+    public function getId(): Uuid
+    {
+        return $this->id;
+    }
+
+    public function getEndpoint(): WebhookEndpoint
+    {
+        return $this->endpoint;
+    }
+
+    public function getSource(): string
+    {
+        return $this->source;
+    }
+
+    public function getType(): string
+    {
+        return $this->type;
+    }
+
+    public function getTime(): ?\DateTimeImmutable
+    {
+        return $this->time;
+    }
+
+    public function getStatus(): string
+    {
+        return $this->status;
+    }
+
+    public function setStatus(string $status, ?string $reason = null): self
+    {
+        if (!\in_array($status, self::STATUSES, true)) {
+            throw new \InvalidArgumentException(\sprintf('Unknown webhook event status "%s".', $status));
+        }
+        $this->status = $status;
+        $this->reason = $reason;
+
+        return $this;
+    }
+
+    public function getReason(): ?string
+    {
+        return $this->reason;
+    }
+
+    public function getDedupeKey(): string
+    {
+        return $this->dedupeKey;
+    }
+
+    public function getRoute(): ?string
+    {
+        return $this->route;
+    }
+
+    public function setRoute(?string $route): self
+    {
+        $this->route = $route;
+
+        return $this;
+    }
+
+    public function getProcessInstanceId(): ?string
+    {
+        return $this->processInstanceId;
+    }
+
+    public function setProcessInstanceId(?string $processInstanceId): self
+    {
+        $this->processInstanceId = $processInstanceId;
+
+        return $this;
+    }
+
+    public function getReplyReference(): ?string
+    {
+        return $this->replyReference;
+    }
+
+    public function setReplyReference(?string $replyReference): self
+    {
+        $this->replyReference = $replyReference;
+
+        return $this;
+    }
+
+    public function getError(): ?string
+    {
+        return $this->error;
+    }
+
+    public function setError(?string $error): self
+    {
+        $this->error = $error;
+
+        return $this;
+    }
+
+    /** The raw body; for the detail view of a later stage and for the processing, never for lists. */
+    public function getPayload(): string
+    {
+        return $this->payload;
+    }
+
+    public function getReceivedAt(): \DateTimeImmutable
+    {
+        return $this->receivedAt;
+    }
+}

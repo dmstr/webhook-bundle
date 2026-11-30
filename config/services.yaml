@@ -1,0 +1,73 @@
+# file generated with AI assistance: Claude Code - 2026-11-27 21:41:27 UTC
+# Services of dmstr/webhook-bundle, imported by WebhookBundle::loadExtension().
+#
+# Every class under src/ is a service (autowired, autoconfigured), so console
+# commands (#[AsCommand]), constraint validators, API Platform processors and
+# providers and the services under src/Intake/ or src/Adapter/ register
+# without editing this file. Adapters mark themselves with
+# #[Dmstr\Webhook\Adapter\AsWebhookAdapter('<source>')]; the bundle removes
+# those of disabled sources (RemoveDisabledAdaptersPass). The host
+# application's _instanceof rules do not reach services defined here.
+#
+# The log channel `webhook` is injected by naming the argument
+# `LoggerInterface $webhookLogger` (named autowiring alias of MonologBundle)
+# or with #[WithMonologChannel('webhook')].
+services:
+    _defaults:
+        autowire: true
+        autoconfigure: true
+
+    Dmstr\Webhook\:
+        resource: '../src/'
+        exclude:
+            - '../src/WebhookBundle.php'
+            - '../src/DependencyInjection/'
+            # Doctrine entities and API resources, created with `new`.
+            - '../src/Entity/'
+            # Attributes, constants and static helpers.
+            - '../src/Adapter/AsWebhookAdapter.php'
+            - '../src/OpenApi/'
+            - '../src/Secret/WebhookSecretFormat.php'
+            - '../src/Validator/IpAllowlistEntry.php'
+            - '../src/Validator/IpAllowlist.php'
+            - '../src/Validator/WebhookSecret.php'
+            - '../src/Validator/EnabledSourceType.php'
+            # Value objects and enums of the intake.
+            - '../src/Adapter/VerificationStrategy.php'
+            - '../src/Adapter/WebhookRemoteEvent.php'
+            - '../src/Intake/AcceptedDelivery.php'
+            - '../src/Intake/IntakeOutcome.php'
+            - '../src/Intake/RejectionReason.php'
+
+    # Sliding-window counters of the endpoint rate limit, in the cache pool
+    # `cache.rate_limiter` of FrameworkBundle (configure a shared adapter such
+    # as Redis, so every PHP container shares them). The lock factory, if there is one,
+    # keeps concurrent deliveries of one endpoint from overshooting.
+    dmstr_webhook.rate_limiter_storage:
+        class: Symfony\Component\RateLimiter\Storage\CacheStorage
+        arguments: ['@cache.rate_limiter']
+
+    Dmstr\Webhook\Intake\EndpointRateLimiter:
+        arguments:
+            $storage: '@dmstr_webhook.rate_limiter_storage'
+            $lockFactory: '@?lock.factory'
+
+    # Server time of the Standard Webhooks replay window: the host's `clock`
+    # service (FrameworkBundle registers it with symfony/clock), so tests can
+    # freeze it; without that service the parser falls back to the system
+    # time. The reference is optional, so the container builds without
+    # symfony/clock.
+    Dmstr\Webhook\Adapter\StandardWebhooksParser:
+        arguments:
+            $clock: '@?clock'
+
+    # Announces the permissions this bundle checks to the permission voter of
+    # the host application (container tag, plain strings; the application maps
+    # them to roles).
+    Dmstr\Webhook\Security\WebhookPermissions:
+        tags:
+            - { name: za7_core.permission, permission: !php/const Dmstr\Webhook\Security\WebhookPermissions::ENDPOINT_MANAGE }
+            - { name: za7_core.permission, permission: !php/const Dmstr\Webhook\Security\WebhookPermissions::ROUTE_MANAGE }
+            - { name: za7_core.permission, permission: !php/const Dmstr\Webhook\Security\WebhookPermissions::EVENT_READ }
+# - revised 2026-11-27 (intake: value object excludes, rate limiter storage)
+# - revised 2026-11-30 (clock of the Standard Webhooks parser)

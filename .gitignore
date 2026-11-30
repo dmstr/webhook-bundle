@@ -1,0 +1,8 @@
+# file generated with AI assistance: Claude Code - 2026-11-27 21:41:27 UTC
+/vendor/
+/composer.lock
+/.phpunit.cache/
+.phpunit.result.cache
+/var/
+
+# - revised 2026-11-30 (PHPUnit result cache, var/)

@@ -1,0 +1,19 @@
+# file generated with AI assistance: Claude Code - 2026-11-27 22:08:51 UTC
+# Routes of dmstr/webhook-bundle. Import into the application:
+#
+#   dmstr_webhook:
+#       resource: '@WebhookBundle/config/routes.yaml'
+#
+# The intake: POST only (any other method gets 405 from the router before
+# the firewall runs), `secret` optional (path strategy only). `secret` takes
+# the rest of the path, so `/webhook/<slug>/<anything>` always reaches the
+# intake and an unknown slug answers the same 404 for every request shape.
+dmstr_webhook_intake:
+    path: /webhook/{slug}/{secret}
+    controller: Dmstr\Webhook\Controller\WebhookIntakeController
+    methods: [POST]
+    defaults:
+        secret: null
+    requirements:
+        slug: '[^/]+'
+        secret: '.+'
