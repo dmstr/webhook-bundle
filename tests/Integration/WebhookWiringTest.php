@@ -31,7 +31,8 @@ use Symfony\Component\Validator\Validator\ValidatorInterface;
  * configuration parameters, the permissions (registered at the tag
  * `za7_core.permission` and decided by the host's voter; the test kernel
  * maps them to ROLE_WEBHOOK_ADMIN, which only ROLE_ADMIN reaches; without a
- * voter they are denied), the admin routes, no route of FrameworkBundle's
+ * voter they are denied), the admin routes and their discovery through the
+ * registered bundle, no route of FrameworkBundle's
  * webhook controller, the log channel, the secret service, and the property
  * validation of an endpoint (secret format, IP allowlist, body cap, source
  * type).
@@ -142,6 +143,30 @@ final class WebhookWiringTest extends KernelTestCase
                 self::assertSame(['GET'], $route->getMethods(), $name);
             }
         }
+    }
+
+    /**
+     * The admin routes above come from the bundle's `src/Entity`, which API
+     * Platform scans for every registered bundle. The bundle sets no
+     * `api_platform.mapping.paths` (WebhookBundlePrependTest), and the test
+     * kernel's project directory has no `src/Entity`, so no host default can
+     * stand in for that discovery.
+     */
+    public function testResourcesAreDiscoveredThroughTheRegisteredBundle(): void
+    {
+        $container = self::getContainer();
+        $entityDir = (new WebhookBundle())->getPath().'/src/Entity';
+        self::assertDirectoryExists($entityDir);
+
+        $projectDir = $container->getParameter('kernel.project_dir');
+        self::assertIsString($projectDir);
+        self::assertDirectoryDoesNotExist($projectDir.'/src/Entity');
+        self::assertDirectoryDoesNotExist($projectDir.'/src/ApiResource');
+        self::assertDirectoryDoesNotExist($projectDir.'/config/api_platform');
+
+        $directories = $container->getParameter('api_platform.resource_class_directories');
+        self::assertIsArray($directories);
+        self::assertContains($entityDir, $directories);
     }
 
     public function testLogChannelIsRegistered(): void
@@ -274,3 +299,5 @@ final class WebhookWiringTest extends KernelTestCase
         return $codes;
     }
 }
+
+// - revised 2026-12-01 (resources discovered through the registered bundle)

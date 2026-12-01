@@ -58,7 +58,10 @@ use function Symfony\Component\DependencyInjection\Loader\Configurator\service;
  *   PHP runs in UTC (`date.timezone` in `phpunit.dist.xml`), because a
  *   MySQL DATETIME stores no offset.
  * - API Platform below {@see self::API_PREFIX} with the resources of the
- *   bundles; dmstr/api-platform-utils-bundle with relation labels in
+ *   bundles, discovered through the registered bundles: no
+ *   `api_platform.mapping.paths`, and the project directory
+ *   ({@see self::getProjectDir()}) holds none of API Platform's default
+ *   resource directories; dmstr/api-platform-utils-bundle with relation labels in
  *   collections (as a host enables them) and the insecure test key
  *   {@see self::INSECURE_TEST_KEY} for `CredentialEncryption`;
  *   dmstr/api-configuration-bundle for the connections an endpoint
@@ -154,9 +157,16 @@ final class TestKernel extends Kernel implements CompilerPassInterface
         yield new WebhookBundle();
     }
 
+    /**
+     * A host project directory outside the bundle, without `src/Entity`,
+     * `src/ApiResource` or `config/api_platform`. Were it the repository
+     * root, API Platform's default `<project_dir>/src/Entity` would be the
+     * bundle's entity directory, and the API tests would pass even if the
+     * resources were not discovered through the registered bundle.
+     */
     public function getProjectDir(): string
     {
-        return \dirname(__DIR__, 2);
+        return self::tmpDir().'/'.$this->environment;
     }
 
     public function getCacheDir(): string
@@ -434,3 +444,5 @@ final class TestKernel extends Kernel implements CompilerPassInterface
         ];
     }
 }
+
+// - revised 2026-12-01 (project dir outside the bundle, API Platform discovers the bundle's resources)

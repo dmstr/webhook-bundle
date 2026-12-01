@@ -109,12 +109,11 @@ final class WebhookBundle extends AbstractBundle
             ],
         ]);
 
-        $builder->prependExtensionConfig('api_platform', [
-            'mapping' => [
-                'paths' => [__DIR__.'/Entity'],
-            ],
-        ]);
-
+        // No `api_platform.mapping.paths`: API Platform finds the resources in
+        // `src/Entity` of every registered bundle by itself, and it adds the
+        // host application's default directories (`src/Entity`,
+        // `src/ApiResource`, `config/api_platform`) only while that list is
+        // empty. A prepended path would drop the host's own resources.
         $builder->prependExtensionConfig('doctrine_migrations', [
             'migrations_paths' => [
                 'Dmstr\\Webhook\\Migrations' => __DIR__.'/../migrations',
@@ -169,3 +168,4 @@ final class WebhookBundle extends AbstractBundle
 }
 
 // - revised 2026-11-27 (intake: delivery handler tag, class doc)
+// - revised 2026-12-01 (no api_platform.mapping.paths prepend, host defaults stay)
