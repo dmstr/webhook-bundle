@@ -4,7 +4,7 @@
 
 All notable changes to this bundle. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/) and come from the Git tags.
 
-## [0.1.1] - Unreleased
+## [0.1.1] - 2026-12-01
 
 MySQL 8 is supported next to PostgreSQL. Upgrade note: run the migrations (`php bin/console doctrine:migrations:migrate`). On MySQL the new migration `Dmstr\Webhook\Migrations\Version20261201180000` changes the table `webhook_event` (`ALTER TABLE`); on PostgreSQL and other platforms it changes nothing and is only recorded as executed.
 
@@ -58,3 +58,4 @@ Initial public release.
 <!-- - revised 2026-11-30 (complete first release entry: intake, adapters, hand-off, redaction, delivery twin, clock, symfony/cache, tests) -->
 <!-- - revised 2026-11-30 (release heading 0.1.0) -->
 <!-- - revised 2026-12-01 (0.1.1: MySQL 8 support) -->
+<!-- - revised 2026-12-01 (release heading 0.1.1) -->
