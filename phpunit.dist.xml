@@ -18,19 +18,24 @@
             <directory>tests/Unit</directory>
         </testsuite>
         <!-- Boots tests/Kernel/TestKernel; tests in the group "database"
-             need the PostgreSQL server from DATABASE_URL -->
+             need the PostgreSQL or MySQL server from DATABASE_URL -->
         <testsuite name="integration">
             <directory>tests/Integration</directory>
         </testsuite>
     </testsuites>
     <php>
         <ini name="error_reporting" value="-1"/>
+        <!-- UTC: a MySQL DATETIME stores no offset, so the datetime columns
+             are only correct when PHP writes and reads them in one zone. -->
+        <ini name="date.timezone" value="UTC"/>
         <server name="APP_ENV" value="test"/>
         <server name="KERNEL_CLASS" value="Dmstr\Webhook\Tests\Kernel\TestKernel"/>
         <server name="SHELL_VERBOSITY" value="-1"/>
         <!-- Default for a local PostgreSQL; an existing environment variable
-             (as set by the GitHub Action) takes precedence. The database
-             name must end with "_test" (TestDatabase::recreateSchema()). -->
+             (as set by the GitHub Action) takes precedence, e.g. for MySQL 8
+             mysql://app:app@127.0.0.1:3306/webhook_test?serverVersion=8.0.40&charset=utf8mb4.
+             The database name must end with "_test"
+             (TestDatabase::recreateSchema()). -->
         <env name="DATABASE_URL" value="postgresql://app:app@127.0.0.1:5432/webhook_test?serverVersion=16&amp;charset=utf8"/>
     </php>
     <!-- Notices and warnings count only when PHP raises them in src/ -->

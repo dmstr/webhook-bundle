@@ -6,8 +6,11 @@ declare(strict_types=1);
 
 namespace Dmstr\Webhook\Tests\Integration\Migration;
 
+use Dmstr\Webhook\Doctrine\DedupeKeyCollationListener;
 use Dmstr\Webhook\Tests\Kernel\TestDatabase;
 use Doctrine\DBAL\Connection;
+use Doctrine\DBAL\Platforms\AbstractMySQLPlatform;
+use Doctrine\DBAL\Types\TextType;
 use Doctrine\Migrations\DependencyFactory;
 use Doctrine\ORM\EntityManagerInterface;
 use Doctrine\ORM\Tools\SchemaTool;
@@ -15,16 +18,25 @@ use PHPUnit\Framework\Attributes\Group;
 use Symfony\Bundle\FrameworkBundle\Test\KernelTestCase;
 
 /**
- * The schema the bundle migration produced on the test database (group
- * `database`, schema created by {@see TestDatabase::migrate()}): the
- * migration ran, both tables exist with the unique index on (endpoint_id,
- * dedupe_key), and the ORM mapping reports no difference for them, so the
- * Schema API migration and the entities agree.
+ * The schema the bundle migrations produced on the test database (group
+ * `database`, schema created by {@see TestDatabase::migrate()}), on
+ * PostgreSQL and MySQL: the migrations ran, both tables exist with the
+ * unique index on (endpoint_id, dedupe_key), the payload column holds
+ * 1 MiB (TEXT on PostgreSQL, LONGTEXT on MySQL), `dedupe_key` has a binary
+ * collation on MySQL only, and the ORM mapping (with
+ * {@see DedupeKeyCollationListener}) reports no difference for both tables,
+ * so the Schema API migrations and the entities agree on either platform.
+ *
+ * Everything is read through DBAL's schema manager, not through
+ * `information_schema`, whose layout differs between the platforms.
  */
 #[Group('database')]
 final class WebhookSchemaTest extends KernelTestCase
 {
-    private const string MIGRATION = 'Dmstr\\Webhook\\Migrations\\Version20261127220000';
+    private const array MIGRATIONS = [
+        'Dmstr\\Webhook\\Migrations\\Version20261127220000',
+        'Dmstr\\Webhook\\Migrations\\Version20261201180000',
+    ];
 
     protected function setUp(): void
     {
@@ -32,15 +44,18 @@ final class WebhookSchemaTest extends KernelTestCase
         self::ensureKernelShutdown();
     }
 
-    public function testTheMigrationRan(): void
+    public function testTheMigrationsRan(): void
     {
         self::bootKernel();
         /** @var DependencyFactory $factory */
         $factory = self::getContainer()->get('doctrine.migrations.dependency_factory');
         $available = array_map(static fn ($migration): string => (string) $migration->getVersion(), $factory->getMigrationPlanCalculator()->getMigrations()->getItems());
+        $executed = $this->connection()->fetchFirstColumn('SELECT version FROM doctrine_migration_versions');
 
-        self::assertContains(self::MIGRATION, $available);
-        self::assertContains(self::MIGRATION, $this->connection()->fetchFirstColumn('SELECT version FROM doctrine_migration_versions'));
+        foreach (self::MIGRATIONS as $migration) {
+            self::assertContains($migration, $available);
+            self::assertContains($migration, $executed);
+        }
     }
 
     public function testTablesAndDedupeIndexExist(): void
@@ -52,9 +67,54 @@ final class WebhookSchemaTest extends KernelTestCase
         self::assertArrayHasKey('uniq_webhook_event_endpoint_dedupe', $indexes);
         self::assertTrue($indexes['uniq_webhook_event_endpoint_dedupe']->isUnique());
         self::assertSame(['endpoint_id', 'dedupe_key'], $indexes['uniq_webhook_event_endpoint_dedupe']->getColumns());
-        self::assertSame('text', strtolower($this->connection()->fetchOne(
-            "SELECT data_type FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'webhook_event' AND column_name = 'payload'",
-        )));
+    }
+
+    /**
+     * TEXT on PostgreSQL, LONGTEXT on MySQL: both hold the maximum body cap
+     * of 1 MiB (a MySQL TEXT ends at 64 KiB).
+     */
+    public function testThePayloadColumnHoldsOneMebibyte(): void
+    {
+        $connection = $this->connection();
+        $platform = $connection->getDatabasePlatform();
+        $payload = $connection->createSchemaManager()->introspectTable('webhook_event')->getColumn('payload');
+
+        self::assertInstanceOf(TextType::class, $payload->getType());
+        self::assertSame(
+            $platform instanceof AbstractMySQLPlatform ? 'LONGTEXT' : 'TEXT',
+            strtoupper($platform->getClobTypeDeclarationSQL($payload->toArray())),
+        );
+    }
+
+    /**
+     * MySQL: the generated schema and the stored column carry the binary
+     * collation the listener names, so the unique index compares exactly.
+     * Other platforms: the generated schema carries no collation for the
+     * column (the PostgreSQL schema stays as 0.1.0 created it).
+     */
+    public function testTheDedupeKeyCollation(): void
+    {
+        self::bootKernel();
+        /** @var EntityManagerInterface $entityManager */
+        $entityManager = self::getContainer()->get('doctrine.orm.entity_manager');
+        $connection = $entityManager->getConnection();
+        $expected = DedupeKeyCollationListener::collation($connection->getDatabasePlatform());
+
+        $generated = (new SchemaTool($entityManager))
+            ->getSchemaFromMetadata($entityManager->getMetadataFactory()->getAllMetadata())
+            ->getTable('webhook_event')
+            ->getColumn('dedupe_key');
+
+        if (null === $expected) {
+            self::assertFalse($generated->hasPlatformOption('collation'));
+
+            return;
+        }
+
+        self::assertSame($expected, $generated->getPlatformOption('collation'));
+        $stored = $connection->createSchemaManager()->introspectTable('webhook_event')->getColumn('dedupe_key');
+        self::assertTrue($stored->hasPlatformOption('collation'));
+        self::assertSame($expected, $stored->getPlatformOption('collation'));
     }
 
     public function testOrmSchemaToolReportsNoDiffForWebhookTables(): void
@@ -79,3 +139,5 @@ final class WebhookSchemaTest extends KernelTestCase
         return $connection;
     }
 }
+
+// - revised 2026-12-01 (PostgreSQL and MySQL: schema manager instead of information_schema, second migration, payload type, dedupe key collation)

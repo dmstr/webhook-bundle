@@ -12,11 +12,13 @@ use Doctrine\Migrations\Version\Version;
 use Symfony\Bundle\FrameworkBundle\Test\KernelTestCase;
 
 /**
- * The bundle's migration as a host application sees it, without database:
- * the namespace `Dmstr\Webhook\Migrations` is registered with the
+ * The bundle's migrations as a host application sees them, without
+ * database: the namespace `Dmstr\Webhook\Migrations` is registered with the
  * `migrations/` directory of the package, and the listed versions are
  * exactly the ones there (applications store the class names, so they
- * never change).
+ * never change). The bundle's own migrations run in timestamp order: the
+ * MySQL collation of `Version20261201180000` changes the table that
+ * `Version20261127220000` creates.
  *
  * Order: `webhook_endpoint` has foreign keys to `dmstr_api_configuration`
  * of dmstr/api-configuration-bundle, so that table must exist first. The
@@ -31,7 +33,11 @@ use Symfony\Bundle\FrameworkBundle\Test\KernelTestCase;
 final class MigrationOrderTest extends KernelTestCase
 {
     private const string NAMESPACE = 'Dmstr\\Webhook\\Migrations';
-    private const string MIGRATION = 'Dmstr\\Webhook\\Migrations\\Version20261127220000';
+    /** Every migration of the bundle, in the order they must run. */
+    private const array MIGRATIONS = [
+        'Dmstr\\Webhook\\Migrations\\Version20261127220000',
+        'Dmstr\\Webhook\\Migrations\\Version20261201180000',
+    ];
     private const string API_CONFIGURATION_NAMESPACE = 'Dmstr\\ApiConfiguration\\Migrations\\';
 
     public function testNamespaceIsRegisteredWithThePackageDirectory(): void
@@ -43,8 +49,11 @@ final class MigrationOrderTest extends KernelTestCase
 
         $files = array_map(static fn (string $file): string => basename($file, '.php'), glob($directories[self::NAMESPACE].'/Version*.php') ?: []);
         sort($files);
-        self::assertSame(['Version20261127220000'], $files, 'Every migration of dmstr/webhook-bundle is listed.');
-        self::assertStringContainsString('namespace '.self::NAMESPACE.';', (string) file_get_contents($directories[self::NAMESPACE].'/Version20261127220000.php'));
+        $expected = array_map(static fn (string $migration): string => substr($migration, \strlen(self::NAMESPACE) + 1), self::MIGRATIONS);
+        self::assertSame($expected, $files, 'Every migration of dmstr/webhook-bundle is listed.');
+        foreach ($files as $file) {
+            self::assertStringContainsString('namespace '.self::NAMESPACE.';', (string) file_get_contents($directories[self::NAMESPACE].'/'.$file.'.php'));
+        }
     }
 
     public function testTheDefaultComparatorIsInUse(): void
@@ -57,15 +66,32 @@ final class MigrationOrderTest extends KernelTestCase
         $versions = $this->availableVersions();
         $apiConfiguration = array_values(array_filter($versions, static fn (string $version): bool => str_starts_with($version, self::API_CONFIGURATION_NAMESPACE)));
         self::assertNotSame([], $apiConfiguration, 'dmstr/api-configuration-bundle registers its migrations.');
-        self::assertContains(self::MIGRATION, $versions);
 
         $comparator = $this->factory()->getVersionComparator();
-        $webhook = array_search(self::MIGRATION, $versions, true);
-        foreach ($apiConfiguration as $version) {
-            self::assertLessThan($webhook, array_search($version, $versions, true), $version);
-            self::assertLessThan(0, $comparator->compare(new Version($version), new Version(self::MIGRATION)), $version);
-            self::assertGreaterThan(0, $comparator->compare(new Version(self::MIGRATION), new Version($version)), $version);
+        foreach (self::MIGRATIONS as $migration) {
+            self::assertContains($migration, $versions);
+            $webhook = array_search($migration, $versions, true);
+            foreach ($apiConfiguration as $version) {
+                self::assertLessThan($webhook, array_search($version, $versions, true), $version);
+                self::assertLessThan(0, $comparator->compare(new Version($version), new Version($migration)), $version);
+                self::assertGreaterThan(0, $comparator->compare(new Version($migration), new Version($version)), $version);
+            }
         }
+    }
+
+    public function testTheBundleMigrationsRunInTimestampOrder(): void
+    {
+        $versions = $this->availableVersions();
+        $positions = [];
+        foreach (self::MIGRATIONS as $migration) {
+            $position = array_search($migration, $versions, true);
+            self::assertIsInt($position, $migration);
+            $positions[] = $position;
+        }
+
+        $sorted = $positions;
+        sort($sorted);
+        self::assertSame($sorted, $positions);
     }
 
     public function testTheOrderComesFromTheClassNameNotTheTimestamp(): void
@@ -75,7 +101,7 @@ final class MigrationOrderTest extends KernelTestCase
         // A later api-configuration timestamp still sorts first.
         self::assertLessThan(0, $comparator->compare(
             new Version(self::API_CONFIGURATION_NAMESPACE.'Version29991231235959'),
-            new Version(self::MIGRATION),
+            new Version(self::MIGRATIONS[0]),
         ));
     }
 

@@ -46,14 +46,17 @@ use function Symfony\Component\DependencyInjection\Loader\Configurator\service;
  * (`static::bootKernel()`, `static::createClient()`). A variant is booted
  * with `static::bootKernel(['environment' => TestKernel::ENV_...])`.
  *
- * - PostgreSQL from `DATABASE_URL` (default in `phpunit.dist.xml`). The
- *   container itself never connects, so tests without the group `database`
- *   run without a server. Tests of that group create the schema with
- *   {@see TestDatabase::migrate()}, which runs the migrations of all
- *   bundles, this bundle's own one included. Doctrine: IDENTITY generation
- *   on PostgreSQL with DBAL 3 (the audit-log table keeps the sequence name
- *   of its predecessor, so SEQUENCE would ask for a sequence that does not
- *   exist), savepoints.
+ * - PostgreSQL or MySQL from `DATABASE_URL` (PostgreSQL by default in
+ *   `phpunit.dist.xml`; the platform follows the URL, nothing else in the
+ *   kernel changes). The container itself never connects, so tests without
+ *   the group `database` run without a server. Tests of that group create
+ *   the schema with {@see TestDatabase::migrate()}, which runs the
+ *   migrations of all bundles, this bundle's own ones included. Doctrine:
+ *   IDENTITY generation on PostgreSQL with DBAL 3 (the audit-log table keeps
+ *   the sequence name of its predecessor, so SEQUENCE would ask for a
+ *   sequence that does not exist; MySQL uses IDENTITY anyway), savepoints.
+ *   PHP runs in UTC (`date.timezone` in `phpunit.dist.xml`), because a
+ *   MySQL DATETIME stores no offset.
  * - API Platform below {@see self::API_PREFIX} with the resources of the
  *   bundles; dmstr/api-platform-utils-bundle with relation labels in
  *   collections (as a host enables them) and the insecure test key

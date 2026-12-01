@@ -47,6 +47,7 @@
         "symfony/webhook": "^7.4"
     },
     "require-dev": {
+        "ext-pdo_mysql": "*",
         "ext-pdo_pgsql": "*",
         "dmstr/doctrine-audit-log-bundle": "^0.4",
         "dmstr/openapi-json-schema-bundle": "^0.5",

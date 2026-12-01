@@ -7,15 +7,11 @@ declare(strict_types=1);
 namespace Dmstr\Webhook\Tests\Integration\Api;
 
 use ApiPlatform\Symfony\Bundle\Test\ApiTestCase;
-use Dmstr\Webhook\Entity\WebhookEndpoint;
-use Dmstr\Webhook\Entity\WebhookEvent;
 use Dmstr\Webhook\Tests\Kernel\TestDatabase;
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\Exception\UniqueConstraintViolationException;
-use Doctrine\DBAL\Types\Types;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Group;
-use Symfony\Component\Uid\Uuid;
 use Symfony\Contracts\HttpClient\ResponseInterface;
 
 /**
@@ -109,7 +105,36 @@ final class WebhookEventApiTest extends ApiTestCase
         } catch (UniqueConstraintViolationException) {
         }
 
-        self::assertSame(1, (int) self::dbal()->fetchOne('SELECT count(*) FROM webhook_event WHERE endpoint_id = ?', [$first]));
+        self::assertSame(1, TestDatabase::eventCount(self::dbal(), $first));
+    }
+
+    /**
+     * The unique index compares the dedupe key exactly, on PostgreSQL and on
+     * MySQL (binary collation, see the migration Version20261201180000):
+     * keys that differ in letter case, in an accent or in a trailing space
+     * are different keys; only the identical key collides.
+     */
+    public function testDedupeKeysAreComparedExactly(): void
+    {
+        $endpointId = self::endpoint('exact');
+        $keys = ['Delivery-1', 'delivery-1', 'delivery-1 ', 'délivery-1'];
+        foreach ($keys as $key) {
+            self::insertEvent($endpointId, $key);
+        }
+        self::assertSame(\count($keys), TestDatabase::eventCount(self::dbal(), $endpointId));
+
+        $stored = self::dbal()->fetchFirstColumn('SELECT dedupe_key FROM webhook_event WHERE endpoint_id = ?', [$endpointId], ['uuid']);
+        sort($stored);
+        $expected = $keys;
+        sort($expected);
+        self::assertSame($expected, $stored);
+
+        try {
+            self::insertEvent($endpointId, 'delivery-1 ');
+            self::fail('A second event with an identical dedupe key was stored.');
+        } catch (UniqueConstraintViolationException) {
+        }
+        self::assertSame(\count($keys), TestDatabase::eventCount(self::dbal(), $endpointId));
     }
 
     public function testDeletingTheEndpointDeletesItsEvents(): void
@@ -119,7 +144,7 @@ final class WebhookEventApiTest extends ApiTestCase
 
         self::assertSame(204, self::request('DELETE', '/api/admin/webhook_endpoints/'.$endpointId)->getStatusCode());
 
-        self::assertSame(0, (int) self::dbal()->fetchOne('SELECT count(*) FROM webhook_event WHERE endpoint_id = ?', [$endpointId]));
+        self::assertSame(0, TestDatabase::eventCount(self::dbal(), $endpointId));
     }
 
     /**
@@ -162,25 +187,7 @@ final class WebhookEventApiTest extends ApiTestCase
     /** One event row inserted through DBAL, as the intake does; its id. */
     private static function insertEvent(string $endpointId, string $dedupeKey): string
     {
-        $id = Uuid::v7();
-        self::dbal()->insert(WebhookEvent::TABLE, [
-            'id' => $id,
-            'endpoint_id' => Uuid::fromString($endpointId),
-            'source' => '/webhook/'.$endpointId,
-            'type' => 'webhook.passthrough',
-            'event_time' => null,
-            'status' => WebhookEvent::STATUS_RECEIVED,
-            'dedupe_key' => $dedupeKey,
-            'payload' => self::PAYLOAD,
-            'received_at' => new \DateTimeImmutable(),
-        ], [
-            'id' => 'uuid',
-            'endpoint_id' => 'uuid',
-            'event_time' => Types::DATETIMETZ_IMMUTABLE,
-            'received_at' => Types::DATETIMETZ_IMMUTABLE,
-        ]);
-
-        return $id->toRfc4122();
+        return TestDatabase::insertEvent(self::dbal(), $endpointId, $dedupeKey, self::PAYLOAD);
     }
 
     /**
@@ -215,17 +222,8 @@ final class WebhookEventApiTest extends ApiTestCase
     private static function cleanUp(): void
     {
         TestDatabase::migrate(static::$kernel ?? static::bootKernel());
-        $database = self::dbal();
-        $database->executeStatement(
-            'DELETE FROM dmstr_log_entries WHERE object_class = ? AND object_id IN (SELECT id::text FROM webhook_endpoint WHERE slug LIKE ?)',
-            [WebhookEndpoint::class, self::PREFIX.'%'],
-        );
         // Events go with their endpoint (ON DELETE CASCADE).
-        $database->executeStatement('DELETE FROM webhook_endpoint WHERE slug LIKE ?', [self::PREFIX.'%']);
-        $database->executeStatement(
-            'DELETE FROM dmstr_log_entries WHERE object_class = ? AND object_id NOT IN (SELECT id::text FROM webhook_endpoint)',
-            [WebhookEndpoint::class],
-        );
+        TestDatabase::removeEndpoints(self::dbal(), self::PREFIX);
         static::ensureKernelShutdown();
     }
 }

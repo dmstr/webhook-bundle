@@ -7,18 +7,15 @@ declare(strict_types=1);
 namespace Dmstr\Webhook\Tests\Integration\Command;
 
 use Dmstr\Webhook\Entity\WebhookEndpoint;
-use Dmstr\Webhook\Entity\WebhookEvent;
 use Dmstr\Webhook\Secret\WebhookEndpointSecrets;
 use Dmstr\Webhook\Tests\Kernel\TestDatabase;
 use Doctrine\DBAL\Connection;
-use Doctrine\DBAL\Types\Types;
 use Doctrine\ORM\EntityManagerInterface;
 use PHPUnit\Framework\Attributes\Group;
 use Symfony\Bundle\FrameworkBundle\Console\Application;
 use Symfony\Bundle\FrameworkBundle\Test\KernelTestCase;
 use Symfony\Component\Console\Command\Command;
 use Symfony\Component\Console\Tester\CommandTester;
-use Symfony\Component\Uid\Uuid;
 
 /**
  * The `webhook:*` console twins in the kernel against the database (group `database`):
@@ -29,7 +26,9 @@ use Symfony\Component\Uid\Uuid;
  * detail never show the payload.
  *
  * Endpoints carry the slug prefix {@see PREFIX} and are removed by SQL,
- * together with their audit entries and (by cascade) their events.
+ * together with their audit entries and (by cascade) their events
+ * ({@see TestDatabase::removeEndpoints()}, portable between PostgreSQL and
+ * MySQL).
  */
 #[Group('database')]
 final class WebhookCommandsDatabaseTest extends KernelTestCase
@@ -70,7 +69,7 @@ final class WebhookCommandsDatabaseTest extends KernelTestCase
 
         $row = self::dbal()->fetchAssociative('SELECT id, secret_ciphertext, secret_changed_at FROM webhook_endpoint WHERE slug = ?', [$slug]);
         self::assertIsArray($row);
-        $id = (string) $row['id'];
+        $id = TestDatabase::uuid(self::dbal(), $row['id']);
         $first = (string) $row['secret_ciphertext'];
         self::assertNotSame('', $first);
         self::assertStringNotContainsString(self::SECRET, $first);
@@ -85,7 +84,7 @@ final class WebhookCommandsDatabaseTest extends KernelTestCase
         self::assertStringContainsString('Secret rotated; secretChangedAt', $rotate->getDisplay());
         self::assertStringNotContainsString(self::ROTATED, $rotate->getDisplay());
 
-        $after = self::dbal()->fetchAssociative('SELECT secret_ciphertext, secret_changed_at, rate_limit FROM webhook_endpoint WHERE id = ?', [$id]);
+        $after = self::dbal()->fetchAssociative('SELECT secret_ciphertext, secret_changed_at, rate_limit FROM webhook_endpoint WHERE id = ?', [$id], ['uuid']);
         self::assertIsArray($after);
         self::assertNotSame($row['secret_changed_at'], $after['secret_changed_at']);
         self::assertSame(5, (int) $after['rate_limit']);
@@ -94,7 +93,7 @@ final class WebhookCommandsDatabaseTest extends KernelTestCase
 
         $keep = self::runCommand('webhook:endpoint:update', ['endpoint' => $id, '--secret' => WebhookEndpoint::MASK, '--actor-handle' => 'bot']);
         self::assertSame(Command::SUCCESS, $keep->getStatusCode(), $keep->getDisplay());
-        self::assertSame($second, self::dbal()->fetchOne('SELECT secret_ciphertext FROM webhook_endpoint WHERE id = ?', [$id]));
+        self::assertSame($second, self::dbal()->fetchOne('SELECT secret_ciphertext FROM webhook_endpoint WHERE id = ?', [$id], ['uuid']));
 
         $entries = self::dbal()->fetchAllAssociative(
             'SELECT action, data FROM dmstr_log_entries WHERE object_class = ? AND object_id = ? ORDER BY version',
@@ -143,7 +142,7 @@ final class WebhookCommandsDatabaseTest extends KernelTestCase
     {
         $slug = self::PREFIX.'events';
         self::assertSame(Command::SUCCESS, self::runCommand('webhook:endpoint:create', ['slug' => $slug, '--secret' => self::SECRET])->getStatusCode());
-        $endpointId = (string) self::dbal()->fetchOne('SELECT id FROM webhook_endpoint WHERE slug = ?', [$slug]);
+        $endpointId = TestDatabase::endpointId(self::dbal(), $slug);
         $eventId = self::insertEvent($endpointId, 'delivery-1');
         self::insertEvent($endpointId, 'delivery-2');
 
@@ -159,8 +158,8 @@ final class WebhookCommandsDatabaseTest extends KernelTestCase
 
         $delete = self::runCommand('webhook:endpoint:delete', ['endpoint' => $slug, '--force' => true]);
         self::assertSame(Command::SUCCESS, $delete->getStatusCode(), $delete->getDisplay());
-        self::assertFalse(self::dbal()->fetchOne('SELECT 1 FROM webhook_endpoint WHERE id = ?', [$endpointId]));
-        self::assertSame(0, (int) self::dbal()->fetchOne('SELECT count(*) FROM webhook_event WHERE endpoint_id = ?', [$endpointId]));
+        self::assertFalse(self::dbal()->fetchOne('SELECT 1 FROM webhook_endpoint WHERE id = ?', [$endpointId], ['uuid']));
+        self::assertSame(0, TestDatabase::eventCount(self::dbal(), $endpointId));
     }
 
     /**
@@ -197,25 +196,7 @@ final class WebhookCommandsDatabaseTest extends KernelTestCase
     /** One event row inserted through DBAL, as the intake does; its id. */
     private static function insertEvent(string $endpointId, string $dedupeKey): string
     {
-        $id = Uuid::v7();
-        self::dbal()->insert(WebhookEvent::TABLE, [
-            'id' => $id,
-            'endpoint_id' => Uuid::fromString($endpointId),
-            'source' => '/webhook/'.$endpointId,
-            'type' => 'webhook.passthrough',
-            'event_time' => null,
-            'status' => WebhookEvent::STATUS_RECEIVED,
-            'dedupe_key' => $dedupeKey,
-            'payload' => self::PAYLOAD,
-            'received_at' => new \DateTimeImmutable(),
-        ], [
-            'id' => 'uuid',
-            'endpoint_id' => 'uuid',
-            'event_time' => Types::DATETIMETZ_IMMUTABLE,
-            'received_at' => Types::DATETIMETZ_IMMUTABLE,
-        ]);
-
-        return $id->toRfc4122();
+        return TestDatabase::insertEvent(self::dbal(), $endpointId, $dedupeKey, self::PAYLOAD);
     }
 
     private static function dbal(): Connection
@@ -232,18 +213,9 @@ final class WebhookCommandsDatabaseTest extends KernelTestCase
     private static function cleanUp(): void
     {
         TestDatabase::migrate(static::$kernel ?? static::bootKernel());
-        $database = self::dbal();
-        $database->executeStatement(
-            'DELETE FROM dmstr_log_entries WHERE object_class = ? AND object_id IN (SELECT id::text FROM webhook_endpoint WHERE slug LIKE ?)',
-            [WebhookEndpoint::class, self::PREFIX.'%'],
-        );
-        // Events go with their endpoint (ON DELETE CASCADE).
-        $database->executeStatement('DELETE FROM webhook_endpoint WHERE slug LIKE ?', [self::PREFIX.'%']);
-        // Entries of endpoints deleted by a command.
-        $database->executeStatement(
-            'DELETE FROM dmstr_log_entries WHERE object_class = ? AND object_id NOT IN (SELECT id::text FROM webhook_endpoint)',
-            [WebhookEndpoint::class],
-        );
+        // Events go with their endpoint (ON DELETE CASCADE); also the
+        // audit entries of endpoints deleted by a command.
+        TestDatabase::removeEndpoints(self::dbal(), self::PREFIX);
         static::ensureKernelShutdown();
     }
 }

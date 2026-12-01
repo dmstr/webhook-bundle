@@ -23,7 +23,8 @@ Symfony bundle for incoming webhooks. Each source gets an endpoint under its own
 
 ## Requirements
 
-- PHP 8.5, Symfony 7.4, API Platform 4.4, Doctrine ORM 3 with DBAL 3.8 or later (tested on PostgreSQL; the migration uses the portable Schema API)
+- PHP 8.5, Symfony 7.4, API Platform 4.4, Doctrine ORM 3 with DBAL 3.8 or later
+- PostgreSQL (tested with 16) or MySQL 8 (tested with 8.0, `utf8mb4`); the migrations use the portable Schema API, see [Database platforms](#database-platforms)
 - `symfony/webhook` and `symfony/remote-event` 7.4 (only their parser and event contracts; the webhook controller and the consumers of their FrameworkBundle integration are not used, see [FrameworkBundle integration](#frameworkbundle-integration))
 - `symfony/rate-limiter` (sliding window per endpoint) with the cache pool `cache.rate_limiter` of FrameworkBundle (`symfony/cache`, which FrameworkBundle installs); `symfony/lock` (recommended) keeps concurrent deliveries of one endpoint from overshooting the limit
 - `psr/clock`; with `symfony/clock` (optional) FrameworkBundle registers the service `clock`, which the Standard Webhooks adapter then uses for its replay window (system time without it)
@@ -63,7 +64,20 @@ The bundle prepends its Doctrine mapping, its API Platform resource path and its
 php bin/console doctrine:migrations:migrate
 ```
 
-The migration creates foreign keys to `dmstr_api_configuration`, so the migrations of `dmstr/api-configuration-bundle` must run first. The bundle ships no version comparator: Doctrine Migrations sorts by the fully qualified class name, and `Dmstr\ApiConfiguration\Migrations\…` sorts before `Dmstr\Webhook\Migrations\…`. An application with its own comparator has to keep that order.
+The migrations create foreign keys to `dmstr_api_configuration`, so the migrations of `dmstr/api-configuration-bundle` must run first. The bundle ships no version comparator: Doctrine Migrations sorts by the fully qualified class name, and `Dmstr\ApiConfiguration\Migrations\…` sorts before `Dmstr\Webhook\Migrations\…`. An application with its own comparator has to keep that order.
+
+### Database platforms
+
+The bundle supports PostgreSQL and MySQL 8; the CI runs the full suite against `postgres:16` and `mysql:8.0` (server character set `utf8mb4`, collation `utf8mb4_unicode_ci`). On MySQL, connect with `charset=utf8mb4` in `DATABASE_URL` and run PHP in UTC (`date.timezone`), because MySQL stores the bundle's datetime columns as `DATETIME` without an offset.
+
+Two columns of `webhook_event` differ between the platforms, so both hold the same data:
+
+| Column | PostgreSQL | MySQL |
+| --- | --- | --- |
+| `payload` | `TEXT` | `LONGTEXT`, enough for the body cap of 1 MiB |
+| `dedupe_key` | `VARCHAR(255)`, compared exactly | `VARCHAR(255)` with the binary collation `utf8mb4_0900_bin`, so the unique index compares exactly as on PostgreSQL (letter case, accents and trailing spaces count) |
+
+The migration `Dmstr\Webhook\Migrations\Version20261201180000` sets the collation on MySQL (on MariaDB and MySQL before 8.0, which lack `utf8mb4_0900_bin`, it is `utf8mb4_bin`, which ignores trailing spaces) and changes nothing on other platforms; it is recorded as executed everywhere. The listener `Dmstr\Webhook\Doctrine\DedupeKeyCollationListener` adds the same collation to the schema the ORM generates, so `doctrine:schema:validate` and `doctrine:migrations:diff` report no difference for the bundle's tables.
 
 ### Routes
 
@@ -487,7 +501,7 @@ Rules for an adapter:
 The PHPUnit suites live in this repository (configuration `./phpunit.dist.xml`, PHPUnit 12 or 13):
 
 - `unit` (`./tests/Unit`): no kernel, no database; the intake, the adapters, the console twins and the container wiring against stubs and in-memory doubles (`./tests/Support`).
-- `integration` (`./tests/Integration`): boots the test kernel `./tests/Kernel/TestKernel.php`, a minimal host application with the dependency bundles, header-based test authentication (`X-Test-User`, `X-Test-Roles`) with neutral test roles (`./tests/Kernel/TestRoles.php`, `ROLE_WEBHOOK_ADMIN`) and a test permission voter that maps the bundle's permissions to them, a frozen `clock` (`MockClock`) for the Standard Webhooks replay window, and the log channels `webhook` and `request` in a test log file. Kernel variants cover a host without the `clock` service, without a lock factory and without MonologBundle. Tests in the group `database` need PostgreSQL from `DATABASE_URL` (default in `phpunit.dist.xml`; the database name must end with `_test`); `./tests/Kernel/TestDatabase.php` creates the schema once per process by running all registered migrations, the bundle's own one included, and one test runs them on an empty database to prove their order.
+- `integration` (`./tests/Integration`): boots the test kernel `./tests/Kernel/TestKernel.php`, a minimal host application with the dependency bundles, header-based test authentication (`X-Test-User`, `X-Test-Roles`) with neutral test roles (`./tests/Kernel/TestRoles.php`, `ROLE_WEBHOOK_ADMIN`) and a test permission voter that maps the bundle's permissions to them, a frozen `clock` (`MockClock`) for the Standard Webhooks replay window, and the log channels `webhook` and `request` in a test log file. Kernel variants cover a host without the `clock` service, without a lock factory and without MonologBundle. Tests in the group `database` need PostgreSQL or MySQL 8 from `DATABASE_URL` (PostgreSQL by default in `phpunit.dist.xml`; the database name must end with `_test`, because one test drops every table); `./tests/Kernel/TestDatabase.php` creates the schema once per process by running all registered migrations, the bundle's own ones included, and one test runs them on an empty database to prove their order. The same tests run on both platforms; the few statements that cannot be portable branch on the DBAL platform.
 
 ```bash
 composer install
@@ -495,9 +509,12 @@ vendor/bin/phpunit --testsuite unit
 vendor/bin/phpunit --testsuite integration --exclude-group database
 # with a PostgreSQL server (e.g. the image postgres:16):
 DATABASE_URL='postgresql://app:app@127.0.0.1:5432/webhook_test?serverVersion=16&charset=utf8' vendor/bin/phpunit
+# with a MySQL 8 server (e.g. the image mysql:8.0 with
+# --character-set-server=utf8mb4 --collation-server=utf8mb4_unicode_ci):
+DATABASE_URL='mysql://app:app@127.0.0.1:3306/webhook_test?serverVersion=8.0.40&charset=utf8mb4' vendor/bin/phpunit
 ```
 
-CI is the GitHub Action `./.github/workflows/tests.yml` (PHP 8.5 with `pdo_pgsql`, service container `postgres:16`), which runs both suites including the group `database`.
+`composer install` needs both `pdo_pgsql` and `pdo_mysql` (development requirements). CI is the GitHub Action `./.github/workflows/tests.yml` (PHP 8.5 with `pdo_pgsql` and `pdo_mysql`), a matrix of two jobs that run both suites including the group `database`: one against the service container `postgres:16`, one against `mysql:8.0` with the character set and collation above.
 
 ## License
 
@@ -506,3 +523,4 @@ MIT, see [LICENSE](LICENSE).
 <!-- - revised 2026-11-27 (full documentation: wiring, intake, adapters, events, logging, redaction, proxies, console commands, own adapters) -->
 <!-- - revised 2026-11-27 (aligned with the intake code: adapter interface, hand-off, rejection responses, redaction processor, Caddy snippet, webhook:deliver) -->
 <!-- - revised 2026-11-30 (Packagist install, clock, migration order, tests) -->
+<!-- - revised 2026-12-01 (MySQL 8 next to PostgreSQL: database platforms, tests, CI) -->
