@@ -17,14 +17,22 @@ use Symfony\Bundle\FrameworkBundle\Test\KernelTestCase;
  * only when `dmstr_api_configuration` exists before the foreign keys of
  * `webhook_endpoint` are created, so a wrong order fails here.
  *
- * Drops and recreates the schema `public` of the test database
- * ({@see TestDatabase::recreateSchema()}, only for a database whose name
- * ends with `_test`) and leaves it migrated and empty.
+ * Empties the test database (PostgreSQL: drops and recreates the schema
+ * `public`; MySQL: drops every table; {@see TestDatabase::recreateSchema()},
+ * only for a database whose name ends with `_test`) and leaves it migrated
+ * and empty.
+ *
+ * Every migration of the bundle is recorded as executed on every platform,
+ * including `Version20261201180000`, which changes nothing outside MySQL:
+ * a skipped migration would stay pending.
  */
 #[Group('database')]
 final class MigrationTest extends KernelTestCase
 {
-    private const string MIGRATION = 'Dmstr\\Webhook\\Migrations\\Version20261127220000';
+    private const array MIGRATIONS = [
+        'Dmstr\\Webhook\\Migrations\\Version20261127220000',
+        'Dmstr\\Webhook\\Migrations\\Version20261201180000',
+    ];
 
     public function testMigrationsRunOnAnEmptyDatabaseInBundleOrder(): void
     {
@@ -36,7 +44,9 @@ final class MigrationTest extends KernelTestCase
         TestDatabase::migrate($kernel);
 
         $executed = $connection->fetchFirstColumn('SELECT version FROM doctrine_migration_versions ORDER BY version');
-        self::assertContains(self::MIGRATION, $executed);
+        foreach (self::MIGRATIONS as $migration) {
+            self::assertContains($migration, $executed);
+        }
         self::assertNotSame([], array_filter($executed, static fn (string $version): bool => str_starts_with($version, 'Dmstr\\ApiConfiguration\\Migrations\\')));
         self::assertTrue($connection->createSchemaManager()->tablesExist(['dmstr_api_configuration', 'webhook_endpoint', 'webhook_event']));
 

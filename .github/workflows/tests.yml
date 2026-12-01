@@ -16,8 +16,17 @@ jobs:
       fail-fast: false
       matrix:
         php: ["8.5"]
-    name: PHPUnit (PHP ${{ matrix.php }})
+        database: [postgresql, mysql]
+        include:
+          - database: postgresql
+            database_url: "postgresql://app:app@127.0.0.1:5432/webhook_test?serverVersion=16&charset=utf8"
+          - database: mysql
+            database_url: "mysql://app:app@127.0.0.1:3306/webhook_test?serverVersion=8.0.40&charset=utf8mb4"
+    name: PHPUnit (PHP ${{ matrix.php }}, ${{ matrix.database }})
 
+    # PostgreSQL runs as a service container in every job (services cannot
+    # depend on the matrix); the MySQL job starts MySQL itself below, because
+    # a service container takes no server options.
     services:
       postgres:
         image: postgres:16
@@ -34,15 +43,47 @@ jobs:
           --health-retries 10
 
     env:
-      DATABASE_URL: "postgresql://app:app@127.0.0.1:5432/webhook_test?serverVersion=16&charset=utf8"
+      DATABASE_URL: ${{ matrix.database_url }}
 
     steps:
       - uses: actions/checkout@v4
 
+      # The server character set and collation of the consuming
+      # applications. The health check pings over TCP, which the temporary
+      # server of the image's first-start initialisation does not listen on,
+      # so "healthy" means the final server is up.
+      - name: Start MySQL 8
+        if: matrix.database == 'mysql'
+        run: |
+          docker run --detach --name mysql --publish 3306:3306 \
+            --env MYSQL_ROOT_PASSWORD=root \
+            --env MYSQL_DATABASE=webhook_test \
+            --env MYSQL_USER=app \
+            --env MYSQL_PASSWORD=app \
+            --health-cmd "mysqladmin ping --host=127.0.0.1 --user=app --password=app --silent" \
+            --health-interval 5s \
+            --health-timeout 5s \
+            --health-retries 30 \
+            mysql:8.0 \
+            --character-set-server=utf8mb4 \
+            --collation-server=utf8mb4_unicode_ci
+          for attempt in $(seq 1 60); do
+            status="$(docker inspect --format '{{.State.Health.Status}}' mysql)"
+            if [ "${status}" = "healthy" ]; then
+              docker exec mysql mysql --user=app --password=app \
+                --execute="SELECT VERSION(), @@character_set_database, @@collation_database" \
+                webhook_test
+              exit 0
+            fi
+            sleep 2
+          done
+          docker logs mysql
+          exit 1
+
       - uses: shivammathur/setup-php@v2
         with:
           php-version: ${{ matrix.php }}
-          extensions: pdo_pgsql, mbstring, sodium
+          extensions: pdo_pgsql, pdo_mysql, mbstring, sodium
           coverage: none
 
       - run: composer validate --strict
@@ -52,5 +93,7 @@ jobs:
       - name: Unit tests
         run: vendor/bin/phpunit --testsuite unit
 
-      - name: Integration tests (kernel and PostgreSQL, group database included)
+      - name: Integration tests (kernel and ${{ matrix.database }}, group database included)
         run: vendor/bin/phpunit --testsuite integration
+
+# - revised 2026-12-01 (matrix over PostgreSQL 16 and MySQL 8.0)

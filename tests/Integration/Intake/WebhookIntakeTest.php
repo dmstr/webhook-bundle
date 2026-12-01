@@ -9,12 +9,10 @@ namespace Dmstr\Webhook\Tests\Integration\Intake;
 use ApiPlatform\Symfony\Bundle\Test\ApiTestCase;
 use ApiPlatform\Symfony\Bundle\Test\Client;
 use Dmstr\Webhook\Adapter\StandardWebhooksParser;
-use Dmstr\Webhook\Entity\WebhookEndpoint;
 use Dmstr\Webhook\Entity\WebhookEvent;
 use Dmstr\Webhook\Tests\Kernel\TestDatabase;
 use Dmstr\Webhook\Tests\Kernel\TestKernel;
 use Doctrine\DBAL\Connection;
-use Doctrine\DBAL\Types\Types;
 use Doctrine\ORM\EntityManagerInterface;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Group;
@@ -38,7 +36,8 @@ use Symfony\Component\Uid\Uuid;
  *
  * Endpoints carry the slug prefix {@see PREFIX} plus a random suffix (the
  * filesystem rate-limiter pool persists across tests); their events go
- * with them (ON DELETE CASCADE).
+ * with them (ON DELETE CASCADE). The queries are portable between
+ * PostgreSQL and MySQL ({@see TestDatabase}).
  */
 #[Group('database')]
 final class WebhookIntakeTest extends ApiTestCase
@@ -85,7 +84,7 @@ final class WebhookIntakeTest extends ApiTestCase
         self::assertSame(hash('sha256', $body), $row['dedupe_key']);
         self::assertSame($body, $row['payload']);
         self::assertNull($row['event_time']);
-        self::assertTrue(Uuid::isValid((string) $row['id']));
+        self::assertTrue(Uuid::isValid(TestDatabase::uuid($this->dbal(), $row['id'])));
 
         $second = $this->deliver($slug, $body, ['X-Webhook-Token' => $token]);
         self::assertSame(202, $second->getStatusCode());
@@ -101,7 +100,7 @@ final class WebhookIntakeTest extends ApiTestCase
         $slug = $this->endpoint('race', ['secret' => $token]);
         $body = self::body();
         // The row a concurrent delivery inserted between our lookup and insert.
-        $this->insertEvent($slug, hash('sha256', $body));
+        TestDatabase::insertEvent($this->dbal(), $this->endpointId($slug), hash('sha256', $body));
 
         $response = $this->deliver($slug, $body, ['X-Webhook-Token' => $token]);
 
@@ -204,6 +203,69 @@ final class WebhookIntakeTest extends ApiTestCase
         self::assertSame('invoice.paid', $row['type']);
         self::assertNotNull($row['event_time']);
         $this->assertNoSecretInLog($token, $whsec);
+    }
+
+    /**
+     * Dedupe keys are compared exactly on every database: two Standard
+     * Webhooks deliveries whose message ids differ only in letter case are
+     * two events (on MySQL the column has a binary collation, see
+     * `Dmstr\Webhook\Migrations\Version20261201180000`), and a repeated id
+     * is still a duplicate answered with the same 202.
+     */
+    public function testDedupeKeysThatDifferOnlyInLetterCaseAreTwoEvents(): void
+    {
+        $whsec = 'whsec_'.base64_encode(random_bytes(32));
+        $slug = $this->endpoint('case', ['sourceType' => 'standard_webhooks', 'secret' => $whsec]);
+        $now = TestKernel::frozenNow();
+
+        foreach (['msg_CaseKey', 'msg_casekey', 'msg_CaseKey'] as $attempt => $messageId) {
+            $body = self::body();
+            $response = $this->deliver($slug, $body, self::signed($whsec, $messageId, $now + $attempt, $body));
+            self::assertSame(202, $response->getStatusCode(), $messageId);
+            self::assertSame(['status' => 'accepted'], json_decode((string) $response->getContent(), true));
+        }
+
+        self::assertSame(2, $this->events($slug));
+        $keys = $this->dbal()->fetchFirstColumn('SELECT e.dedupe_key FROM webhook_event e JOIN webhook_endpoint p ON p.id = e.endpoint_id WHERE p.slug = ?', [$slug]);
+        sort($keys);
+        self::assertSame(['msg_CaseKey', 'msg_casekey'], $keys);
+        $this->assertEntityManagerOpen();
+    }
+
+    /**
+     * A body of the maximum body cap (1 MiB, the bundle default) is stored
+     * byte for byte, multibyte characters included: the payload column is
+     * TEXT on PostgreSQL and LONGTEXT on MySQL (a MySQL TEXT ends at
+     * 64 KiB). Read back with plain DBAL and through a cleared
+     * EntityManager; compared by length and hash, so a failure does not
+     * print a mebibyte.
+     */
+    public function testAPayloadOfOneMebibyteIsStoredCompletely(): void
+    {
+        $token = self::token();
+        $slug = $this->endpoint('mebibyte', ['secret' => $token]);
+        $head = '{"marker":"'.self::PAYLOAD_MARKER.'","text":"äöü € ';
+        $tail = '"}';
+        $padding = 1048576 - \strlen($head) - \strlen($tail);
+        $body = $head.substr(str_repeat(bin2hex(random_bytes(32)), intdiv($padding, 64) + 1), 0, $padding).$tail;
+        self::assertSame(1048576, \strlen($body));
+
+        $response = $this->deliver($slug, $body, ['X-Webhook-Token' => $token]);
+        self::assertSame(202, $response->getStatusCode(), (string) $response->getContent());
+        self::assertSame(1, $this->events($slug));
+
+        $stored = $this->dbal()->fetchOne('SELECT e.payload FROM webhook_event e JOIN webhook_endpoint p ON p.id = e.endpoint_id WHERE p.slug = ?', [$slug]);
+        self::assertIsString($stored);
+        self::assertSame(\strlen($body), \strlen($stored));
+        self::assertSame(hash('sha256', $body), hash('sha256', $stored));
+
+        /** @var EntityManagerInterface $entityManager */
+        $entityManager = $this->client->getContainer()->get('doctrine.orm.entity_manager');
+        $entityManager->clear();
+        $event = $entityManager->getRepository(WebhookEvent::class)->findOneBy(['dedupeKey' => hash('sha256', $body)]);
+        self::assertInstanceOf(WebhookEvent::class, $event);
+        self::assertSame(\strlen($body), \strlen($event->getPayload()));
+        self::assertSame(hash('sha256', $body), hash('sha256', $event->getPayload()));
     }
 
     /**
@@ -405,7 +467,7 @@ final class WebhookIntakeTest extends ApiTestCase
 
     private function endpointId(string $slug): string
     {
-        return (string) $this->dbal()->fetchOne('SELECT id FROM webhook_endpoint WHERE slug = ?', [$slug]);
+        return TestDatabase::endpointId($this->dbal(), $slug);
     }
 
     /**
@@ -465,26 +527,6 @@ final class WebhookIntakeTest extends ApiTestCase
     private function events(string $slug): int
     {
         return (int) $this->dbal()->fetchOne('SELECT count(*) FROM webhook_event e JOIN webhook_endpoint p ON p.id = e.endpoint_id WHERE p.slug = ?', [$slug]);
-    }
-
-    private function insertEvent(string $slug, string $dedupeKey): void
-    {
-        $this->dbal()->insert(WebhookEvent::TABLE, [
-            'id' => Uuid::v7(),
-            'endpoint_id' => Uuid::fromString($this->endpointId($slug)),
-            'source' => '/webhook/'.$slug,
-            'type' => 'webhook.passthrough',
-            'event_time' => null,
-            'status' => WebhookEvent::STATUS_RECEIVED,
-            'dedupe_key' => $dedupeKey,
-            'payload' => '{}',
-            'received_at' => new \DateTimeImmutable(),
-        ], [
-            'id' => 'uuid',
-            'endpoint_id' => 'uuid',
-            'event_time' => Types::DATETIMETZ_IMMUTABLE,
-            'received_at' => Types::DATETIMETZ_IMMUTABLE,
-        ]);
     }
 
     private function assertEntityManagerOpen(): void
@@ -567,11 +609,7 @@ final class WebhookIntakeTest extends ApiTestCase
         }
         /** @var Connection $database */
         $database = static::getContainer()->get('doctrine.dbal.default_connection');
-        $database->executeStatement(
-            'DELETE FROM dmstr_log_entries WHERE object_class = ? AND object_id IN (SELECT id::text FROM webhook_endpoint WHERE slug LIKE ?)',
-            [WebhookEndpoint::class, self::PREFIX.'%'],
-        );
-        $database->executeStatement('DELETE FROM webhook_endpoint WHERE slug LIKE ?', [self::PREFIX.'%']);
+        TestDatabase::removeEndpoints($database, self::PREFIX);
         static::ensureKernelShutdown();
     }
 }

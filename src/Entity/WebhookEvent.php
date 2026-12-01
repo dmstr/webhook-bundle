@@ -125,6 +125,10 @@ class WebhookEvent
     #[Groups([self::GROUP_LIST])]
     private ?string $reason = null;
 
+    // Compared exactly by the unique index on every platform: on MySQL and
+    // MariaDB the column has a binary collation, which
+    // Dmstr\Webhook\Doctrine\DedupeKeyCollationListener adds to the
+    // generated schema (no mapping option, so other platforms keep theirs).
     #[ORM\Column(name: 'dedupe_key', type: Types::STRING, length: self::MAX_DEDUPE_KEY_LENGTH)]
     #[ApiProperty(description: 'Idempotency key of the delivery, unique per endpoint.')]
     #[Groups([self::GROUP_LIST])]
@@ -150,7 +154,12 @@ class WebhookEvent
     #[Groups([self::GROUP_LIST])]
     private ?string $error = null;
 
-    /** The raw request body; in no serialization group (never in a list response). */
+    /**
+     * The raw request body; in no serialization group (never in a list
+     * response). TEXT without a length on purpose: TEXT on PostgreSQL and
+     * LONGTEXT on MySQL, so the column holds the maximum body cap of 1 MiB
+     * on both (a length up to 65535 would make it a 64 KiB TEXT on MySQL).
+     */
     #[ORM\Column(type: Types::TEXT)]
     private string $payload;
 

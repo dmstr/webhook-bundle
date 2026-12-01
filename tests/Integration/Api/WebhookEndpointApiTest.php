@@ -26,7 +26,8 @@ use Symfony\Contracts\HttpClient\ResponseInterface;
  * type.
  *
  * Endpoints carry the slug prefix {@see PREFIX} and are removed by SQL,
- * together with their audit entries.
+ * together with their audit entries ({@see TestDatabase::removeEndpoints()},
+ * portable between PostgreSQL and MySQL).
  */
 #[Group('database')]
 final class WebhookEndpointApiTest extends ApiTestCase
@@ -95,7 +96,7 @@ final class WebhookEndpointApiTest extends ApiTestCase
     {
         $id = self::create('encrypted');
 
-        $ciphertext = (string) self::dbal()->fetchOne('SELECT secret_ciphertext FROM webhook_endpoint WHERE id = ?', [$id]);
+        $ciphertext = self::ciphertext($id);
         self::assertNotSame('', $ciphertext);
         self::assertStringNotContainsString(self::SECRET, $ciphertext);
         self::assertSame(self::SECRET, self::secretOf($id));
@@ -105,7 +106,7 @@ final class WebhookEndpointApiTest extends ApiTestCase
     {
         $id = self::create('keep');
         $changedAt = self::request('GET', self::ENDPOINTS.'/'.$id)->toArray()['secretChangedAt'];
-        $ciphertext = self::dbal()->fetchOne('SELECT secret_ciphertext FROM webhook_endpoint WHERE id = ?', [$id]);
+        $ciphertext = self::ciphertext($id);
 
         $omitted = self::request('PATCH', self::ENDPOINTS.'/'.$id, ['actorHandle' => 'bot']);
         self::assertSame(200, $omitted->getStatusCode(), $omitted->getContent(false));
@@ -113,7 +114,7 @@ final class WebhookEndpointApiTest extends ApiTestCase
         self::assertSame(200, $masked->getStatusCode(), $masked->getContent(false));
 
         self::assertSame($changedAt, $masked->toArray()['secretChangedAt']);
-        self::assertSame($ciphertext, self::dbal()->fetchOne('SELECT secret_ciphertext FROM webhook_endpoint WHERE id = ?', [$id]));
+        self::assertSame($ciphertext, self::ciphertext($id));
         self::assertSame(self::SECRET, self::secretOf($id));
     }
 
@@ -147,10 +148,10 @@ final class WebhookEndpointApiTest extends ApiTestCase
     public function testAuditEntriesCarryTheActorButNeverTheSecret(): void
     {
         $id = self::create('audit');
-        $first = (string) self::dbal()->fetchOne('SELECT secret_ciphertext FROM webhook_endpoint WHERE id = ?', [$id]);
+        $first = self::ciphertext($id);
         sleep(1);
         self::assertSame(200, self::request('PATCH', self::ENDPOINTS.'/'.$id, ['secret' => self::ROTATED, 'ipAllowlist' => ['198.51.100.7']])->getStatusCode());
-        $second = (string) self::dbal()->fetchOne('SELECT secret_ciphertext FROM webhook_endpoint WHERE id = ?', [$id]);
+        $second = self::ciphertext($id);
 
         $entries = self::dbal()->fetchAllAssociative(
             'SELECT action, username, data FROM dmstr_log_entries WHERE object_class = ? AND object_id = ? ORDER BY version',
@@ -195,7 +196,7 @@ final class WebhookEndpointApiTest extends ApiTestCase
             self::assertSame($expected, self::request('POST', self::ENDPOINTS, self::body('gate-post'), $headers)->getStatusCode());
             self::assertSame($expected, self::request('PATCH', self::ENDPOINTS.'/'.$id, ['active' => false], $headers)->getStatusCode());
             self::assertSame($expected, self::request('DELETE', self::ENDPOINTS.'/'.$id, null, $headers)->getStatusCode());
-            self::assertTrue((bool) self::dbal()->fetchOne('SELECT active FROM webhook_endpoint WHERE id = ?', [$id]));
+            self::assertTrue((bool) self::dbal()->fetchOne('SELECT active FROM webhook_endpoint WHERE id = ?', [$id], ['uuid']));
         }
     }
 
@@ -324,6 +325,12 @@ final class WebhookEndpointApiTest extends ApiTestCase
         return array_column($response->toArray(false)['violations'] ?? [], 'message', 'propertyPath');
     }
 
+    /** The stored ciphertext of the endpoint's secret. */
+    private static function ciphertext(string $id): string
+    {
+        return (string) self::dbal()->fetchOne('SELECT secret_ciphertext FROM webhook_endpoint WHERE id = ?', [$id], ['uuid']);
+    }
+
     private static function dbal(): Connection
     {
         if (null === static::$kernel) {
@@ -338,17 +345,8 @@ final class WebhookEndpointApiTest extends ApiTestCase
     private static function cleanUp(): void
     {
         TestDatabase::migrate(static::$kernel ?? static::bootKernel());
-        $database = self::dbal();
-        $database->executeStatement(
-            'DELETE FROM dmstr_log_entries WHERE object_class = ? AND object_id IN (SELECT id::text FROM webhook_endpoint WHERE slug LIKE ?)',
-            [WebhookEndpoint::class, self::PREFIX.'%'],
-        );
-        $database->executeStatement('DELETE FROM webhook_endpoint WHERE slug LIKE ?', [self::PREFIX.'%']);
-        // Entries of endpoints deleted through the API.
-        $database->executeStatement(
-            'DELETE FROM dmstr_log_entries WHERE object_class = ? AND object_id NOT IN (SELECT id::text FROM webhook_endpoint)',
-            [WebhookEndpoint::class],
-        );
+        // Also the audit entries of endpoints deleted through the API.
+        TestDatabase::removeEndpoints(self::dbal(), self::PREFIX);
         static::ensureKernelShutdown();
     }
 }
