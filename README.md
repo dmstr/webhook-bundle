@@ -58,7 +58,7 @@ return [
 ];
 ```
 
-The bundle prepends its Doctrine mapping, its API Platform resource path and its migrations path (namespace `Dmstr\Webhook\Migrations`). Run the migrations:
+The bundle prepends its Doctrine mapping and its migrations path (namespace `Dmstr\Webhook\Migrations`). API Platform discovers the bundle's resources through the registered bundle (its `src/Entity` directory); the bundle does not touch `api_platform.mapping.paths`, so the application's own paths, or API Platform's default directories when the application sets none, stay as they are. Run the migrations:
 
 ```bash
 php bin/console doctrine:migrations:migrate
