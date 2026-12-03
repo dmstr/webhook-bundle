@@ -28,6 +28,8 @@ use Symfony\Component\HttpFoundation\Response;
  * A source with fixtures extends this class with its own data provider
  * and calls {@see self::check()} per row and mode; its adapter must be
  * enabled in {@see \Dmstr\Webhook\Tests\Kernel\TestKernel::ADAPTERS}.
+ * With {@see \Dmstr\Webhook\Tests\Support\FixtureSequenceTests} it also
+ * runs the source's sequences through the three steps of this class.
  *
  * Endpoints carry the slug prefix {@see self::PREFIX}; their events and
  * routes go with them (ON DELETE CASCADE, {@see TestDatabase::removeEndpoints()}).
@@ -189,6 +191,34 @@ abstract class IntakeMatrixDatabaseTestCase extends ApiTestCase
         return $rows;
     }
 
+    /**
+     * The endpoint of a sequence ({@see \Dmstr\Webhook\Tests\Support\FixtureSequenceTests}); its slug.
+     */
+    protected function createSequenceEndpoint(IntakeCase $case, EndpointMode $mode): string
+    {
+        return $this->endpointFor($case, $mode)[0];
+    }
+
+    /**
+     * One delivery of a sequence; the HTTP status.
+     *
+     * @param array<string, string> $headers
+     */
+    protected function deliverInSequence(string $slug, array $headers, string $body, ?string $pathSecret): int
+    {
+        return $this->deliver($slug, $headers, $body, $pathSecret)->getStatusCode();
+    }
+
+    /**
+     * The event rows of a sequence as `[status, reason]`, oldest first.
+     *
+     * @return list<array{string, string|null}>
+     */
+    protected function sequenceEvents(string $slug): array
+    {
+        return array_map(static fn (array $row): array => [(string) $row['status'], null === $row['reason'] ? null : (string) $row['reason']], $this->eventRows($slug));
+    }
+
     protected function dbal(): Connection
     {
         /** @var Connection $connection */
@@ -209,3 +239,5 @@ abstract class IntakeMatrixDatabaseTestCase extends ApiTestCase
         static::ensureKernelShutdown();
     }
 }
+
+// - revised 2026-12-03 (steps of the shared sequence runner FixtureSequenceTests)

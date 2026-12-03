@@ -16,14 +16,15 @@ use Symfony\Component\Yaml\Yaml;
  *
  *     # file generated with AI assistance: …
  *     # <source and version> delivery, anonymised: <what it is>
- *     origin: captured | derived from <fixture> (<what changed>)
+ *     origin: captured | documented (<source of the shape>) | derived from <fixture> (<what changed>)
  *     headers: {Content-Type: …, …}
  *     body: |
  *       { pretty-printed JSON, the field names, nesting and types of a real delivery }
  *
  * `captured` files keep the structure of a real delivery with neutral
- * values; `derived` files change single values of another fixture of the
- * same source ({@see self::ORIGIN_PATTERN}, {@see self::derivedFrom()}).
+ * values; `documented` files follow the payload a source documents, every
+ * value invented, for sources without recorded deliveries; `derived` files
+ * change single values of another fixture of the same source ({@see self::ORIGIN_PATTERN}, {@see self::derivedFrom()}).
  * A source's own class (e.g. {@see GitlabFixtures}) holds one instance and
  * the identities its files use.
  */
@@ -32,8 +33,8 @@ final class FixtureSet
     /** The keys of a fixture file, in this order. */
     public const array KEYS = ['origin', 'headers', 'body'];
 
-    /** The `origin` of a fixture: captured, or derived from another fixture of the same source. */
-    public const string ORIGIN_PATTERN = '/^(captured|derived from [a-z0-9-]+ \(.+\))$/';
+    /** The `origin` of a fixture: captured, documented (built from the source's documentation), or derived from another fixture of the same source. */
+    public const string ORIGIN_PATTERN = '/^(captured|documented \(.+\)|derived from [a-z0-9-]+ \(.+\))$/';
 
     /** @var array<string, array{origin: string, headers: array<string, string>, body: string}> by file path */
     private static array $loaded = [];
@@ -158,9 +159,11 @@ final class FixtureSet
         return array_values(array_unique($texts));
     }
 
-    /** The fixture an `origin` is derived from; null for a captured one. */
+    /** The fixture an `origin` is derived from; null for a captured or documented one. */
     public static function derivedFrom(string $origin): ?string
     {
         return str_starts_with($origin, 'derived from ') ? explode(' ', $origin)[2] : null;
     }
 }
+
+// - revised 2026-12-03 (origin `documented` for fixtures built from a source's documentation)
