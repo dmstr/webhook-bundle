@@ -1,0 +1,84 @@
+# file generated with AI assistance: Claude Code - 2026-12-03 23:08:00 UTC
+# Basecamp 4 delivery, built from the API documentation: kanban_card_moved, a card moved to another column
+origin: 'documented (Basecamp API docs, sections/webhooks.md: payload and headers in the documented shape, every value invented; the kind kanban_card_moved is not in the documented list of kinds but is used by the host application)'
+headers:
+  Content-Type: 'application/json'
+  User-Agent: 'Basecamp3 Webhook'
+  X-Request-Id: '3a7f0d85-6e4b-4cb9-92a5-8b0e4f6c1d73'
+body: |
+  {
+    "id": 61000004,
+    "kind": "kanban_card_moved",
+    "details": {},
+    "created_at": "2026-02-10T10:30:00.000Z",
+    "recording": {
+      "id": 62000003,
+      "status": "active",
+      "visible_to_clients": false,
+      "created_at": "2026-02-10T10:00:00.000Z",
+      "updated_at": "2026-02-10T10:30:00.000Z",
+      "title": "Sample card for webhook fixtures",
+      "inherits_status": true,
+      "type": "Kanban::Card",
+      "url": "https://basecamp.example.com/4107733/buckets/70200001/card_tables/cards/62000003.json",
+      "app_url": "https://basecamp.example.com/4107733/buckets/70200001/card_tables/cards/62000003",
+      "subscription_url": "https://basecamp.example.com/4107733/buckets/70200001/recordings/62000003/subscription.json",
+      "comments_count": 0,
+      "comments_url": "https://basecamp.example.com/4107733/buckets/70200001/recordings/62000003/comments.json",
+      "parent": {
+        "id": 62000201,
+        "title": "Done",
+        "type": "Kanban::Column",
+        "url": "https://basecamp.example.com/4107733/buckets/70200001/card_tables/columns/62000201.json",
+        "app_url": "https://basecamp.example.com/4107733/buckets/70200001/card_tables/columns/62000201"
+      },
+      "bucket": {
+        "id": 70200001,
+        "name": "Sample Project",
+        "type": "Project"
+      },
+      "creator": {
+        "id": 88000031,
+        "attachable_sgid": "sgid-fixture-person-88000031",
+        "name": "Ann Example",
+        "email_address": "ann@example.com",
+        "personable_type": "User",
+        "title": "Sample Role",
+        "bio": null,
+        "created_at": "2026-01-05T08:00:00.000Z",
+        "updated_at": "2026-01-05T08:00:00.000Z",
+        "admin": false,
+        "owner": false,
+        "client": false,
+        "employee": true,
+        "time_zone": "Etc/UTC",
+        "avatar_url": "https://basecamp.example.com/4107733/people/88000031/avatar",
+        "company": {
+          "id": 40500001,
+          "name": "Example Company"
+        }
+      },
+      "content": "<div>A sample card with a checklist.</div>"
+    },
+    "creator": {
+      "id": 88000031,
+      "attachable_sgid": "sgid-fixture-person-88000031",
+      "name": "Ann Example",
+      "email_address": "ann@example.com",
+      "personable_type": "User",
+      "title": "Sample Role",
+      "bio": null,
+      "created_at": "2026-01-05T08:00:00.000Z",
+      "updated_at": "2026-01-05T08:00:00.000Z",
+      "admin": false,
+      "owner": false,
+      "client": false,
+      "employee": true,
+      "time_zone": "Etc/UTC",
+      "avatar_url": "https://basecamp.example.com/4107733/people/88000031/avatar",
+      "company": {
+        "id": 40500001,
+        "name": "Example Company"
+      }
+    }
+  }

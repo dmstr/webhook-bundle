@@ -1,0 +1,84 @@
+# file generated with AI assistance: Claude Code - 2026-12-03 23:08:00 UTC
+# Basecamp 4 delivery, built from the API documentation: message_content_updated, the content of the message edited
+origin: 'derived from message-created (event id, kind message_content_updated, times, recording content, details)'
+headers:
+  Content-Type: 'application/json'
+  User-Agent: 'Basecamp3 Webhook'
+  X-Request-Id: '7ebd41c9-ac8f-40fd-96e9-cf4c8d0a5b17'
+body: |
+  {
+    "id": 61000007,
+    "kind": "message_content_updated",
+    "details": {},
+    "created_at": "2026-02-10T11:00:00.000Z",
+    "recording": {
+      "id": 62000001,
+      "status": "active",
+      "visible_to_clients": false,
+      "created_at": "2026-02-10T09:15:00.000Z",
+      "updated_at": "2026-02-10T11:00:00.000Z",
+      "title": "Sample message for webhook fixtures",
+      "inherits_status": true,
+      "type": "Message",
+      "url": "https://basecamp.example.com/4107733/buckets/70200001/messages/62000001.json",
+      "app_url": "https://basecamp.example.com/4107733/buckets/70200001/messages/62000001",
+      "subscription_url": "https://basecamp.example.com/4107733/buckets/70200001/recordings/62000001/subscription.json",
+      "comments_count": 0,
+      "comments_url": "https://basecamp.example.com/4107733/buckets/70200001/recordings/62000001/comments.json",
+      "parent": {
+        "id": 62000100,
+        "title": "Message Board",
+        "type": "Message::Board",
+        "url": "https://basecamp.example.com/4107733/buckets/70200001/message_boards/62000100.json",
+        "app_url": "https://basecamp.example.com/4107733/buckets/70200001/message_boards/62000100"
+      },
+      "bucket": {
+        "id": 70200001,
+        "name": "Sample Project",
+        "type": "Project"
+      },
+      "creator": {
+        "id": 88000031,
+        "attachable_sgid": "sgid-fixture-person-88000031",
+        "name": "Ann Example",
+        "email_address": "ann@example.com",
+        "personable_type": "User",
+        "title": "Sample Role",
+        "bio": null,
+        "created_at": "2026-01-05T08:00:00.000Z",
+        "updated_at": "2026-01-05T08:00:00.000Z",
+        "admin": false,
+        "owner": false,
+        "client": false,
+        "employee": true,
+        "time_zone": "Etc/UTC",
+        "avatar_url": "https://basecamp.example.com/4107733/people/88000031/avatar",
+        "company": {
+          "id": 40500001,
+          "name": "Example Company"
+        }
+      },
+      "content": "<div>A sample message with a short paragraph, edited.</div>"
+    },
+    "creator": {
+      "id": 88000031,
+      "attachable_sgid": "sgid-fixture-person-88000031",
+      "name": "Ann Example",
+      "email_address": "ann@example.com",
+      "personable_type": "User",
+      "title": "Sample Role",
+      "bio": null,
+      "created_at": "2026-01-05T08:00:00.000Z",
+      "updated_at": "2026-01-05T08:00:00.000Z",
+      "admin": false,
+      "owner": false,
+      "client": false,
+      "employee": true,
+      "time_zone": "Etc/UTC",
+      "avatar_url": "https://basecamp.example.com/4107733/people/88000031/avatar",
+      "company": {
+        "id": 40500001,
+        "name": "Example Company"
+      }
+    }
+  }

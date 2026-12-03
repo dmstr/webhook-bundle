@@ -6,6 +6,7 @@ declare(strict_types=1);
 
 namespace Dmstr\Webhook\Tests\Unit\Fixtures;
 
+use Dmstr\Webhook\Tests\Support\Basecamp4Fixtures;
 use Dmstr\Webhook\Tests\Support\FixtureSet;
 use Dmstr\Webhook\Tests\Support\GitlabFixtures;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -14,7 +15,8 @@ use Symfony\Component\Yaml\Yaml;
 
 /**
  * Guards the anonymisation of the fixtures under `tests/Fixtures/`, which
- * are derived from real deliveries but published with this package. Every
+ * are derived from real deliveries (or, for Basecamp 4, built from the
+ * source's documentation) and published with this package. Every
  * source with fixtures is one entry of {@see self::sources()}; every
  * fixture file belongs to one of them.
  *
@@ -24,7 +26,7 @@ use Symfony\Component\Yaml\Yaml;
  * URLs, SSH remotes, e-mail addresses and headers such as
  * `X-Gitlab-Instance`; no placeholder that a source writes for a redacted
  * value; no avatar service; ASCII only; every fixture says whether it is
- * captured or derived; the source's headers carry fixture values only
+ * captured, documented or derived; the source's headers carry fixture values only
  * (e.g. every token is a fixture token).
  *
  * Layer 2, local only: with the source's environment variable
@@ -89,6 +91,34 @@ final class FixtureAnonymisationTest extends TestCase
                     '0000000000000000000000000000000000000000',
                     // URL path keywords of the source.
                     'avatar', 'merge_requests', 'issues', 'commit',
+                ],
+            ],
+            // No recorded deliveries: every fixture is documented or derived,
+            // every value invented; layer 2 runs only once captures exist.
+            'basecamp4' => [
+                'fixtures' => Basecamp4Fixtures::set(),
+                'minFixtures' => 17,
+                'allowedHosts' => ['basecamp.example.com', 'example.com'],
+                'headers' => [
+                    'Content-Type' => 'application/json',
+                    'User-Agent' => 'Basecamp3 Webhook',
+                ],
+                'headerPatterns' => [
+                    'X-Request-Id' => '/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/',
+                ],
+                'cleanSample' => '"app_url": "https://basecamp.example.com/4107733/buckets/70200001/messages/62000001", "avatar_url": "https://basecamp.example.com/4107733/people/88000031/avatar", "email_address": "ann@example.com", "content": "<div>Sample <a href=\\"https://example.com/a\\">link</a></div>"',
+                'capturesEnv' => 'WEBHOOK_RAW_CAPTURES_DIR_BASECAMP4',
+                'structural' => [
+                    'application/json', 'Basecamp3 Webhook',
+                    'Message', 'Comment', 'Kanban::Card', 'Kanban::Column', 'Kanban::Step', 'Message::Board',
+                    'Todo', 'Todolist', 'Document', 'Upload', 'Question', 'Schedule::Entry', 'Vault',
+                    'Project', 'User', 'Agent', 'active', 'archived', 'trashed', 'Etc/UTC',
+                    'message_created', 'message_content_updated', 'message_title_updated', 'message_trashed',
+                    'comment_created', 'kanban_card_created', 'kanban_card_moved', 'todo_created', 'todo_completed',
+                    'notified_recipient_ids',
+                    // URL path keywords of the source.
+                    'buckets', 'messages', 'message_boards', 'comments', 'card_tables', 'cards', 'columns',
+                    'recordings', 'subscription', 'people', 'avatar', 'todos', 'todolists', 'webhooks',
                 ],
             ],
         ];
@@ -185,6 +215,14 @@ final class FixtureAnonymisationTest extends TestCase
             'other e-mail domain' => '"email": "someone@mail.other-host.test"',
             'other instance' => "X-Gitlab-Instance: 'https://gitlab.other-host.test'",
             'not ASCII' => '"name": "J'."\u{fc}".'rgen"',
+            // Basecamp forms: avatar and app URLs, e-mail address fields, HTML content.
+            'avatar on another host' => '"avatar_url": "https://assets.other-host.test/4107733/people/1/avatar"',
+            'app URL on another host' => '"app_url": "https://app.other-host.test/4107733/buckets/1/messages/2"',
+            'API URL on another host' => '"url": "https://api.other-host.test/4107733/buckets/1/messages/2.json"',
+            'e-mail address field' => '"email_address": "someone@other-host.test"',
+            'link in HTML content' => '"content": "<div><a href=\\"https://www.other-host.test/x\\">x</a></div>"',
+            'e-mail in HTML content' => '"content": "<div>Write to someone@other-host.test</div>"',
+            'not ASCII in HTML content' => '"content": "<div>Caf'."\u{e9}".'</div>"',
         ];
         foreach ($samples as $name => $sample) {
             self::assertNotSame([], self::structuralViolations($sample, $definition['allowedHosts']), $name);
@@ -359,3 +397,4 @@ final class FixtureAnonymisationTest extends TestCase
 }
 
 // - revised 2026-12-03 (sources as entries of one definition per source)
+// - revised 2026-12-03 (Basecamp 4 source: documented fixtures, its headers, hosts and broken samples)

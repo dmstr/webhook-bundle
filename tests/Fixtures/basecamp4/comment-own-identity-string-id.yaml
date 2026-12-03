@@ -1,0 +1,86 @@
+# file generated with AI assistance: Claude Code - 2026-12-03 23:08:00 UTC
+# Basecamp 4 delivery, built from the API documentation: comment_created by the own identity, its id as a string
+origin: 'derived from comment-own-identity (event id; top-level creator.id as a string of digits)'
+headers:
+  Content-Type: 'application/json'
+  User-Agent: 'Basecamp3 Webhook'
+  X-Request-Id: 'f635c941-24f7-4815-bec6-47ce582d349f'
+body: |
+  {
+    "id": 61000012,
+    "kind": "comment_created",
+    "details": {
+      "notified_recipient_ids": [
+        88000031
+      ]
+    },
+    "created_at": "2026-02-10T09:25:00.000Z",
+    "recording": {
+      "id": 62000004,
+      "status": "active",
+      "visible_to_clients": false,
+      "created_at": "2026-02-10T09:20:00.000Z",
+      "updated_at": "2026-02-10T09:20:00.000Z",
+      "title": "Re: Sample message for webhook fixtures",
+      "inherits_status": true,
+      "type": "Comment",
+      "url": "https://basecamp.example.com/4107733/buckets/70200001/comments/62000004.json",
+      "app_url": "https://basecamp.example.com/4107733/buckets/70200001/comments/62000004",
+      "subscription_url": "https://basecamp.example.com/4107733/buckets/70200001/recordings/62000004/subscription.json",
+      "parent": {
+        "id": 62000001,
+        "title": "Sample message for webhook fixtures",
+        "type": "Message",
+        "url": "https://basecamp.example.com/4107733/buckets/70200001/messages/62000001.json",
+        "app_url": "https://basecamp.example.com/4107733/buckets/70200001/messages/62000001"
+      },
+      "bucket": {
+        "id": 70200001,
+        "name": "Sample Project",
+        "type": "Project"
+      },
+      "creator": {
+        "id": 88000900,
+        "attachable_sgid": "sgid-fixture-person-88000900",
+        "name": "Agent Example",
+        "email_address": "agent-example@example.com",
+        "personable_type": "User",
+        "title": "Sample Bot",
+        "bio": null,
+        "created_at": "2026-01-05T08:00:00.000Z",
+        "updated_at": "2026-01-05T08:00:00.000Z",
+        "admin": false,
+        "owner": false,
+        "client": false,
+        "employee": true,
+        "time_zone": "Etc/UTC",
+        "avatar_url": "https://basecamp.example.com/4107733/people/88000900/avatar",
+        "company": {
+          "id": 40500001,
+          "name": "Example Company"
+        }
+      },
+      "content": "<div>A sample answer written by the bot.</div>"
+    },
+    "creator": {
+      "id": "88000900",
+      "attachable_sgid": "sgid-fixture-person-88000900",
+      "name": "Agent Example",
+      "email_address": "agent-example@example.com",
+      "personable_type": "User",
+      "title": "Sample Bot",
+      "bio": null,
+      "created_at": "2026-01-05T08:00:00.000Z",
+      "updated_at": "2026-01-05T08:00:00.000Z",
+      "admin": false,
+      "owner": false,
+      "client": false,
+      "employee": true,
+      "time_zone": "Etc/UTC",
+      "avatar_url": "https://basecamp.example.com/4107733/people/88000900/avatar",
+      "company": {
+        "id": 40500001,
+        "name": "Example Company"
+      }
+    }
+  }

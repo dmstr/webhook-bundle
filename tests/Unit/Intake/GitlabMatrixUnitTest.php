@@ -8,10 +8,12 @@ namespace Dmstr\Webhook\Tests\Unit\Intake;
 
 use Dmstr\Webhook\Adapter\GitlabParser;
 use Dmstr\Webhook\Model\EndpointMode;
+use Dmstr\Webhook\Tests\Support\FixtureMatrix;
 use Dmstr\Webhook\Tests\Support\GitlabFixtures;
 use Dmstr\Webhook\Tests\Support\GitlabMatrix;
 use Dmstr\Webhook\Tests\Support\IntakeCase;
 use Dmstr\Webhook\Tests\Support\IntakeHarness;
+use Dmstr\Webhook\Tests\Support\IntakeHarnessSequences;
 use Dmstr\Webhook\Tests\Support\RecordingDeliveryHandler;
 use Monolog\LogRecord;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -21,13 +23,16 @@ use PHPUnit\Framework\TestCase;
  * Every GitLab row of {@see GitlabMatrix} in both endpoint modes, without
  * kernel and database ({@see IntakeHarness}): exact status and reason,
  * route, writes, hand-over exactly once with the payload unchanged or none,
- * the duplicate of the same request; the sequences of several deliveries;
+ * the duplicate of the same request; the sequences of several deliveries
+ * (the shared runner {@see IntakeHarnessSequences});
  * an unknown slug; and the log lines of the intake, which carry neither the
  * token nor any text of a fixture. The same rows against the database are
  * {@see \Dmstr\Webhook\Tests\Integration\Intake\GitlabMatrixDatabaseTest}.
  */
 final class GitlabMatrixUnitTest extends TestCase
 {
+    use IntakeHarnessSequences;
+
     /**
      * @return iterable<string, array{IntakeCase}>
      */
@@ -48,35 +53,14 @@ final class GitlabMatrixUnitTest extends TestCase
         new IntakeHarness($this)->check($case, EndpointMode::Handler);
     }
 
-    /**
-     * @return iterable<string, array{array{endpoint: array<string, mixed>, deliveries: list<array{string, array<string, string|null>}>, process: list<array{string, string|null}>, handler: list<array{string, string|null}>}, EndpointMode}>
-     */
-    public static function sequences(): iterable
+    protected static function fixtureMatrix(): FixtureMatrix
     {
-        foreach (GitlabMatrix::sequences() as $name => [$sequence]) {
-            yield $name.' [process]' => [$sequence, EndpointMode::Process];
-            yield $name.' [handler]' => [$sequence, EndpointMode::Handler];
-        }
+        return GitlabMatrix::matrix();
     }
 
-    /**
-     * @param array{endpoint: array<string, mixed>, deliveries: list<array{string, array<string, string|null>}>, process: list<array{string, string|null}>, handler: list<array{string, string|null}>} $sequence
-     */
-    #[DataProvider('sequences')]
-    public function testSequence(array $sequence, EndpointMode $mode): void
+    protected static function fixtureSequences(): iterable
     {
-        $harness = new IntakeHarness($this);
-        $slug = 'gitlab-'.$mode->value;
-        [$endpoint] = $harness->endpointFor(GitlabMatrix::endpointCase($sequence['endpoint']), $mode, $slug);
-
-        foreach ($sequence['deliveries'] as [$fixture, $headers]) {
-            self::assertSame(202, $harness->deliver($slug, GitlabFixtures::headers($fixture, $headers), GitlabFixtures::body($fixture))->statusCode(), $fixture);
-        }
-
-        $expected = EndpointMode::Handler === $mode ? $sequence['handler'] : $sequence['process'];
-        $rows = $harness->store->rowsOf($endpoint);
-        self::assertSame($expected, array_map(static fn (array $row): array => [$row['status'], $row['reason']], $rows));
-        self::assertCount(EndpointMode::Handler === $mode ? \count($rows) : 0, RecordingDeliveryHandler::deliveriesOf($slug));
+        return GitlabMatrix::sequences();
     }
 
     public function testAHandlerEndpointGetsNoteMergeRequestAndTagPushEventsOnceAndUnchanged(): void
@@ -129,3 +113,5 @@ final class GitlabMatrixUnitTest extends TestCase
         }
     }
 }
+
+// - revised 2026-12-03 (sequences through the shared runner IntakeHarnessSequences)
