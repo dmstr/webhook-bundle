@@ -54,7 +54,10 @@ use Symfony\Component\Validator\Constraints as Assert;
  * - actorId, actorHandle: the endpoint's own identity in the source (loop
  *   protection and mention trigger of the adapter).
  * - allowedActorIds, actorRateLimit: the actors that may trigger a run and
- *   their runs per hour; stored here, applied by a later stage.
+ *   their events per hour, applied by the intake in the mode `process`
+ *   ({@see \Dmstr\Webhook\Intake\EventFilter},
+ *   {@see \Dmstr\Webhook\Intake\ActorRateLimiter}); an empty allowlist
+ *   allows nobody.
  * - ipAllowlist: sender addresses and CIDR ranges (IPv4, IPv6); a non-empty
  *   list rejects other senders with 403, an empty list filters nothing.
  * - flowableConnection, replyConnection: connections of
@@ -605,3 +608,4 @@ class WebhookEndpoint
 
 // - revised 2026-12-03 (mode: process or handler, required on create)
 // - revised 2026-12-03 (mode declared ?string to API Platform: null reaches validation)
+// - revised 2026-12-03 (docblock: allowlist and rate limit per actor applied in the mode process)
