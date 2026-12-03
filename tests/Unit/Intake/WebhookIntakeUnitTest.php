@@ -106,7 +106,7 @@ final class WebhookIntakeUnitTest extends TestCase
     public function testUnknownInactiveAndDisabledEndpointsAnswerTheSame404(): void
     {
         $this->endpoint('inactive')->setActive(false);
-        $this->endpoint('disabled-source', 'gitlab');
+        $this->endpoint('disabled-source', 'not_enabled');
 
         $responses = [];
         foreach ([['unknown', null], ['unknown', 'some/thing'], ['inactive', null], ['inactive', self::TOKEN], ['disabled-source', null], ['Not A Slug!', null], [str_repeat('a', 101), null]] as [$slug, $secret]) {
@@ -429,3 +429,4 @@ final class WebhookIntakeUnitTest extends TestCase
 
 // - revised 2026-12-03 (endpoints in mode handler)
 // - revised 2026-12-03 (intake with modes through IntakeHarness, a throwing handler leaves the event failed)
+// - revised 2026-12-03 (a source that is never enabled for the disabled-adapter case, gitlab is a shipped adapter now)

@@ -153,6 +153,7 @@ The secret is encrypted at rest with `CREDENTIALS_ENCRYPTION_KEY`, the key of `d
 # config/packages/dmstr_webhook.yaml
 dmstr_webhook:
     adapters:
+        gitlab: false            # off by default
         passthrough: true        # on by default
         passthrough_path: false  # off by default
         standard_webhooks: false # off by default
@@ -224,7 +225,7 @@ Both modes share the checks of the [intake](#intake) (404, 403, 413, 429, 401) a
 2. Otherwise the event is inserted as `received` (one write). A duplicate writes nothing and is not handed over again.
 3. After the response, the new event goes to every [delivery handler](#delivery-handlers) of the application, once, with the payload unchanged. The handlers set its terminal status (`handled`, `ignored` or `failed`). No other filter, no rate limit per actor and no routing apply; routes of such an endpoint are stored but never consulted.
 
-Which mode fits: the mode `process` needs an adapter that reports who caused an event (an actor), because the allowlist allows no event without one (see [Filters and reasons](#filters-and-reasons)). A source whose adapter reports no actor, which includes every adapter the bundle currently ships, is in practice only usable in the mode `handler`.
+Which mode fits: the mode `process` needs an adapter that reports who caused an event (an actor), because the allowlist allows no event without one (see [Filters and reasons](#filters-and-reasons)). A source whose adapter reports no actor, which includes the shipped adapters `passthrough`, `passthrough_path` and `standard_webhooks`, is in practice only usable in the mode `handler`; the shipped [GitLab adapter](#gitlab) reports an actor and works in both modes.
 
 ## Secrets
 
@@ -326,7 +327,7 @@ A route is a routing rule of an endpoint in the mode `process` (`Dmstr\Webhook\E
 
 **Matching.** A route matches an event when it is active, its `eventType` is null or exactly the event's type, and every entry of `filters` is strictly equal (`===`) to the event's attribute of that name: `"1"` does not match `1`, `1` does not match `true`, and an attribute the event does not carry matches no value. The active routes of the endpoint are tried by `priority` ascending, then `createdAt`, then `id`; the first match wins.
 
-**Validation against the adapter.** Each adapter declares the attributes a route may filter on, by name and kind (`string`, `integer` or `boolean`; see [Writing an own adapter](#writing-an-own-adapter)). Creating or changing a route checks every filter against the declaration of the endpoint's adapter: a filter on an undeclared attribute, or with a value of another kind, is rejected with 422 at `filters[<name>]`, and the message lists the declared names. Filters on an endpoint whose source type is not an enabled adapter are rejected at `filters`. The adapters the bundle currently ships declare no attributes, so their routes can only use `eventType`.
+**Validation against the adapter.** Each adapter declares the attributes a route may filter on, by name and kind (`string`, `integer` or `boolean`; see [Writing an own adapter](#writing-an-own-adapter)). Creating or changing a route checks every filter against the declaration of the endpoint's adapter: a filter on an undeclared attribute, or with a value of another kind, is rejected with 422 at `filters[<name>]`, and the message lists the declared names. Filters on an endpoint whose source type is not an enabled adapter are rejected at `filters`. The GitLab adapter declares `project_id`, `project_path`, `noteable_type`, `target_iid` and `action` (see [GitLab](#gitlab)); the other shipped adapters declare no attributes, so their routes can only use `eventType`.
 
 **Result on the event.** A matching route sets the event to `routed` and stores the route's id (a UUID string, no foreign key) in the event's `route`; the id stays when the route is renamed or deleted. Without a match the event is `ignored` with `no_route`. Starting the process of a `routed` event is not part of the bundle yet (see [Not built yet](#not-built-yet)).
 
@@ -407,8 +408,9 @@ An adapter is a `symfony/webhook` request parser for one source type that also d
 | `passthrough` | enabled | header token: header `X-Webhook-Token` equal to the secret | SHA-256 hex of the body | `webhook.passthrough` | none |
 | `passthrough_path` | disabled | path secret: the secret as path segment, `/webhook/<slug>/<secret>`, for sources that cannot send a header | SHA-256 hex of the body | `webhook.passthrough_path` | none |
 | `standard_webhooks` | disabled | [Standard Webhooks](https://www.standardwebhooks.com/), see below | `webhook-id` | `payload.type` if it is a non-empty string, else `webhook.standard_webhooks` | `payload.timestamp` if it is an RFC 3339 date-time, else none |
+| `gitlab` | disabled | header token: header `X-Gitlab-Token` equal to the secret, see [GitLab](#gitlab) | semantic key per hook kind, see below | `gitlab.note`, `gitlab.merge_request`, `gitlab.tag_push` | `object_attributes.updated_at` of notes and merge requests, none for tag pushes |
 
-These three adapters report no event context: no actor, all facts unknown, no references and no filter attributes. In the mode `process` every one of their events ends `ignored` with `actor_not_allowed`, so use them in the mode `handler`. A source-specific adapter with its own section below can report a context and declare filter attributes.
+The adapters `passthrough`, `passthrough_path` and `standard_webhooks` report no event context: no actor, all facts unknown, no references and no filter attributes. In the mode `process` every one of their events ends `ignored` with `actor_not_allowed`, so use them in the mode `handler`. The `gitlab` adapter reports a context and declares filter attributes, see [GitLab](#gitlab).
 
 The pass-through adapters set no event time. The event row always stores the raw body; for a body that is not a JSON object or array, the decoded payload of the remote event (the one a [delivery handler](#delivery-handlers) receives) is empty.
 
@@ -431,6 +433,75 @@ As built:
 - The signature is the base64 of HMAC-SHA256 over `<id>.<timestamp>.<raw body>`, keyed with the base64-decoded part of the endpoint secret `whsec_<base64>`; an endpoint secret without the `whsec_` prefix fails verification.
 - A timestamp that differs from the server time by more than 300 s in either direction, or is not an integer, fails verification (replay window; exactly 300 s is accepted). The server time comes from the service `clock` when the container has one (FrameworkBundle registers it with `symfony/clock`; tests can replace it with a `MockClock`), otherwise from the system time.
 - `type` and `time` of the event come from the JSON payload (`payload.type`, `payload.timestamp`), not from the headers.
+
+### GitLab
+
+Project and group webhooks of GitLab. The adapter is built and tested against the payloads GitLab 15.11 delivers; the fixtures in `./tests/Fixtures/gitlab/` are anonymised copies of such deliveries (see [Tests](#tests)).
+
+**Enable it** in the bundle configuration and create an endpoint with the source type `gitlab`, the bot's GitLab user id as `actorId`, its username as `actorHandle` and the user ids allowed to trigger a run in `allowedActorIds`:
+
+```yaml
+# config/packages/dmstr_webhook.yaml
+dmstr_webhook:
+    adapters:
+        gitlab: true
+```
+
+**Hook settings in GitLab** (project or group, Settings, Webhooks): URL `https://<app>/webhook/<slug>`, "Secret token" = the endpoint secret (sent as `X-Gitlab-Token`), and the triggers "Comments" and "Confidential comments" (notes), "Merge request events" and "Tag push events". Other triggers can stay off; their deliveries are accepted with `202` and stored as nothing.
+
+**Hook kinds and event types.** The header `X-Gitlab-Event` selects the kind, and the payload's `object_kind` must agree, else the delivery is accepted without an event:
+
+| Header `X-Gitlab-Event` | `object_kind` | Event type | Notes |
+| --- | --- | --- | --- |
+| `Note Hook`, `Confidential Note Hook` | `note` | `gitlab.note` | only notes on a merge request or an issue (`noteable_type` `MergeRequest` or `Issue`); a note on a commit or a snippet is accepted without an event |
+| `Merge Request Hook` | `merge_request` | `gitlab.merge_request` | every action (`open`, `update`, `approved`, `merge`, `close`, …) |
+| `Tag Push Hook` | `tag_push` | `gitlab.tag_push` | created and deleted tags |
+| anything else (`Push Hook`, `Issue Hook`, `Pipeline Hook`, …) | | none | accepted with `202`, no event |
+
+A missing, empty or wrong `X-Gitlab-Token` fails verification (401, nothing stored); the token is compared with `hash_equals()` and masked in every log record (see [Log redaction](#log-redaction)).
+
+**Event context.**
+
+- Actor: the GitLab user id (`user.id`, for a tag push `user_id`) as a string, display name `user.name` (`user_name`). The username is never used for a decision, so a renamed user stays on the allowlist and a new account that takes over an old username does not.
+- References: project (`project_id`); target `merge_request` or `issue` with its project-scoped `iid` (the number in the URL and the API path `/projects/:id/merge_requests/:iid`), for a tag push `tag` with the tag name; for notes also the note (`object_attributes.id`) and the discussion (`object_attributes.discussion_id`, present on every note, also on a note that starts no thread; a reply carries the id of its thread).
+- `systemGenerated`: `object_attributes.system` of a note; unknown for merge request and tag push hooks.
+- `edit`: Yes when the note's `object_attributes.updated_at` differs from its `created_at`, No when they are equal (an unedited note has both the same); unknown for merge request and tag push hooks.
+- `confidential`: Yes when the payload's `event_type` is `confidential_note` or the header is `Confidential Note Hook`, or when `issue.confidential` is true. GitLab 15.11 sends both an internal note and a note on a confidential issue as `confidential_note`; an internal note has no `internal` or `confidential` field of its own, and its issue says `confidential: false`. No for every other note and for merge request and tag push hooks.
+- `mentionsEndpoint`: for a note, whether `object_attributes.note` mentions the endpoint's `actorHandle` (rule below); unknown when the endpoint has no handle. Merge request and tag push hooks report No, so in the mode `process` they end `ignored` with `not_mentioned` and use no budget; use them in the mode `handler`.
+
+**Mention rule.** A mention is `@<handle>` as a whole token, without regard to case; `actorHandle` may be stored with or without the leading `@`. The handle must end the token: `@agent-example-bot`, `@agent-example2` and `@agent-example.bot` do not mention `agent-example`, while `@agent-example.` or `@agent-example?` at the end of a sentence, `(@agent-example)` and a note that is only `@agent-example` do. A handle preceded by a letter, digit, `.`, `-`, `_`, `+`, `/` or `@` (an e-mail address, a path) is no mention. Occurrences inside fenced code blocks (```` ``` ```` or `~~~`) and inline code (backticks) do not count; indented code blocks are not recognised.
+
+**Filter attributes**, each only on the events whose payload has it:
+
+| Attribute | Kind | Events | Value |
+| --- | --- | --- | --- |
+| `project_id` | integer | all | `project_id` |
+| `project_path` | string | all | `project.path_with_namespace` |
+| `noteable_type` | string | notes | `MergeRequest` or `Issue` |
+| `target_iid` | integer | notes, merge requests | `iid` of the merge request or issue |
+| `action` | string | merge requests | `object_attributes.action`, e.g. `open`, `update`, `approved` |
+
+A route for mentions in merge request notes of one project:
+
+```json
+{"endpoint": "/api/admin/webhook_endpoints/<endpoint-uuid>", "name": "mr-mentions", "eventType": "gitlab.note", "filters": {"noteable_type": "MergeRequest", "project_path": "example-group/sample-project"}, "processDefinitionKey": "answer-mention"}
+```
+
+No text of a delivery (note bodies, titles, descriptions, commit messages) enters the context, the attributes, the type, the dedupe key or a log line; it stays in the stored payload, which a delivery handler receives unchanged.
+
+**Dedupe key.** The semantic key of the event, built from ids and timestamps only (the intake hashes a key longer than 255 characters):
+
+| Kind | Key |
+| --- | --- |
+| note | `gitlab:note:<project id>:<note id>:<object_attributes.updated_at>` |
+| merge request | `gitlab:merge_request:<project id>:<iid>:<action>:<object_attributes.updated_at>` |
+| tag push | `gitlab:tag_push:<project id>:<ref>:<before>:<after>` |
+
+When one of the parts is missing, the key is `gitlab:<kind>:sha256:<SHA-256 hex of the body>`. The delivery UUID is not part of the key: GitLab 15.11 sends `X-Gitlab-Event-UUID`, but a "Resend Request" from the hook's "Recent events" carries the identical body with a new UUID, so a key with the UUID would turn every resend into a second event. With the semantic key a resend is a duplicate, while the edit of a note (new `updated_at`), another action on the same merge request, and the deletion of a tag after its creation are events of their own.
+
+Accepted collisions of the semantic key: two updates of one merge request with the same action within the same second (`updated_at` has second precision; GitLab 15.11 sends a description change and a label change made in the same second as two `update` hooks with the same `updated_at`) are one event, and the second is dropped as a duplicate; likewise two approvals of one merge request by different users if `updated_at` does not change, and a tag that is created, deleted and created again on the same commit. A handler that needs every such delivery reads the current state from GitLab instead.
+
+**What GitLab 15.11 does not deliver.** The edit of a note and system notes (e.g. "changed the description", "approved this merge request") produced no Note Hook delivery on GitLab 15.11. The adapter still evaluates `edit` and `systemGenerated` for later versions that send them; the fixtures of these cases are derived from captured deliveries and marked as derived.
 
 <!-- Source adapters shipped with the bundle that report an event context get a subsection of their own here, after "Standard Webhooks", and a row in the table of shipped adapters above. -->
 
@@ -770,7 +841,7 @@ Rules for an adapter:
 ## Not built yet
 
 - Starting the process of a `routed` event (the statuses `started` and `completed`, and the event fields `processInstanceId`, `replyReference` and `error`): the bundle stops at `routed`.
-- A source adapter that reports an event context; the shipped adapters report none, so the mode `process` has no shipped source yet.
+- A client that answers in the source (e.g. a GitLab note in the thread of a mention); the GitLab adapter only reports the references such a client needs (project, target `iid`, discussion).
 - A detail view of an event with its payload.
 - A retention purge of old events.
 - Re-delivery of events that stayed `received` (a lost hand-over or a missing handler).
@@ -782,7 +853,7 @@ The PHPUnit suites live in this repository (configuration `./phpunit.dist.xml`, 
 - `unit` (`./tests/Unit`): no kernel, no database; the intake, the filters, the limiters, the router, the adapters, the console twins and the container wiring against stubs and in-memory doubles (`./tests/Support`).
 - `integration` (`./tests/Integration`): boots the test kernel `./tests/Kernel/TestKernel.php`, a minimal host application with the dependency bundles, header-based test authentication (`X-Test-User`, `X-Test-Roles`) with neutral test roles (`./tests/Kernel/TestRoles.php`, `ROLE_WEBHOOK_ADMIN`) and a test permission voter that maps the bundle's permissions to them, a frozen `clock` (`MockClock`) for the Standard Webhooks replay window, test adapters with an event context, and the log channels `webhook` and `request` in a test log file. Kernel variants cover a host without the `clock` service, without a lock factory and without MonologBundle. Tests in the group `database` need PostgreSQL or MySQL 8 from `DATABASE_URL` (PostgreSQL by default in `phpunit.dist.xml`; the database name must end with `_test`, because one test drops every table); `./tests/Kernel/TestDatabase.php` creates the schema once per process by running all registered migrations, the bundle's own ones included, and one test runs them on an empty database to prove their order. The same tests run on both platforms; the few statements that cannot be portable branch on the DBAL platform.
 
-The intake is covered by a data-driven matrix: each row (`./tests/Support/IntakeCase.php`) is an endpoint configuration, one request and the expected status, reason, route and hand-over in each mode (`./tests/Support/IntakeExpectation.php`). `./tests/Support/IntakeHarness.php` runs a row without kernel and database (the real intake over an in-memory store), the group `database` runs the same rows against the database. The source-neutral rows (`./tests/Support/IntakeMatrix.php`) use the test adapters `./tests/Kernel/ContextTestAdapter.php` (context from the JSON body), `./tests/Kernel/ActorlessTestAdapter.php` (a source without actor and facts) and `./tests/Kernel/FilterAttributesTestAdapter.php` (one declared attribute of each kind). A source adapter with fixtures adds its rows in its own data provider with the same row shape.
+The intake is covered by a data-driven matrix: each row (`./tests/Support/IntakeCase.php`) is an endpoint configuration, one request and the expected status, reason, route and hand-over in each mode (`./tests/Support/IntakeExpectation.php`). `./tests/Support/IntakeHarness.php` runs a row without kernel and database (the real intake over an in-memory store), the group `database` runs the same rows against the database. The source-neutral rows (`./tests/Support/IntakeMatrix.php`) use the test adapters `./tests/Kernel/ContextTestAdapter.php` (context from the JSON body), `./tests/Kernel/ActorlessTestAdapter.php` (a source without actor and facts) and `./tests/Kernel/FilterAttributesTestAdapter.php` (one declared attribute of each kind). A source adapter with fixtures adds its rows in its own data provider with the same row shape: the GitLab rows (`./tests/Support/GitlabMatrix.php`) are built from the YAML fixtures in `./tests/Fixtures/gitlab/` (one delivery per file with `origin`, `headers` and `body`; `origin` says whether it is a captured GitLab 15.11 delivery with neutral values or derived from one). `./tests/Unit/Fixtures/FixtureAnonymisationTest.php` guards the anonymisation: structural rules on every fixture (only `example.com` hosts, no redaction placeholders, no avatar service, ASCII only), and, when `WEBHOOK_RAW_CAPTURES_DIR` points to a local directory of raw captures (never committed), a check that no value of those captures occurs in any fixture.
 
 ```bash
 composer install
@@ -806,3 +877,4 @@ MIT, see [LICENSE](LICENSE).
 <!-- - revised 2026-11-30 (Packagist install, clock, migration order, tests) -->
 <!-- - revised 2026-12-01 (MySQL 8 next to PostgreSQL: database platforms, tests, CI) -->
 <!-- - revised 2026-12-03 (0.2.0: endpoint modes, filters and reasons, rate limit per actor, routes, delivery handlers with status transition, event context for adapters, upgrade from 0.1.x) -->
+<!-- - revised 2026-12-03 (GitLab adapter: section, table row, mention rule, dedupe key, fixtures and guard) -->

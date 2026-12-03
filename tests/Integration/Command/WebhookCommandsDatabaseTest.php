@@ -135,7 +135,7 @@ final class WebhookCommandsDatabaseTest extends KernelTestCase
         self::assertStringContainsString('slug:', $duplicate->getDisplay());
         self::assertStringNotContainsString(self::ROTATED, $duplicate->getDisplay());
 
-        $invalid = self::runCommand('webhook:endpoint:update', ['endpoint' => $slug, '--body-cap' => '1048577', '--source-type' => 'gitlab', '--mode' => 'route']);
+        $invalid = self::runCommand('webhook:endpoint:update', ['endpoint' => $slug, '--body-cap' => '1048577', '--source-type' => 'not_enabled', '--mode' => 'route']);
         self::assertSame(Command::FAILURE, $invalid->getStatusCode());
         self::assertStringContainsString('bodyCap', $invalid->getDisplay());
         self::assertStringContainsString('sourceType', $invalid->getDisplay());
@@ -330,3 +330,4 @@ final class WebhookCommandsDatabaseTest extends KernelTestCase
 // - revised 2026-12-03 (endpoint mode in the console twins)
 // - revised 2026-12-03 (webhook:route:* console twins against the database)
 // - revised 2026-12-03 (route maps compared with both sides sorted)
+// - revised 2026-12-03 (a source that is never enabled for the disabled-adapter case, gitlab is a shipped adapter now)

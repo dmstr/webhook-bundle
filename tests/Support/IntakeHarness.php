@@ -6,6 +6,7 @@ declare(strict_types=1);
 
 namespace Dmstr\Webhook\Tests\Support;
 
+use Dmstr\Webhook\Adapter\GitlabParser;
 use Dmstr\Webhook\Adapter\PassthroughParser;
 use Dmstr\Webhook\Adapter\PassthroughPathParser;
 use Dmstr\Webhook\Adapter\StandardWebhooksParser;
@@ -108,14 +109,16 @@ final class IntakeHarness
     }
 
     /**
-     * The adapters of the harness by source: the bundle's three and the
-     * test adapters `test_context` and `test_actorless`.
+     * The adapters of the harness by source: the bundle's four (`gitlab`
+     * with the fixtures of {@see GitlabFixtures}) and the test adapters
+     * `test_context` and `test_actorless`.
      *
      * @return array<string, \Closure(): WebhookAdapterInterface>
      */
     public static function adapters(MockClock $clock): array
     {
         return [
+            GitlabParser::SOURCE => static fn (): GitlabParser => new GitlabParser(),
             PassthroughParser::SOURCE => static fn (): PassthroughParser => new PassthroughParser(),
             PassthroughPathParser::SOURCE => static fn (): PassthroughPathParser => new PassthroughPathParser(),
             StandardWebhooksParser::SOURCE => static fn (): StandardWebhooksParser => new StandardWebhooksParser($clock),
@@ -269,3 +272,5 @@ final class IntakeHarness
         return \is_array($decoded) ? $decoded : [];
     }
 }
+
+// - revised 2026-12-03 (GitLab adapter registered)

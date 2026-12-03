@@ -271,7 +271,7 @@ final class WebhookEndpointApiTest extends ApiTestCase
         yield 'hostname in the allowlist' => [['ipAllowlist' => ['gitlab.example.com']], 'ipAllowlist[0]'];
         yield 'body cap above 1 MiB' => [['bodyCap' => 1048577], 'bodyCap'];
         yield 'rate limit zero' => [['rateLimit' => 0], 'rateLimit'];
-        yield 'disabled source type' => [['sourceType' => 'gitlab'], 'sourceType'];
+        yield 'disabled source type' => [['sourceType' => 'not_enabled'], 'sourceType'];
         yield 'invalid slug' => [['slug' => 'Not A Slug'], 'slug'];
     }
 
@@ -409,3 +409,4 @@ final class WebhookEndpointApiTest extends ApiTestCase
 
 // - revised 2026-12-03 (endpoint mode: required on POST, PATCH, validation, audit)
 // - revised 2026-12-03 (POST with explicit null mode: 422)
+// - revised 2026-12-03 (a source that is never enabled for the disabled-adapter case, gitlab is a shipped adapter now)

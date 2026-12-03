@@ -4,7 +4,7 @@
 
 All notable changes to this bundle. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/) and come from the Git tags.
 
-## Unreleased
+## [0.2.0] - 2026-12-03
 
 Breaking for 0.1.x: endpoints have a mandatory mode, and only endpoints in the mode `handler` hand their events to delivery handlers.
 
@@ -26,6 +26,7 @@ Upgrade note:
 - Breaking: constructors and signatures of the intake: `WebhookIntake` takes `EventFilter`, `ActorRateLimiter` and `EventRouter` after `EventStore`; `EndpointRateLimiter` takes a `SlidingWindowLimiter` instead of the rate limiter storage and the lock factory; `DeliveryHandOff` takes `EventStatusTransition` after the handlers; `IntakeOutcome::accepted(array $deliveries, array $events = [], ?string $mode = null)` lists only the deliveries for the hand-over; `EventStore::insert()` takes an optional status and reason.
 - `webhook:deliver` prints one line per event of an accepted delivery (id, type, status with reason or route, or `duplicate`) and says whether the events went to the delivery handlers.
 - `webhook:endpoint:delete` mentions in its confirmation question that the endpoint's routes are deleted with it.
+- The log redaction (`Log\WebhookSecretRedactionProcessor`) masks `X-Gitlab-Token` in every spelling, also in the line of a rejected delivery (401); covered by tests with the GitLab fixtures.
 
 ### Added
 
@@ -37,7 +38,11 @@ Upgrade note:
 - The event status `handled`: a delivery handler of the application processed the event (terminal). `WebhookEvent.route` holds the id of the matching route, without a foreign key.
 - `Intake\EventStatusTransition`, the public way for application code (a delivery handler, or later a Messenger handler that knows only the event id) to set the terminal status of an event: `handled()`, `ignored()` and `failed()`, each with the event id (`Uuid` or string) and an optional reason. Allowed only from `received`, as one conditional `UPDATE … WHERE id = ? AND status = 'received'` (`EventStore::transition()`), so it is race-free and never leaves a terminal status; it returns whether it changed the event.
 - `Model\EventDisposition`, `IntakeOutcome::$events`, `IntakeOutcome::$mode` and `IntakeOutcome::handsOff()`: what the intake did with each event of a delivery.
-- README sections on endpoint modes, filters and reasons, the rate limit per actor, routes, delivery handlers and the status transition, the event context for adapter authors, and the upgrade from 0.1.x.
+- The adapter `gitlab` (`Adapter\GitlabParser`, disabled by default, enable with `dmstr_webhook.adapters.gitlab: true`), built and tested against GitLab 15.11 payloads: verification of `X-Gitlab-Token` with `hash_equals()`; the event types `gitlab.note` (Note Hook and Confidential Note Hook on merge requests and issues), `gitlab.merge_request` and `gitlab.tag_push`, every other hook kind and notes on commits or snippets accepted without an event; an event context with the GitLab user id as actor, project, target (`merge_request` or `issue` with its `iid`, `tag`), note and discussion references, the facts system generated, edit (`updated_at` differs from `created_at`), confidential or internal (`event_type` `confidential_note` or a confidential issue) and mentions the endpoint, and the filter attributes `project_id`, `project_path`, `noteable_type`, `target_iid` and `action`. The dedupe key is the semantic key per kind (note: project, note id and `updated_at`; merge request: project, `iid`, action and `updated_at`; tag push: project, ref, `before` and `after`) without the delivery UUID, because GitLab 15.11 sends a resend with the identical body and a new `X-Gitlab-Event-UUID`. Accepted: two updates of one merge request with the same action within one second are one event.
+- `Adapter\MarkdownMention`, the mention rule of the GitLab adapter: `@<handle>` as a whole token, case-insensitive, not inside fenced code blocks or inline code, a longer handle with the same beginning does not count.
+- Anonymised fixtures of GitLab 15.11 deliveries (`tests/Fixtures/gitlab/`, YAML with `origin`, `headers` and `body`; captured or derived, e.g. edits and system notes, which GitLab 15.11 does not deliver) and a fixture-driven intake matrix for both modes without and with database (`GitlabMatrixUnitTest`, `GitlabMatrixDatabaseTest` on PostgreSQL and MySQL 8), plus a guard that fails when a fixture contains a non-neutral host, a redaction placeholder, an avatar service URL or, with `WEBHOOK_RAW_CAPTURES_DIR` set locally, any value of the raw captures.
+- `symfony/type-info` (`^7.4`) as a direct requirement: the endpoint entity uses its classes, which came only through `api-platform/core` before.
+- README sections on endpoint modes, filters and reasons, the rate limit per actor, routes, delivery handlers and the status transition, the event context for adapter authors, the GitLab adapter, and the upgrade from 0.1.x.
 
 ## [0.1.2] - 2026-12-01
 
@@ -94,6 +99,8 @@ Initial public release.
 - `Adapter\StandardWebhooksParser` takes an optional PSR-20 clock (`?Psr\Clock\ClockInterface`) for the server time of its replay window and falls back to the system time without one; the bundle wires the host's service `clock` when it exists (optional reference, so the container builds without `symfony/clock`). `psr/clock` is a new requirement.
 - `symfony/cache` moved from `require` to `suggest`: the rate limiter uses the pool `cache.rate_limiter` of FrameworkBundle, which installs `symfony/cache` itself.
 
+[0.2.0]: https://github.com/dmstr/webhook-bundle/releases/tag/0.2.0
+[0.1.2]: https://github.com/dmstr/webhook-bundle/releases/tag/0.1.2
 [0.1.1]: https://github.com/dmstr/webhook-bundle/releases/tag/0.1.1
 [0.1.0]: https://github.com/dmstr/webhook-bundle/releases/tag/0.1.0
 
@@ -105,3 +112,4 @@ Initial public release.
 <!-- - revised 2026-12-03 (unreleased: endpoint mode, status handled, webhook_route) -->
 <!-- - revised 2026-12-03 (intake modes: hand-off only in mode handler, filter reasons, routing result, status transition service) -->
 <!-- - revised 2026-12-03 (unreleased entry tidied into one: upgrade note, adapter contract, constructors, routes API) -->
+<!-- - revised 2026-12-03 (GitLab adapter, fixtures and guard, type-info requirement, release heading 0.2.0) -->

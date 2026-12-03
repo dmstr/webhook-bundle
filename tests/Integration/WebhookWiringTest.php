@@ -49,15 +49,16 @@ final class WebhookWiringTest extends KernelTestCase
     {
         $container = self::getContainer();
 
-        // The test kernel also enables the path and Standard Webhooks
-        // adapters (TestKernel::ADAPTERS), so the intake tests can prove
-        // every verification strategy, and the test-only adapter with
+        // The test kernel also enables the GitLab, path and Standard
+        // Webhooks adapters (TestKernel::ADAPTERS), so the intake tests can
+        // prove every verification strategy and run the GitLab fixtures,
+        // and the test-only adapter with
         // filter attributes for the route rules and the two test-only
         // adapters of the intake mode tests; the bundle default
         // (passthrough only) is WebhookBundleConfigurationTest.
         self::assertSame(TestKernel::ADAPTERS, $container->getParameter('dmstr_webhook.adapters'));
-        self::assertSame(['passthrough' => true, 'passthrough_path' => true, 'standard_webhooks' => true, 'test_actorless' => true, 'test_context' => true, 'test_filters' => true], $container->getParameter('dmstr_webhook.adapters'));
-        self::assertSame(['passthrough', 'passthrough_path', 'standard_webhooks', 'test_actorless', 'test_context', 'test_filters'], $container->getParameter('dmstr_webhook.enabled_adapters'));
+        self::assertSame(['gitlab' => true, 'passthrough' => true, 'passthrough_path' => true, 'standard_webhooks' => true, 'test_actorless' => true, 'test_context' => true, 'test_filters' => true], $container->getParameter('dmstr_webhook.adapters'));
+        self::assertSame(['gitlab', 'passthrough', 'passthrough_path', 'standard_webhooks', 'test_actorless', 'test_context', 'test_filters'], $container->getParameter('dmstr_webhook.enabled_adapters'));
         self::assertSame(WebhookBundle::MAX_BODY_CAP, $container->getParameter('dmstr_webhook.body_cap'));
         self::assertSame(60, $container->getParameter('dmstr_webhook.rate_limit'));
     }
@@ -195,7 +196,7 @@ final class WebhookWiringTest extends KernelTestCase
         self::assertSame(['filters[noteable_type]', 'filters[project_id]', 'filters[confidential]'], self::paths($violations));
         self::assertStringContainsString('declared: none', (string) $violations[0]->getMessage());
 
-        $endpoint->setSourceType('gitlab');
+        $endpoint->setSourceType('not_enabled');
         $violations = $validator->validate($route, null, [DeclaredRouteFilters::GROUP]);
         self::assertSame(['filters'], self::paths($violations));
         self::assertSame([DeclaredRouteFilters::UNKNOWN_SOURCE_ERROR], self::codes($violations));
@@ -318,7 +319,7 @@ final class WebhookWiringTest extends KernelTestCase
         $validator = $this->validator();
 
         self::assertSame([], self::codes($validator->validateProperty(new WebhookEndpoint()->setSourceType('passthrough'), 'sourceType')));
-        self::assertSame([EnabledSourceType::NOT_ENABLED_ERROR], self::codes($validator->validateProperty(new WebhookEndpoint()->setSourceType('gitlab'), 'sourceType')));
+        self::assertSame([EnabledSourceType::NOT_ENABLED_ERROR], self::codes($validator->validateProperty(new WebhookEndpoint()->setSourceType('not_enabled'), 'sourceType')));
     }
 
     private function validator(): ValidatorInterface
@@ -359,3 +360,5 @@ final class WebhookWiringTest extends KernelTestCase
 // - revised 2026-12-01 (resources discovered through the registered bundle)
 // - revised 2026-12-03 (route resource, route filter validation, exactly three permissions)
 // - revised 2026-12-03 (test-only adapters test_context and test_actorless)
+// - revised 2026-12-03 (GitLab adapter enabled in the test kernel)
+// - revised 2026-12-03 (a source that is never enabled for the disabled-adapter case, gitlab is a shipped adapter now)

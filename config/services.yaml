@@ -26,6 +26,7 @@ services:
             - '../src/Entity/'
             # Attributes, constants and static helpers.
             - '../src/Adapter/AsWebhookAdapter.php'
+            - '../src/Adapter/MarkdownMention.php'
             - '../src/OpenApi/'
             - '../src/Secret/WebhookSecretFormat.php'
             - '../src/Validator/IpAllowlistEntry.php'
@@ -79,3 +80,4 @@ services:
 # - revised 2026-12-03 (rate limiter: shared SlidingWindowLimiter service)
 # - revised 2026-12-03 (adapter contract: src/Model/ excluded from discovery)
 # - revised 2026-12-03 (route filters constraint excluded from discovery)
+# - revised 2026-12-03 (GitLab adapter: mention helper excluded from discovery)

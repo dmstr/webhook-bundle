@@ -79,8 +79,9 @@ use function Symfony\Component\DependencyInjection\Loader\Configurator\service;
  *   {@see self::FROZEN_NOW}; the Standard Webhooks adapter takes it for its
  *   replay window, so signatures built with {@see self::frozenNow()} are
  *   independent of the run time.
- * - `dmstr_webhook`: all three adapters enabled ({@see self::ADAPTERS}), so
- *   the tests reach every verification strategy; the bundle default
+ * - `dmstr_webhook`: all four adapters enabled ({@see self::ADAPTERS}), so
+ *   the tests reach every verification strategy and the GitLab fixtures
+ *   (`tests/Fixtures/gitlab/`) run against the database; the bundle default
  *   (`passthrough` only) is covered without kernel. Also enabled: the
  *   test-only {@see FilterAttributesTestAdapter} (`test_filters`), which
  *   declares filter attributes for the route rules, the test-only
@@ -140,6 +141,7 @@ final class TestKernel extends Kernel implements CompilerPassInterface
 
     /** `dmstr_webhook.adapters` of the test kernel */
     public const array ADAPTERS = [
+        'gitlab' => true,
         'passthrough' => true,
         'passthrough_path' => true,
         'standard_webhooks' => true,
@@ -469,3 +471,4 @@ final class TestKernel extends Kernel implements CompilerPassInterface
 // - revised 2026-12-01 (project dir outside the bundle, API Platform discovers the bundle's resources)
 // - revised 2026-12-03 (test-only adapter with filter attributes for the route rules)
 // - revised 2026-12-03 (test-only adapters test_context and test_actorless for the intake modes)
+// - revised 2026-12-03 (GitLab adapter enabled)

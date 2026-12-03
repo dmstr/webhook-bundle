@@ -202,10 +202,10 @@ final class WebhookRouteApiTest extends ApiTestCase
         self::assertSame(201, $accepted->getStatusCode(), $accepted->getContent(false));
 
         // An endpoint whose source type is no longer an enabled adapter.
-        self::dbal()->executeStatement('UPDATE webhook_endpoint SET source_type = ? WHERE slug = ?', ['gitlab', self::PREFIX.'passthrough']);
+        self::dbal()->executeStatement('UPDATE webhook_endpoint SET source_type = ? WHERE slug = ?', ['not_enabled', self::PREFIX.'passthrough']);
         $unknown = self::request('PATCH', self::ROUTES.'/'.$accepted->toArray()['id'], ['filters' => ['project_id' => 42]]);
         self::assertSame(422, $unknown->getStatusCode(), $unknown->getContent(false));
-        self::assertStringContainsString('"gitlab"', self::violations($unknown)['filters'] ?? '');
+        self::assertStringContainsString('"not_enabled"', self::violations($unknown)['filters'] ?? '');
     }
 
     public function testARejectedPatchChangesNothing(): void
@@ -387,3 +387,4 @@ final class WebhookRouteApiTest extends ApiTestCase
 }
 
 // - revised 2026-12-03 (filters and variables compared independent of key order: MySQL JSON)
+// - revised 2026-12-03 (a source that is never enabled for the disabled-adapter case, gitlab is a shipped adapter now)

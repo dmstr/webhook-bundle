@@ -17,7 +17,7 @@ namespace Dmstr\Webhook\Model;
  * an identifier by its project (e.g. the `iid` of a GitLab merge request),
  * the event's project reference completes it.
  *
- * A reference carries no text of the object (R5: note bodies stay in the
+ * A reference carries no text of the object (note bodies stay in the
  * payload only).
  */
 final readonly class Reference
@@ -42,3 +42,5 @@ final readonly class Reference
         }
     }
 }
+
+// - revised 2026-12-03 (internal rule marker removed from the docblock)

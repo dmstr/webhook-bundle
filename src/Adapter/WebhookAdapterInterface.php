@@ -41,7 +41,7 @@ use Symfony\Component\Webhook\Client\RequestParserInterface;
  * unknown fact never triggers its filter), and the attribute values for the
  * route rule matcher. A plain `RemoteEvent`, or a `WebhookRemoteEvent`
  * without a context, means: no actor, no references, all facts unknown, no
- * attributes. The context carries no text of the source (R5); the payload
+ * attributes. The context carries no text of the source; the payload
  * is stored and handed to delivery handlers unchanged.
  *
  * The adapter does not decide whether an event is the endpoint's own: the
@@ -65,3 +65,4 @@ interface WebhookAdapterInterface extends RequestParserInterface
 }
 
 // - revised 2026-12-03 (event context, filter attributes, endpoint handle attribute)
+// - revised 2026-12-03 (internal rule marker removed from the docblock)

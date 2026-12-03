@@ -46,12 +46,12 @@ final class IntakeWiringTest extends KernelTestCase
     {
         $registry = self::getContainer()->get(WebhookAdapterRegistry::class);
 
-        foreach (['passthrough', 'passthrough_path', 'standard_webhooks'] as $source) {
+        foreach (['gitlab', 'passthrough', 'passthrough_path', 'standard_webhooks'] as $source) {
             self::assertTrue($registry->has($source), $source);
             self::assertNotNull($registry->get($source), $source);
         }
-        self::assertFalse($registry->has('gitlab'));
-        self::assertNull($registry->get('gitlab'));
+        self::assertFalse($registry->has('not_enabled'));
+        self::assertNull($registry->get('not_enabled'));
     }
 
     public function testHandOffListensOnTerminate(): void
@@ -114,3 +114,4 @@ final class IntakeWiringTest extends KernelTestCase
 }
 
 // - revised 2026-12-03 (status transition service, delivery handler tag)
+// - revised 2026-12-03 (a source that is never enabled for the disabled-adapter case, gitlab is a shipped adapter now)

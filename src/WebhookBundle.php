@@ -38,8 +38,10 @@ use Symfony\Component\HttpKernel\Bundle\AbstractBundle;
  *  - the intake `POST /webhook/{slug}/{secret?}` (route `dmstr_webhook_intake`,
  *    config/routes.yaml; {@see Intake\WebhookIntake}) and its console twin
  *    `webhook:deliver`, with the adapters `passthrough` (header token),
- *    `passthrough_path` (secret path segment) and `standard_webhooks`
- *    (signature), and the hand-off seam {@see DeliveryHandlerInterface}
+ *    `passthrough_path` (secret path segment), `standard_webhooks`
+ *    (signature) and `gitlab` (header token, notes, merge requests and tag
+ *    pushes with an event context), and the hand-off seam
+ *    {@see DeliveryHandlerInterface}
  *    (tag `dmstr_webhook.delivery_handler`, no implementation shipped);
  *  - a Monolog processor that masks the secret path segment and secret
  *    header values in every log record ({@see Log\WebhookSecretRedactionProcessor}).
@@ -169,3 +171,4 @@ final class WebhookBundle extends AbstractBundle
 
 // - revised 2026-11-27 (intake: delivery handler tag, class doc)
 // - revised 2026-12-01 (no api_platform.mapping.paths prepend, host defaults stay)
+// - revised 2026-12-03 (GitLab adapter in the class doc)

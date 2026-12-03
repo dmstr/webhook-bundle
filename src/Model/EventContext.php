@@ -24,7 +24,7 @@ namespace Dmstr\Webhook\Model;
  *    the adapter declares in its {@see FilterAttributes}; string, int or
  *    bool only.
  *
- * Deliberately absent: any text of the source object (R5). The body of a
+ * Deliberately absent: any text of the source object. The body of a
  * note reaches nobody through this context; it stays in the stored
  * payload. Keep attribute values free of it as well.
  */
@@ -68,3 +68,5 @@ final readonly class EventContext
         return $this->attributes[$name] ?? null;
     }
 }
+
+// - revised 2026-12-03 (internal rule marker removed from the class doc)

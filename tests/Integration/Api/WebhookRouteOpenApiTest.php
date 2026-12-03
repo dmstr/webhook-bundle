@@ -12,7 +12,7 @@ use ApiPlatform\Symfony\Bundle\Test\ApiTestCase;
  * The route resource in the OpenAPI document, without database: the five
  * operations under the bundle's tag, the filters of the collection, the
  * endpoint writable on create only, and the description of `variables`
- * stating that they are static (R5: nothing of an event flows into them).
+ * stating that they are static (nothing of an event flows into them).
  */
 final class WebhookRouteOpenApiTest extends ApiTestCase
 {
@@ -65,3 +65,5 @@ final class WebhookRouteOpenApiTest extends ApiTestCase
         return $schemas[substr($reference, \strlen('#/components/schemas/'))];
     }
 }
+
+// - revised 2026-12-03 (internal rule marker removed from the docblock)
