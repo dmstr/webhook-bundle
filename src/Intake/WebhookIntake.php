@@ -47,6 +47,13 @@ final readonly class WebhookIntake
     /** Request attribute carrying the secret path segment to the adapter (null without one). */
     public const string PATH_SECRET_ATTRIBUTE = '_dmstr_webhook_path_secret';
 
+    /**
+     * Request attribute carrying the endpoint's own handle in the source
+     * (`WebhookEndpoint::actorHandle`) to the adapter, for the fact
+     * "mentions the endpoint" (null without one).
+     */
+    public const string ENDPOINT_HANDLE_ATTRIBUTE = '_dmstr_webhook_endpoint_handle';
+
     /** Headers that carry the sender's own delivery id, in order of preference. */
     public const array DELIVERY_ID_HEADERS = ['webhook-id', 'X-Gitlab-Event-UUID', 'X-Request-Id'];
 
@@ -150,12 +157,14 @@ final readonly class WebhookIntake
         }
 
         $request->attributes->set(self::PATH_SECRET_ATTRIBUTE, $pathSecret);
+        $request->attributes->set(self::ENDPOINT_HANDLE_ATTRIBUTE, $endpoint->getActorHandle());
         try {
             $parsed = $adapter->parse($request, $secret);
         } catch (RejectWebhookException) {
             return null;
         } finally {
             $request->attributes->remove(self::PATH_SECRET_ATTRIBUTE);
+            $request->attributes->remove(self::ENDPOINT_HANDLE_ATTRIBUTE);
         }
 
         if (null === $parsed) {
@@ -198,3 +207,5 @@ final readonly class WebhookIntake
         return mb_substr($value, 0, self::MAX_LOGGED_LENGTH);
     }
 }
+
+// - revised 2026-12-03 (endpoint handle request attribute for adapters)
