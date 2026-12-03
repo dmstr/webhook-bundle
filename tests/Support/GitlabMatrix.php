@@ -12,8 +12,9 @@ use Dmstr\Webhook\Model\IgnoreReason;
 
 /**
  * The GitLab rows of the intake matrix, driven by the fixtures of
- * {@see GitlabFixtures}: one {@see IntakeCase} per case of the fixture
- * matrix and mode (single request, plus its duplicate, see
+ * {@see GitlabFixtures} through a {@see FixtureMatrix}: one
+ * {@see IntakeCase} per case of the fixture matrix and mode (single
+ * request, plus its duplicate, see
  * {@see IntakeHarness::check()}), and the cases that take several
  * deliveries as sequences ({@see self::sequences()}). The unit test
  * {@see \Dmstr\Webhook\Tests\Unit\Intake\GitlabMatrixUnitTest} and the
@@ -27,6 +28,21 @@ use Dmstr\Webhook\Model\IgnoreReason;
  */
 final class GitlabMatrix
 {
+    private static ?FixtureMatrix $matrix = null;
+
+    /** The GitLab fixtures with the default endpoint of every row. */
+    public static function matrix(): FixtureMatrix
+    {
+        return self::$matrix ??= new FixtureMatrix(GitlabFixtures::set(), [
+            'sourceType' => GitlabParser::SOURCE,
+            'secret' => GitlabFixtures::TOKEN,
+            'actorId' => GitlabFixtures::BOT_ID,
+            'actorHandle' => GitlabFixtures::BOT_HANDLE,
+            'allowedActorIds' => [GitlabFixtures::ANN_ID],
+            'routes' => [['name' => 'all']],
+        ]);
+    }
+
     /**
      * @param array<string, mixed> $overrides
      *
@@ -34,14 +50,7 @@ final class GitlabMatrix
      */
     public static function endpoint(array $overrides = []): array
     {
-        return $overrides + [
-            'sourceType' => GitlabParser::SOURCE,
-            'secret' => GitlabFixtures::TOKEN,
-            'actorId' => GitlabFixtures::BOT_ID,
-            'actorHandle' => GitlabFixtures::BOT_HANDLE,
-            'allowedActorIds' => [GitlabFixtures::ANN_ID],
-            'routes' => [['name' => 'all']],
-        ];
+        return self::matrix()->endpoint($overrides);
     }
 
     /**
@@ -52,7 +61,7 @@ final class GitlabMatrix
      */
     public static function case(string $fixture, IntakeExpectation $process, IntakeExpectation $handler, array $endpoint = [], array $headers = []): IntakeCase
     {
-        return new IntakeCase(self::endpoint($endpoint), GitlabFixtures::headers($fixture, $headers), GitlabFixtures::body($fixture), $process, $handler);
+        return self::matrix()->case($fixture, $process, $handler, $endpoint, $headers);
     }
 
     /**
@@ -198,6 +207,8 @@ final class GitlabMatrix
      */
     public static function endpointCase(array $endpoint): IntakeCase
     {
-        return new IntakeCase(self::endpoint($endpoint), [], '', IntakeExpectation::noEvent(), IntakeExpectation::noEvent());
+        return self::matrix()->endpointCase($endpoint);
     }
 }
+
+// - revised 2026-12-03 (rows built through the source-neutral FixtureMatrix)

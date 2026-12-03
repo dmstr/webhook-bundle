@@ -12,11 +12,12 @@ use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\RequestMatcher\MethodRequestMatcher;
 use Symfony\Component\HttpFoundation\RequestMatcherInterface;
 use Symfony\Component\Webhook\Client\AbstractRequestParser;
+use Symfony\Component\Webhook\Exception\RejectWebhookException;
 
 /**
  * Base of the bundle's adapters: POST only, no filter attributes, helpers
- * for the dedupe key, the payload of the remote event and the endpoint
- * handle.
+ * for the dedupe key, the payload of the remote event, the endpoint handle
+ * and the path secret check.
  */
 abstract class AbstractWebhookParser extends AbstractRequestParser implements WebhookAdapterInterface
 {
@@ -37,6 +38,22 @@ abstract class AbstractWebhookParser extends AbstractRequestParser implements We
         $handle = $request->attributes->get(WebhookIntake::ENDPOINT_HANDLE_ATTRIBUTE);
 
         return \is_string($handle) && '' !== $handle ? $handle : null;
+    }
+
+    /**
+     * The check of {@see VerificationStrategy::PathSecret}: the secret path
+     * segment, as the intake passes it to the adapter, must equal the
+     * endpoint secret (compared in constant time); an empty endpoint secret
+     * never matches.
+     *
+     * @throws RejectWebhookException 401 otherwise
+     */
+    protected static function verifyPathSecret(Request $request, #[\SensitiveParameter] string $secret): void
+    {
+        $presented = $request->attributes->get(WebhookIntake::PATH_SECRET_ATTRIBUTE);
+        if (!\is_string($presented) || '' === $secret || !hash_equals($secret, $presented)) {
+            throw new RejectWebhookException(401, 'Invalid path secret.');
+        }
     }
 
     /** SHA-256 hex of the raw body: the dedupe key of sources without a message id. */
@@ -64,3 +81,4 @@ abstract class AbstractWebhookParser extends AbstractRequestParser implements We
 }
 
 // - revised 2026-12-03 (default filter attributes, endpoint handle helper)
+// - revised 2026-12-03 (path secret check shared by the path secret adapters)

@@ -10,14 +10,12 @@ use Dmstr\Webhook\Adapter\AbstractWebhookParser;
 use Dmstr\Webhook\Adapter\AsWebhookAdapter;
 use Dmstr\Webhook\Adapter\VerificationStrategy;
 use Dmstr\Webhook\Adapter\WebhookRemoteEvent;
-use Dmstr\Webhook\Intake\WebhookIntake;
 use Dmstr\Webhook\Model\AttributeKind;
 use Dmstr\Webhook\Model\EventContext;
 use Dmstr\Webhook\Model\FilterAttributes;
 use Dmstr\Webhook\Model\Reference;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\RemoteEvent\RemoteEvent;
-use Symfony\Component\Webhook\Exception\RejectWebhookException;
 
 /**
  * Test-only sample adapter of a second source, shaped like Basecamp 4: the
@@ -53,10 +51,7 @@ final class ActorlessTestAdapter extends AbstractWebhookParser
 
     protected function doParse(Request $request, #[\SensitiveParameter] string $secret): RemoteEvent
     {
-        $presented = $request->attributes->get(WebhookIntake::PATH_SECRET_ATTRIBUTE);
-        if (!\is_string($presented) || '' === $secret || !hash_equals($secret, $presented)) {
-            throw new RejectWebhookException(401, 'Invalid path secret.');
-        }
+        self::verifyPathSecret($request, $secret);
 
         $payload = self::jsonPayload($request);
         $kind = \is_string($payload['kind'] ?? null) && 1 === preg_match('/^[a-z_]{1,50}\z/', $payload['kind']) ? $payload['kind'] : 'event';
@@ -73,3 +68,5 @@ final class ActorlessTestAdapter extends AbstractWebhookParser
         return new WebhookRemoteEvent('sample.'.$kind, $id, $payload, null, $context);
     }
 }
+
+// - revised 2026-12-03 (path secret check through AbstractWebhookParser::verifyPathSecret())
