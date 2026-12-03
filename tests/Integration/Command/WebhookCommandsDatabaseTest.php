@@ -193,8 +193,8 @@ final class WebhookCommandsDatabaseTest extends KernelTestCase
         $row = self::dbal()->fetchAssociative('SELECT id, filters, variables, event_type FROM webhook_route WHERE endpoint_id = ? AND name = ?', [$endpointId, 'mention'], ['uuid']);
         self::assertIsArray($row);
         $routeId = TestDatabase::uuid(self::dbal(), $row['id']);
-        self::assertSame(['noteable_type' => 'MergeRequest', 'project_id' => 42], self::jsonMap($row['filters']));
-        self::assertSame(['language' => 'en', 'ref' => '42'], self::jsonMap($row['variables']));
+        self::assertJsonMap(['noteable_type' => 'MergeRequest', 'project_id' => 42], $row['filters']);
+        self::assertJsonMap(['language' => 'en', 'ref' => '42'], $row['variables']);
         self::assertSame('note', $row['event_type']);
 
         // The filter check against the adapter and the unique name per endpoint.
@@ -215,7 +215,7 @@ final class WebhookCommandsDatabaseTest extends KernelTestCase
         $after = self::dbal()->fetchAssociative('SELECT priority, filters FROM webhook_route WHERE id = ?', [$routeId], ['uuid']);
         self::assertIsArray($after);
         self::assertSame(-3, (int) $after['priority']);
-        self::assertSame(['confidential' => false], self::jsonMap($after['filters']));
+        self::assertJsonMap(['confidential' => false], $after['filters']);
 
         $show = self::runCommand('webhook:route:show', ['route' => $routeId]);
         self::assertSame(Command::SUCCESS, $show->getStatusCode());
@@ -284,18 +284,20 @@ final class WebhookCommandsDatabaseTest extends KernelTestCase
     }
 
     /**
-     * A JSON map column as an array sorted by key: MySQL returns the keys
-     * of a JSON column in its own order.
+     * A JSON map column holds the same entries with identical values
+     * (strict), in any key order: MySQL returns the keys of a JSON column
+     * in its own order (by length, then bytes), and key order of `filters`
+     * and `variables` carries no meaning.
      *
-     * @return array<mixed>
+     * @param array<string, mixed> $expected
      */
-    private static function jsonMap(mixed $value): array
+    private static function assertJsonMap(array $expected, mixed $value): void
     {
         $map = json_decode((string) $value, true, 512, \JSON_THROW_ON_ERROR);
         self::assertIsArray($map);
+        ksort($expected);
         ksort($map);
-
-        return $map;
+        self::assertSame($expected, $map);
     }
 
     /** One event row inserted through DBAL, as the intake does; its id. */
@@ -327,3 +329,4 @@ final class WebhookCommandsDatabaseTest extends KernelTestCase
 
 // - revised 2026-12-03 (endpoint mode in the console twins)
 // - revised 2026-12-03 (webhook:route:* console twins against the database)
+// - revised 2026-12-03 (route maps compared with both sides sorted)

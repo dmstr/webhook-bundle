@@ -24,7 +24,7 @@ use Symfony\Contracts\HttpClient\ResponseInterface;
  * audit entries carrying the actor and never the secret or its ciphertext,
  * the validation of secret format, IP allowlist, body cap and source type,
  * and the mode: required on POST (no default), readable, changeable with
- * PATCH, only `process` or `handler`.
+ * PATCH, only `process` or `handler` (`null` included: 422, not 400).
  *
  * Endpoints carry the slug prefix {@see PREFIX} and are removed by SQL,
  * together with their audit entries ({@see TestDatabase::removeEndpoints()},
@@ -214,6 +214,17 @@ final class WebhookEndpointApiTest extends ApiTestCase
         self::assertSame('handler', self::dbal()->fetchOne('SELECT mode FROM webhook_endpoint WHERE id = ?', [$id], ['uuid']));
     }
 
+    /** `"mode": null` sent explicitly is a validation error, not a 400 of the serializer. */
+    public function testPostWithNullModeIsRejectedByValidation(): void
+    {
+        $response = self::request('POST', self::ENDPOINTS, ['mode' => null] + self::body('null-mode'));
+
+        self::assertSame(422, $response->getStatusCode(), $response->getContent(false));
+        self::assertArrayHasKey('mode', self::violations($response), $response->getContent(false));
+        self::assertSecretAbsent($response);
+        self::assertFalse(self::dbal()->fetchOne('SELECT 1 FROM webhook_endpoint WHERE slug = ?', [self::PREFIX.'null-mode']));
+    }
+
     /**
      * @return iterable<string, array{array<string, string>, int}>
      */
@@ -397,3 +408,4 @@ final class WebhookEndpointApiTest extends ApiTestCase
 }
 
 // - revised 2026-12-03 (endpoint mode: required on POST, PATCH, validation, audit)
+// - revised 2026-12-03 (POST with explicit null mode: 422)

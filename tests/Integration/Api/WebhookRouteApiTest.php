@@ -65,9 +65,9 @@ final class WebhookRouteApiTest extends ApiTestCase
         self::assertSame($endpoint, $data['endpoint']);
         self::assertSame('mention', $data['name']);
         self::assertSame('note', $data['eventType']);
-        self::assertSame(['noteable_type' => 'MergeRequest', 'project_id' => 42, 'confidential' => false], $data['filters']);
+        self::assertSameMap(['noteable_type' => 'MergeRequest', 'project_id' => 42, 'confidential' => false], $data['filters']);
         self::assertSame('answer-mention', $data['processDefinitionKey']);
-        self::assertSame(['language' => 'en', 'depth' => 2, 'dryRun' => true], $data['variables']);
+        self::assertSameMap(['language' => 'en', 'depth' => 2, 'dryRun' => true], $data['variables']);
         self::assertSame('/api/agents/reviewer', $data['agent']);
         self::assertSame(-5, $data['priority']);
         self::assertTrue($data['active']);
@@ -91,8 +91,8 @@ final class WebhookRouteApiTest extends ApiTestCase
         self::assertSame(200, $patched->getStatusCode(), $patched->getContent(false));
         $data = $patched->toArray();
         self::assertSame('mention-mr', $data['name']);
-        self::assertSame(['project_id' => 7], $data['filters']);
-        self::assertSame([], $data['variables']);
+        self::assertSameMap(['project_id' => 7], $data['filters']);
+        self::assertSameMap([], $data['variables']);
         self::assertNull($data['eventType'] ?? null);
         self::assertFalse($data['active']);
         self::assertSame($endpoint, $data['endpoint']);
@@ -220,11 +220,7 @@ final class WebhookRouteApiTest extends ApiTestCase
         $row = self::dbal()->fetchAssociative('SELECT name, filters FROM webhook_route WHERE id = ?', [$id], ['uuid']);
         self::assertIsArray($row);
         self::assertSame('rule', $row['name']);
-        // Sorted: MySQL returns the keys of a JSON column in its own order.
-        $filters = json_decode((string) $row['filters'], true, 512, \JSON_THROW_ON_ERROR);
-        self::assertIsArray($filters);
-        ksort($filters);
-        self::assertSame(['confidential' => false, 'noteable_type' => 'MergeRequest', 'project_id' => 42], $filters);
+        self::assertSameMap(['noteable_type' => 'MergeRequest', 'project_id' => 42, 'confidential' => false], json_decode((string) $row['filters'], true, 512, \JSON_THROW_ON_ERROR));
     }
 
     public function testTheNameIsUniquePerEndpoint(): void
@@ -326,6 +322,24 @@ final class WebhookRouteApiTest extends ApiTestCase
     }
 
     /**
+     * The same entries with identical values (strict), in any key order:
+     * MySQL stores a JSON object with its keys sorted (by length, then
+     * bytes), and the response of a write is serialized from the entity
+     * refreshed after the flush, so even POST answers in that order;
+     * PostgreSQL `json` keeps the order sent. Key order of `filters` and
+     * `variables` carries no meaning.
+     *
+     * @param array<string, mixed> $expected
+     */
+    private static function assertSameMap(array $expected, mixed $actual): void
+    {
+        self::assertIsArray($actual);
+        ksort($expected);
+        ksort($actual);
+        self::assertSame($expected, $actual);
+    }
+
+    /**
      * One request with a fresh client, by default as `test-admin`
      * (ROLE_ADMIN); PATCH is sent as merge patch.
      *
@@ -371,3 +385,5 @@ final class WebhookRouteApiTest extends ApiTestCase
         static::ensureKernelShutdown();
     }
 }
+
+// - revised 2026-12-03 (filters and variables compared independent of key order: MySQL JSON)

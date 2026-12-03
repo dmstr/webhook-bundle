@@ -31,6 +31,9 @@ use Doctrine\ORM\Mapping as ORM;
 use Gedmo\Mapping\Annotation as Gedmo;
 use Symfony\Bridge\Doctrine\Validator\Constraints\UniqueEntity;
 use Symfony\Component\Serializer\Attribute\Groups;
+use Symfony\Component\TypeInfo\Type\BuiltinType;
+use Symfony\Component\TypeInfo\Type\NullableType;
+use Symfony\Component\TypeInfo\TypeIdentifier;
 use Symfony\Component\Uid\Uuid;
 use Symfony\Component\Validator\Constraints as Assert;
 
@@ -151,6 +154,12 @@ class WebhookEndpoint
      * enum, so an unknown value is a validation error (422) and not a
      * denormalization error; null only on a new endpoint that has not been
      * given a mode yet, which validation rejects.
+     *
+     * `nativeType` declares the PHP type `?string` to API Platform: the
+     * column is NOT NULL, so the Doctrine type extractor (asked before
+     * reflection) reports a non-nullable string, and the serializer would
+     * reject `"mode": null` with 400 instead of letting validation answer
+     * 422 at `mode`.
      */
     #[ORM\Column(type: Types::STRING, length: self::MAX_MODE_LENGTH)]
     #[Assert\NotNull(message: 'Choose the mode of the endpoint: process or handler.')]
@@ -158,6 +167,7 @@ class WebhookEndpoint
     #[ApiProperty(
         description: self::MODE_DESCRIPTION,
         required: true,
+        nativeType: new NullableType(new BuiltinType(TypeIdentifier::STRING)),
         schema: ['type' => 'string', 'enum' => [EndpointMode::Process->value, EndpointMode::Handler->value], 'description' => self::MODE_DESCRIPTION],
     )]
     #[Groups([self::GROUP_READ, self::GROUP_WRITE])]
@@ -594,3 +604,4 @@ class WebhookEndpoint
 }
 
 // - revised 2026-12-03 (mode: process or handler, required on create)
+// - revised 2026-12-03 (mode declared ?string to API Platform: null reaches validation)
