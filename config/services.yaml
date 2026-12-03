@@ -47,7 +47,9 @@ services:
         class: Symfony\Component\RateLimiter\Storage\CacheStorage
         arguments: ['@cache.rate_limiter']
 
-    Dmstr\Webhook\Intake\EndpointRateLimiter:
+    # Shared sliding-window mechanism of the intake limiters (autowired into
+    # EndpointRateLimiter).
+    Dmstr\Webhook\Intake\SlidingWindowLimiter:
         arguments:
             $storage: '@dmstr_webhook.rate_limiter_storage'
             $lockFactory: '@?lock.factory'
@@ -71,3 +73,4 @@ services:
             - { name: za7_core.permission, permission: !php/const Dmstr\Webhook\Security\WebhookPermissions::EVENT_READ }
 # - revised 2026-11-27 (intake: value object excludes, rate limiter storage)
 # - revised 2026-11-30 (clock of the Standard Webhooks parser)
+# - revised 2026-12-03 (rate limiter: shared SlidingWindowLimiter service)

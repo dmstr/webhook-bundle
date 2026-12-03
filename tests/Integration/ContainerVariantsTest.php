@@ -9,6 +9,7 @@ namespace Dmstr\Webhook\Tests\Integration;
 use Dmstr\Webhook\Adapter\StandardWebhooksParser;
 use Dmstr\Webhook\Adapter\WebhookAdapterRegistry;
 use Dmstr\Webhook\Intake\EndpointRateLimiter;
+use Dmstr\Webhook\Intake\SlidingWindowLimiter;
 use Dmstr\Webhook\Intake\WebhookIntake;
 use Dmstr\Webhook\Log\WebhookSecretRedactionProcessor;
 use Dmstr\Webhook\Tests\Kernel\TestKernel;
@@ -75,7 +76,7 @@ final class ContainerVariantsTest extends KernelTestCase
         self::assertFalse($container->has('lock.factory'));
         self::assertFalse($container->has('monolog.logger.'.WebhookBundle::LOG_CHANNEL));
         self::assertInstanceOf(EndpointRateLimiter::class, $container->get(EndpointRateLimiter::class));
-        self::assertNull(new \ReflectionProperty(EndpointRateLimiter::class, 'lockFactory')->getValue($container->get(EndpointRateLimiter::class)));
+        self::assertNull(new \ReflectionProperty(SlidingWindowLimiter::class, 'lockFactory')->getValue(new \ReflectionProperty(EndpointRateLimiter::class, 'limiter')->getValue($container->get(EndpointRateLimiter::class))));
         self::assertInstanceOf(WebhookIntake::class, $container->get(WebhookIntake::class));
         self::assertTrue($container->get(WebhookAdapterRegistry::class)->has('passthrough'));
         // Without MonologBundle nothing uses the redaction processor, so the

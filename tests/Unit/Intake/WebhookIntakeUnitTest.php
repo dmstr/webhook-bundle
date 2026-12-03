@@ -20,6 +20,7 @@ use Dmstr\Webhook\Intake\EndpointRateLimiter;
 use Dmstr\Webhook\Intake\EventStore;
 use Dmstr\Webhook\Intake\IntakeOutcome;
 use Dmstr\Webhook\Intake\IpAllowlistMatcher;
+use Dmstr\Webhook\Intake\SlidingWindowLimiter;
 use Dmstr\Webhook\Intake\WebhookIntake;
 use Dmstr\Webhook\Log\WebhookSecretRedactionProcessor;
 use Dmstr\Webhook\Secret\WebhookEndpointSecrets;
@@ -112,7 +113,7 @@ final class WebhookIntakeUnitTest extends TestCase
             ])),
             $this->secrets,
             new IpAllowlistMatcher(),
-            new EndpointRateLimiter(new InMemoryStorage()),
+            new EndpointRateLimiter(new SlidingWindowLimiter(new InMemoryStorage())),
             new EventStore($entityManager),
             new Logger('webhook', [$this->log], [new WebhookSecretRedactionProcessor()]),
             1048576,
