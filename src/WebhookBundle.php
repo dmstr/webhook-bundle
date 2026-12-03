@@ -39,8 +39,9 @@ use Symfony\Component\HttpKernel\Bundle\AbstractBundle;
  *    config/routes.yaml; {@see Intake\WebhookIntake}) and its console twin
  *    `webhook:deliver`, with the adapters `passthrough` (header token),
  *    `passthrough_path` (secret path segment), `standard_webhooks`
- *    (signature) and `gitlab` (header token, notes, merge requests and tag
- *    pushes with an event context), and the hand-off seam
+ *    (signature), `gitlab` (header token, notes, merge requests and tag
+ *    pushes with an event context) and `basecamp4` (secret path segment,
+ *    every project webhook event with an event context), and the hand-off seam
  *    {@see DeliveryHandlerInterface}
  *    (tag `dmstr_webhook.delivery_handler`, no implementation shipped);
  *  - a Monolog processor that masks the secret path segment and secret
@@ -172,3 +173,4 @@ final class WebhookBundle extends AbstractBundle
 // - revised 2026-11-27 (intake: delivery handler tag, class doc)
 // - revised 2026-12-01 (no api_platform.mapping.paths prepend, host defaults stay)
 // - revised 2026-12-03 (GitLab adapter in the class doc)
+// - revised 2026-12-03 (Basecamp 4 adapter in the class doc)
