@@ -62,7 +62,7 @@ final class WebhookCommandsDatabaseTest extends KernelTestCase
     {
         $slug = self::PREFIX.'lifecycle';
 
-        $create = self::runCommand('webhook:endpoint:create', ['slug' => $slug, '--secret' => self::SECRET, '--ip-allowlist' => '192.0.2.0/24']);
+        $create = self::runCommand('webhook:endpoint:create', ['slug' => $slug, '--mode' => 'process', '--secret' => self::SECRET, '--ip-allowlist' => '192.0.2.0/24']);
         self::assertSame(Command::SUCCESS, $create->getStatusCode(), $create->getDisplay());
         self::assertStringContainsString(WebhookEndpoint::MASK, $create->getDisplay());
         self::assertStringNotContainsString(self::SECRET, $create->getDisplay());
@@ -91,9 +91,10 @@ final class WebhookCommandsDatabaseTest extends KernelTestCase
         self::assertSame(self::ROTATED, self::secretOf($id));
         $second = (string) $after['secret_ciphertext'];
 
-        $keep = self::runCommand('webhook:endpoint:update', ['endpoint' => $id, '--secret' => WebhookEndpoint::MASK, '--actor-handle' => 'bot']);
+        $keep = self::runCommand('webhook:endpoint:update', ['endpoint' => $id, '--secret' => WebhookEndpoint::MASK, '--actor-handle' => 'bot', '--mode' => 'handler']);
         self::assertSame(Command::SUCCESS, $keep->getStatusCode(), $keep->getDisplay());
         self::assertSame($second, self::dbal()->fetchOne('SELECT secret_ciphertext FROM webhook_endpoint WHERE id = ?', [$id], ['uuid']));
+        self::assertSame('handler', self::dbal()->fetchOne('SELECT mode FROM webhook_endpoint WHERE id = ?', [$id], ['uuid']));
 
         $entries = self::dbal()->fetchAllAssociative(
             'SELECT action, data FROM dmstr_log_entries WHERE object_class = ? AND object_id = ? ORDER BY version',
@@ -107,9 +108,11 @@ final class WebhookCommandsDatabaseTest extends KernelTestCase
             }
         }
         self::assertStringContainsString('secretChangedAt', (string) $entries[1]['data']);
+        self::assertStringContainsString('handler', (string) $entries[2]['data']);
 
         $show = self::runCommand('webhook:endpoint:show', ['endpoint' => $slug]);
         self::assertSame(Command::SUCCESS, $show->getStatusCode());
+        self::assertMatchesRegularExpression('/mode\s+handler/', $show->getDisplay());
         foreach ([self::SECRET, self::ROTATED, $first, $second] as $forbidden) {
             self::assertStringNotContainsString($forbidden, $show->getDisplay());
         }
@@ -121,27 +124,33 @@ final class WebhookCommandsDatabaseTest extends KernelTestCase
     public function testDuplicateSlugAndInvalidValuesAreRejected(): void
     {
         $slug = self::PREFIX.'duplicate';
-        self::assertSame(Command::SUCCESS, self::runCommand('webhook:endpoint:create', ['slug' => $slug, '--secret' => self::SECRET])->getStatusCode());
+        self::assertSame(Command::SUCCESS, self::runCommand('webhook:endpoint:create', ['slug' => $slug, '--mode' => 'process', '--secret' => self::SECRET])->getStatusCode());
 
-        $duplicate = self::runCommand('webhook:endpoint:create', ['slug' => $slug, '--secret' => self::ROTATED]);
+        $duplicate = self::runCommand('webhook:endpoint:create', ['slug' => $slug, '--mode' => 'process', '--secret' => self::ROTATED]);
         self::assertSame(Command::FAILURE, $duplicate->getStatusCode());
         self::assertStringContainsString('slug:', $duplicate->getDisplay());
         self::assertStringNotContainsString(self::ROTATED, $duplicate->getDisplay());
 
-        $invalid = self::runCommand('webhook:endpoint:update', ['endpoint' => $slug, '--body-cap' => '1048577', '--source-type' => 'gitlab']);
+        $invalid = self::runCommand('webhook:endpoint:update', ['endpoint' => $slug, '--body-cap' => '1048577', '--source-type' => 'gitlab', '--mode' => 'route']);
         self::assertSame(Command::FAILURE, $invalid->getStatusCode());
         self::assertStringContainsString('bodyCap', $invalid->getDisplay());
         self::assertStringContainsString('sourceType', $invalid->getDisplay());
+        self::assertStringContainsString('mode:', $invalid->getDisplay());
         self::assertSame(
-            ['body_cap' => null, 'source_type' => 'passthrough'],
-            self::dbal()->fetchAssociative('SELECT body_cap, source_type FROM webhook_endpoint WHERE slug = ?', [$slug]),
+            ['body_cap' => null, 'source_type' => 'passthrough', 'mode' => 'process'],
+            self::dbal()->fetchAssociative('SELECT body_cap, source_type, mode FROM webhook_endpoint WHERE slug = ?', [$slug]),
         );
+
+        $withoutMode = self::runCommand('webhook:endpoint:create', ['slug' => self::PREFIX.'no-mode', '--secret' => self::SECRET]);
+        self::assertSame(Command::FAILURE, $withoutMode->getStatusCode());
+        self::assertStringContainsString('mode:', $withoutMode->getDisplay());
+        self::assertFalse(self::dbal()->fetchOne('SELECT 1 FROM webhook_endpoint WHERE slug = ?', [self::PREFIX.'no-mode']));
     }
 
     public function testDeleteTakesTheEventsAndTheEventCommandsHideThePayload(): void
     {
         $slug = self::PREFIX.'events';
-        self::assertSame(Command::SUCCESS, self::runCommand('webhook:endpoint:create', ['slug' => $slug, '--secret' => self::SECRET])->getStatusCode());
+        self::assertSame(Command::SUCCESS, self::runCommand('webhook:endpoint:create', ['slug' => $slug, '--mode' => 'process', '--secret' => self::SECRET])->getStatusCode());
         $endpointId = TestDatabase::endpointId(self::dbal(), $slug);
         $eventId = self::insertEvent($endpointId, 'delivery-1');
         self::insertEvent($endpointId, 'delivery-2');
@@ -219,3 +228,5 @@ final class WebhookCommandsDatabaseTest extends KernelTestCase
         static::ensureKernelShutdown();
     }
 }
+
+// - revised 2026-12-03 (endpoint mode in the console twins)

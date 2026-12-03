@@ -23,6 +23,7 @@ use Dmstr\Webhook\Intake\IpAllowlistMatcher;
 use Dmstr\Webhook\Intake\SlidingWindowLimiter;
 use Dmstr\Webhook\Intake\WebhookIntake;
 use Dmstr\Webhook\Log\WebhookSecretRedactionProcessor;
+use Dmstr\Webhook\Model\EndpointMode;
 use Dmstr\Webhook\Secret\WebhookEndpointSecrets;
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\Driver\Exception as DriverException;
@@ -441,7 +442,8 @@ final class WebhookIntakeUnitTest extends TestCase
 
     private function endpoint(string $slug, string $source = 'passthrough', string $secret = self::TOKEN): WebhookEndpoint
     {
-        $endpoint = new WebhookEndpoint()->setSlug($slug)->setSourceType($source)->setSecret($secret);
+        // Mode handler: every new event goes to the delivery handlers.
+        $endpoint = new WebhookEndpoint()->setSlug($slug)->setSourceType($source)->setMode(EndpointMode::Handler->value)->setSecret($secret);
         $this->secrets->storeNewSecret($endpoint);
 
         return $this->endpoints[$slug] = $endpoint;
@@ -473,3 +475,5 @@ final class WebhookIntakeUnitTest extends TestCase
         }
     }
 }
+
+// - revised 2026-12-03 (endpoints in mode handler)

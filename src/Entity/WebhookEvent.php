@@ -72,6 +72,8 @@ class WebhookEvent
     public const string STATUS_STARTED = 'started';
     public const string STATUS_COMPLETED = 'completed';
     public const string STATUS_FAILED = 'failed';
+    /** Terminal: a delivery handler of the application processed the event (endpoint mode `handler`). */
+    public const string STATUS_HANDLED = 'handled';
     /** @var list<string> */
     public const array STATUSES = [
         self::STATUS_RECEIVED,
@@ -80,6 +82,7 @@ class WebhookEvent
         self::STATUS_STARTED,
         self::STATUS_COMPLETED,
         self::STATUS_FAILED,
+        self::STATUS_HANDLED,
     ];
 
     public const int MAX_SOURCE_LENGTH = 255;
@@ -116,7 +119,7 @@ class WebhookEvent
     private ?\DateTimeImmutable $time;
 
     #[ORM\Column(type: Types::STRING, length: 20, options: ['default' => self::STATUS_RECEIVED])]
-    #[ApiProperty(description: 'received, ignored, routed, started, completed or failed.', schema: ['type' => 'string', 'enum' => self::STATUSES])]
+    #[ApiProperty(description: 'received, ignored, routed, started, completed, failed or handled (processed by a delivery handler of the application).', schema: ['type' => 'string', 'enum' => self::STATUSES])]
     #[Groups([self::GROUP_LIST])]
     private string $status = self::STATUS_RECEIVED;
 
@@ -134,8 +137,13 @@ class WebhookEvent
     #[Groups([self::GROUP_LIST])]
     private string $dedupeKey;
 
+    /**
+     * The id (RFC 4122 string) of the {@see WebhookRoute} that matched the
+     * event. A plain string without a foreign key: it stays unique when the
+     * route is renamed and keeps the trail when the route is deleted.
+     */
     #[ORM\Column(type: Types::STRING, length: self::MAX_REFERENCE_LENGTH, nullable: true)]
-    #[ApiProperty(description: 'The route that matched the event.')]
+    #[ApiProperty(description: 'Id (UUID) of the route that matched the event; kept when the route is renamed or deleted.')]
     #[Groups([self::GROUP_LIST])]
     private ?string $route = null;
 
@@ -298,3 +306,5 @@ class WebhookEvent
         return $this->receivedAt;
     }
 }
+
+// - revised 2026-12-03 (status handled, route holds the id of the matching route)

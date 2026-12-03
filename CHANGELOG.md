@@ -4,6 +4,19 @@
 
 All notable changes to this bundle. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/) and come from the Git tags.
 
+## Unreleased
+
+Breaking for 0.1.x. Upgrade note: run the migrations (`php bin/console doctrine:migrations:migrate`). The new migration `Dmstr\Webhook\Migrations\Version20261203182500` adds the column `webhook_endpoint.mode` and sets every existing endpoint to `process`. An endpoint that must keep handing its deliveries to the application's delivery handlers has to be switched to `handler` after the migration, with `php bin/console webhook:endpoint:update <slug-or-uuid> --mode=handler` or with `PATCH /api/admin/webhook_endpoints/{id}` and the body `{"mode": "handler"}` (`application/merge-patch+json`). The behaviour of the two modes follows in this release.
+
+### Changed
+
+- Breaking: `WebhookEndpoint` has the mandatory field `mode` (`process` or `handler`), readable and writable in the admin API, shown by `webhook:endpoint:show` and `webhook:endpoint:list`, changeable with `webhook:endpoint:update --mode` and audited like the other endpoint fields. There is no default: creating an endpoint without it fails in the admin API (422) and in `webhook:endpoint:create`, which now needs `--mode=process` or `--mode=handler`.
+
+### Added
+
+- The event status `handled`: a delivery handler of the application processed the event (terminal). `WebhookEvent.route` holds the id of the matching route, without a foreign key.
+- The table `webhook_route` with the audited entity `WebhookRoute` (endpoint, name unique per endpoint, event type, attribute filters, process definition key, variables, agent, priority, active), created by the migration `Dmstr\Webhook\Migrations\Version20261203182500`. Its admin API and console commands follow in this release.
+
 ## [0.1.2] - 2026-12-01
 
 No action is needed on upgrade.
@@ -67,3 +80,4 @@ Initial public release.
 <!-- - revised 2026-11-30 (release heading 0.1.0) -->
 <!-- - revised 2026-12-01 (0.1.1: MySQL 8 support) -->
 <!-- - revised 2026-12-01 (release heading 0.1.1) -->
+<!-- - revised 2026-12-03 (unreleased: endpoint mode, status handled, webhook_route) -->

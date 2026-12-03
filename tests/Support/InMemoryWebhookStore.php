@@ -10,6 +10,7 @@ use Dmstr\ApiConfiguration\Entity\ApiConfiguration;
 use Dmstr\ApiPlatformUtils\Service\CredentialEncryption;
 use Dmstr\Webhook\Entity\WebhookEndpoint;
 use Dmstr\Webhook\Entity\WebhookEvent;
+use Dmstr\Webhook\Model\EndpointMode;
 use Dmstr\Webhook\Secret\WebhookEndpointSecrets;
 use Dmstr\Webhook\Validator\EnabledSourceTypeValidator;
 use Doctrine\ORM\EntityManagerInterface;
@@ -87,10 +88,13 @@ final class InMemoryWebhookStore
         return $endpoint;
     }
 
-    /** An endpoint stored as through a previous write: secret encrypted and stamped. */
-    public function stored(string $slug, string $secret, ?\DateTimeImmutable $changedAt = null): WebhookEndpoint
+    /**
+     * An endpoint stored as through a previous write: secret encrypted and
+     * stamped; mode `handler` unless $mode says otherwise.
+     */
+    public function stored(string $slug, string $secret, ?\DateTimeImmutable $changedAt = null, EndpointMode $mode = EndpointMode::Handler): WebhookEndpoint
     {
-        $endpoint = new WebhookEndpoint()->setSlug($slug)->setSecret($secret);
+        $endpoint = new WebhookEndpoint()->setSlug($slug)->setMode($mode->value)->setSecret($secret);
         $this->secrets->storeNewSecret($endpoint, $changedAt ?? new \DateTimeImmutable('2026-01-01 00:00:00'));
 
         return $this->add($endpoint);
@@ -185,3 +189,5 @@ final class InMemoryWebhookStore
         throw new \LogicException(\sprintf('No getter for "%s" on %s.', $field, $row::class));
     }
 }
+
+// - revised 2026-12-03 (stored endpoints have a mode)

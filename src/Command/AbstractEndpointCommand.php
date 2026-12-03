@@ -125,6 +125,7 @@ abstract class AbstractEndpointCommand extends Command
             ['id', (string) $endpoint->getId()],
             ['slug', $endpoint->getSlug()],
             ['sourceType', $endpoint->getSourceType()],
+            ['mode', $endpoint->getMode() ?? '-'],
             ['active', $endpoint->isActive() ? 'true' : 'false'],
             ['secret', $endpoint->getSecret() ?? '-'],
             ['secretChangedAt', self::formatTime($endpoint->getSecretChangedAt())],
@@ -196,3 +197,5 @@ abstract class AbstractEndpointCommand extends Command
         return \is_string($value) ? $value : null;
     }
 }
+
+// - revised 2026-12-03 (mode in the detail rows)

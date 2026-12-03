@@ -22,8 +22,9 @@ use Symfony\Contracts\HttpClient\ResponseInterface;
  * collection, POST and PATCH), keeping the secret when it is omitted or
  * masked, rejecting `null`, the rotation stamping `secretChangedAt`, the
  * audit entries carrying the actor and never the secret or its ciphertext,
- * and the validation of secret format, IP allowlist, body cap and source
- * type.
+ * the validation of secret format, IP allowlist, body cap and source type,
+ * and the mode: required on POST (no default), readable, changeable with
+ * PATCH, only `process` or `handler`.
  *
  * Endpoints carry the slug prefix {@see PREFIX} and are removed by SQL,
  * together with their audit entries ({@see TestDatabase::removeEndpoints()},
@@ -57,6 +58,7 @@ final class WebhookEndpointApiTest extends ApiTestCase
         $data = $created->toArray();
         self::assertSame(WebhookEndpoint::MASK, $data['secret']);
         self::assertSame('passthrough', $data['sourceType']);
+        self::assertSame('process', $data['mode']);
         self::assertTrue($data['active']);
         self::assertSame(['192.0.2.0/24', '2001:db8::/32'], $data['ipAllowlist']);
         self::assertSame(['42'], $data['allowedActorIds']);
@@ -83,6 +85,7 @@ final class WebhookEndpointApiTest extends ApiTestCase
 
         $patched = self::request('PATCH', self::ENDPOINTS.'/'.$id, ['active' => false, 'bodyCap' => 4096, 'rateLimit' => 5]);
         self::assertSame(200, $patched->getStatusCode(), $patched->getContent(false));
+        self::assertSame('process', $patched->toArray()['mode']);
         self::assertSame(WebhookEndpoint::MASK, $patched->toArray()['secret']);
         self::assertFalse($patched->toArray()['active']);
         self::assertSame(4096, $patched->toArray()['bodyCap']);
@@ -168,6 +171,47 @@ final class WebhookEndpointApiTest extends ApiTestCase
             }
         }
         self::assertStringContainsString('198.51.100.7', (string) $entries[1]['data']);
+        self::assertStringContainsString('mode', (string) $entries[0]['data']);
+        self::assertStringContainsString('process', (string) $entries[0]['data']);
+    }
+
+    /**
+     * @return iterable<string, array{string}>
+     */
+    public static function modes(): iterable
+    {
+        yield 'process' => ['process'];
+        yield 'handler' => ['handler'];
+    }
+
+    #[DataProvider('modes')]
+    public function testEachModeCanBeCreatedAndIsReadBack(string $mode): void
+    {
+        $response = self::request('POST', self::ENDPOINTS, ['mode' => $mode] + self::body('mode-'.$mode));
+
+        self::assertSame(201, $response->getStatusCode(), $response->getContent(false));
+        self::assertSame($mode, $response->toArray()['mode']);
+        $id = (string) $response->toArray()['id'];
+        self::assertSame($mode, self::request('GET', self::ENDPOINTS.'/'.$id)->toArray()['mode']);
+        self::assertSame($mode, self::dbal()->fetchOne('SELECT mode FROM webhook_endpoint WHERE id = ?', [$id], ['uuid']));
+    }
+
+    public function testPatchChangesTheModeAndRejectsInvalidValues(): void
+    {
+        $id = self::create('mode-patch');
+
+        $handler = self::request('PATCH', self::ENDPOINTS.'/'.$id, ['mode' => 'handler']);
+        self::assertSame(200, $handler->getStatusCode(), $handler->getContent(false));
+        self::assertSame('handler', $handler->toArray()['mode']);
+
+        foreach (['route', '', null] as $invalid) {
+            $rejected = self::request('PATCH', self::ENDPOINTS.'/'.$id, ['mode' => $invalid]);
+            self::assertSame(422, $rejected->getStatusCode(), $rejected->getContent(false));
+            self::assertArrayHasKey('mode', self::violations($rejected));
+        }
+
+        self::assertSame('handler', self::request('GET', self::ENDPOINTS.'/'.$id)->toArray()['mode']);
+        self::assertSame('handler', self::dbal()->fetchOne('SELECT mode FROM webhook_endpoint WHERE id = ?', [$id], ['uuid']));
     }
 
     /**
@@ -206,6 +250,9 @@ final class WebhookEndpointApiTest extends ApiTestCase
     public static function invalid(): iterable
     {
         yield 'missing secret' => [['secret' => null], 'secret'];
+        yield 'missing mode' => [['mode' => null], 'mode'];
+        yield 'empty mode' => [['mode' => ''], 'mode'];
+        yield 'unknown mode' => [['mode' => 'route'], 'mode'];
         yield 'short secret' => [['secret' => 'short'], 'secret'];
         yield 'secret with invalid characters' => [['secret' => str_repeat('a', 32).'!'], 'secret'];
         yield 'invalid ipv4 cidr' => [['ipAllowlist' => ['192.0.2.0/33']], 'ipAllowlist[0]'];
@@ -218,15 +265,12 @@ final class WebhookEndpointApiTest extends ApiTestCase
     }
 
     /**
-     * @param array<string, mixed> $override
+     * @param array<string, mixed> $override null leaves the field out
      */
     #[DataProvider('invalid')]
     public function testValidation(array $override, string $path): void
     {
-        $body = $override + self::body('invalid');
-        if (\array_key_exists('secret', $override) && null === $override['secret']) {
-            unset($body['secret']);
-        }
+        $body = array_filter($override + self::body('invalid'), static fn (mixed $value): bool => null !== $value);
 
         $response = self::request('POST', self::ENDPOINTS, $body);
 
@@ -262,6 +306,7 @@ final class WebhookEndpointApiTest extends ApiTestCase
         return [
             'slug' => self::PREFIX.$slug,
             'sourceType' => 'passthrough',
+            'mode' => 'process',
             'secret' => self::SECRET,
             'ipAllowlist' => ['192.0.2.0/24', '2001:db8::/32'],
             'allowedActorIds' => ['42'],
@@ -350,3 +395,5 @@ final class WebhookEndpointApiTest extends ApiTestCase
         static::ensureKernelShutdown();
     }
 }
+
+// - revised 2026-12-03 (endpoint mode: required on POST, PATCH, validation, audit)

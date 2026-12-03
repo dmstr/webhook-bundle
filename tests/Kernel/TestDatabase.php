@@ -8,6 +8,7 @@ namespace Dmstr\Webhook\Tests\Kernel;
 
 use Dmstr\Webhook\Entity\WebhookEndpoint;
 use Dmstr\Webhook\Entity\WebhookEvent;
+use Dmstr\Webhook\Entity\WebhookRoute;
 use Doctrine\DBAL\ArrayParameterType;
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\Platforms\PostgreSQLPlatform;
@@ -54,6 +55,7 @@ final class TestDatabase
      */
     public const array TABLES = [
         'webhook_event',
+        'webhook_route',
         'webhook_endpoint',
         'dmstr_log_entries',
         'dmstr_api_configuration',
@@ -73,19 +75,25 @@ final class TestDatabase
 
     /**
      * Runs `doctrine:migrations:migrate` unconditionally and returns its
-     * output; throws when the command fails.
+     * output; throws when the command fails. With $version (a migration
+     * class name) it migrates up or down to that version, as the command's
+     * argument does; it does not mark the schema as migrated.
      */
-    public static function run(KernelInterface $kernel): string
+    public static function run(KernelInterface $kernel, ?string $version = null): string
     {
         $application = new Application($kernel);
         $application->setAutoExit(false);
         $output = new BufferedOutput();
 
-        $exitCode = $application->run(new ArrayInput([
+        $arguments = [
             'command' => 'doctrine:migrations:migrate',
             '--no-interaction' => true,
             '--allow-no-migration' => true,
-        ]), $output);
+        ];
+        if (null !== $version) {
+            $arguments['version'] = $version;
+        }
+        $exitCode = $application->run(new ArrayInput($arguments), $output);
 
         $display = $output->fetch();
         if (0 !== $exitCode) {
@@ -150,27 +158,29 @@ final class TestDatabase
 
     /**
      * Deletes the endpoints whose slug starts with $slugPrefix, their events
-     * (ON DELETE CASCADE) and the audit entries of every endpoint that no
-     * longer exists (also those a test deleted through the API or a
-     * command). The remaining ids are compared in PHP in their RFC 4122
-     * form, the form Gedmo stores in `object_id`.
+     * and routes (ON DELETE CASCADE) and the audit entries of every endpoint
+     * and route that no longer exists (also those a test deleted through the
+     * API or a command). The remaining ids are compared in PHP in their
+     * RFC 4122 form, the form Gedmo stores in `object_id`.
      */
     public static function removeEndpoints(Connection $connection, string $slugPrefix): void
     {
         $connection->executeStatement('DELETE FROM webhook_endpoint WHERE slug LIKE ?', [$slugPrefix.'%']);
 
-        $remaining = array_map(
-            static fn (mixed $id): string => self::uuid($connection, $id),
-            $connection->fetchFirstColumn('SELECT id FROM webhook_endpoint'),
-        );
-        $delete = $connection->createQueryBuilder()
-            ->delete('dmstr_log_entries')
-            ->where('object_class = :class')
-            ->setParameter('class', WebhookEndpoint::class);
-        if ([] !== $remaining) {
-            $delete->andWhere('object_id NOT IN (:ids)')->setParameter('ids', $remaining, ArrayParameterType::STRING);
+        foreach ([WebhookEndpoint::class => WebhookEndpoint::TABLE, WebhookRoute::class => WebhookRoute::TABLE] as $class => $table) {
+            $remaining = array_map(
+                static fn (mixed $id): string => self::uuid($connection, $id),
+                $connection->fetchFirstColumn('SELECT id FROM '.$table),
+            );
+            $delete = $connection->createQueryBuilder()
+                ->delete('dmstr_log_entries')
+                ->where('object_class = :class')
+                ->setParameter('class', $class);
+            if ([] !== $remaining) {
+                $delete->andWhere('object_id NOT IN (:ids)')->setParameter('ids', $remaining, ArrayParameterType::STRING);
+            }
+            $delete->executeStatement();
         }
-        $delete->executeStatement();
     }
 
     /** The id (RFC 4122) of the endpoint with this slug; throws when there is none. */
@@ -243,3 +253,4 @@ final class TestDatabase
 }
 
 // - revised 2026-12-01 (PostgreSQL and MySQL: schema reset, purge, UUID helpers, shared endpoint cleanup and event rows)
+// - revised 2026-12-03 (webhook_route: purge order, audit cleanup; migrate to a given version)

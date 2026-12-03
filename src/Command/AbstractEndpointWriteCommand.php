@@ -26,6 +26,8 @@ use Symfony\Component\Validator\Validator\ValidatorInterface;
  *  - only the options given are applied; an empty value clears an optional
  *    field (`--actor-id=`, `--ip-allowlist=`), and `--body-cap=default` or
  *    `--rate-limit=default` (or empty) falls back to the bundle default;
+ *  - `--mode` (`process` or `handler`) has no default: creating an endpoint
+ *    without it fails validation, as a POST without `mode` does;
  *  - the secret comes from `--secret=<value>` or the hidden prompt of
  *    `--ask-secret`; omitting it or passing the mask `********` keeps the
  *    stored secret, an empty value is rejected by the validator like `null`
@@ -63,6 +65,7 @@ abstract class AbstractEndpointWriteCommand extends AbstractEndpointCommand
     {
         $this
             ->addOption('source-type', null, InputOption::VALUE_REQUIRED, 'Source adapter, an enabled source of dmstr_webhook.adapters (e.g. passthrough)')
+            ->addOption('mode', null, InputOption::VALUE_REQUIRED, 'process (allowlist, rate limit per actor, filters, routing) or handler (every new event goes once to the delivery handlers of the application); required on create')
             ->addOption('secret', null, InputOption::VALUE_REQUIRED, 'New secret (visible in the shell history and process list; prefer --ask-secret). "********" keeps the stored one')
             ->addOption('ask-secret', null, InputOption::VALUE_NONE, 'Prompt for the new secret without echo')
             ->addOption('active', null, InputOption::VALUE_REQUIRED, 'true or false; an inactive endpoint answers 404')
@@ -90,6 +93,13 @@ abstract class AbstractEndpointWriteCommand extends AbstractEndpointCommand
         $sourceType = self::stringOption($input, 'source-type');
         if (null !== $sourceType) {
             $endpoint->setSourceType(trim($sourceType));
+        }
+
+        // Checked by the validator like through the API: no default, and an
+        // empty or unknown value is rejected.
+        $mode = self::stringOption($input, 'mode');
+        if (null !== $mode) {
+            $endpoint->setMode(trim($mode));
         }
 
         $active = self::stringOption($input, 'active');
@@ -239,3 +249,5 @@ abstract class AbstractEndpointWriteCommand extends AbstractEndpointCommand
         throw new \InvalidArgumentException(\sprintf('--%s: unknown connection "%s".', $option, $reference));
     }
 }
+
+// - revised 2026-12-03 (option --mode)

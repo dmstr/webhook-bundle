@@ -177,6 +177,7 @@ final class WebhookEventApiTest extends ApiTestCase
         $response = self::request('POST', '/api/admin/webhook_endpoints', [
             'slug' => self::PREFIX.$slug,
             'sourceType' => 'passthrough',
+            'mode' => 'handler',
             'secret' => 'event-test-secret-0123456789abcdefghijkl',
         ]);
         self::assertSame(201, $response->getStatusCode(), $response->getContent(false));
@@ -227,3 +228,5 @@ final class WebhookEventApiTest extends ApiTestCase
         static::ensureKernelShutdown();
     }
 }
+
+// - revised 2026-12-03 (endpoints in mode handler)
