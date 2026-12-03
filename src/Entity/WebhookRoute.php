@@ -6,12 +6,27 @@ declare(strict_types=1);
 
 namespace Dmstr\Webhook\Entity;
 
+use ApiPlatform\Doctrine\Orm\Filter\BooleanFilter;
+use ApiPlatform\Doctrine\Orm\Filter\SearchFilter;
+use ApiPlatform\Metadata\ApiFilter;
+use ApiPlatform\Metadata\ApiProperty;
+use ApiPlatform\Metadata\ApiResource;
+use ApiPlatform\Metadata\Delete;
+use ApiPlatform\Metadata\Get;
+use ApiPlatform\Metadata\GetCollection;
+use ApiPlatform\Metadata\Patch;
+use ApiPlatform\Metadata\Post;
+use ApiPlatform\OpenApi\Model\Operation as OpenApiOperation;
 use Dmstr\Webhook\Model\AttributeKind;
 use Dmstr\Webhook\Model\FilterAttributes;
+use Dmstr\Webhook\OpenApi\OpenApiTag;
+use Dmstr\Webhook\Security\WebhookPermissions;
+use Dmstr\Webhook\Validator\DeclaredRouteFilters;
 use Doctrine\DBAL\Types\Types;
 use Doctrine\ORM\Mapping as ORM;
 use Gedmo\Mapping\Annotation as Gedmo;
 use Symfony\Bridge\Doctrine\Validator\Constraints\UniqueEntity;
+use Symfony\Component\Serializer\Attribute\Groups;
 use Symfony\Component\Uid\Uuid;
 use Symfony\Component\Validator\Constraints as Assert;
 use Symfony\Component\Validator\Context\ExecutionContextInterface;
@@ -28,15 +43,24 @@ use Symfony\Component\Validator\Context\ExecutionContextInterface;
  *   boolean); every entry must be equal to the event's attribute; an empty
  *   map adds no condition. Names are lower snake_case
  *   ({@see FilterAttributes::NAME_PATTERN}); whether they are declared by the
- *   endpoint's adapter is checked where routes are written.
+ *   endpoint's adapter is checked where routes are written: the admin API
+ *   and the `webhook:route:*` console twins validate the group
+ *   {@see DeclaredRouteFilters::GROUP} with `Default`.
  * - processDefinitionKey, variables, agent: the process to start, its
  *   variables (name => string, integer or boolean) and the optional agent.
+ *   Variables are static values an admin configures; nothing of an event
+ *   (payload, note text) is ever written into them.
  * - priority: lower runs first; ties are ordered by `createdAt`, then id.
  * - active: an inactive route never matches.
  *
  * The id of the matching route is stored on the event
  * ({@see WebhookEvent::getRoute()}) as a string, without a foreign key.
  * Every field is audited (Gedmo loggable), like the endpoint.
+ *
+ * Admin API `/admin/webhook_routes` (below the host's API prefix), all
+ * operations behind the permission `webhook:route:manage`. The endpoint is
+ * given as IRI on create and cannot be changed afterwards (a PATCH ignores
+ * it): a rule is checked against the adapter of its endpoint.
  */
 #[ORM\Entity]
 #[ORM\Table(name: self::TABLE)]
@@ -44,10 +68,50 @@ use Symfony\Component\Validator\Context\ExecutionContextInterface;
 #[ORM\HasLifecycleCallbacks]
 #[Gedmo\Loggable]
 #[UniqueEntity(fields: ['endpoint', 'name'], message: 'The endpoint already has a route with this name.', errorPath: 'name')]
+#[DeclaredRouteFilters(groups: [DeclaredRouteFilters::GROUP])]
+#[ApiResource(
+    operations: [
+        new GetCollection(),
+        new Get(),
+        new Post(
+            status: 201,
+            denormalizationContext: ['groups' => [self::GROUP_WRITE, self::GROUP_CREATE]],
+            validationContext: ['groups' => self::VALIDATION_GROUPS],
+        ),
+        new Patch(validationContext: ['groups' => self::VALIDATION_GROUPS]),
+        new Delete(),
+    ],
+    routePrefix: '/admin',
+    description: <<<'MD'
+        A webhook route is a routing rule of a **WebhookEndpoint** in the mode `process`: an event that passed the endpoint's filters and matches the rule (event type and filters on the attributes the endpoint's adapter declares) goes to the process the route names, with the route's static variables and optional agent.
+
+        Routes of an endpoint are tried by `priority` (lower first), then by creation time; inactive routes never match. The endpoint is set on create and cannot be changed. A filter on an attribute the adapter does not declare, or with a value of another kind, is rejected (422).
+
+        Related: a routed **WebhookEvent** names its route by id.
+        MD,
+    normalizationContext: ['groups' => [self::GROUP_READ]],
+    denormalizationContext: ['groups' => [self::GROUP_WRITE]],
+    security: "is_granted('".WebhookPermissions::ROUTE_MANAGE."')",
+    order: ['priority' => 'ASC', 'createdAt' => 'ASC', 'id' => 'ASC'],
+    paginationEnabled: true,
+    paginationItemsPerPage: 30,
+    openapi: new OpenApiOperation(tags: [OpenApiTag::WEBHOOKS]),
+)]
+#[ApiFilter(SearchFilter::class, properties: ['endpoint' => 'exact', 'name' => 'exact', 'eventType' => 'exact'])]
+#[ApiFilter(BooleanFilter::class, properties: ['active'])]
 class WebhookRoute
 {
     public const string TABLE = 'webhook_route';
+    public const string GROUP_READ = 'webhook_route:read';
+    public const string GROUP_WRITE = 'webhook_route:write';
+    /** Fields that are written on create only (the endpoint). */
+    public const string GROUP_CREATE = 'webhook_route:create';
+    /** What the API and the console twins validate on every write. */
+    public const array VALIDATION_GROUPS = ['Default', DeclaredRouteFilters::GROUP];
     public const string UNIQUE_NAME_INDEX = 'uniq_webhook_route_endpoint_name';
+
+    private const string FILTERS_DESCRIPTION = 'Adapter attribute name => required value (string, integer or boolean); every entry must equal the event\'s attribute, an empty map adds no condition. Only attributes the adapter of the endpoint declares, with a value of the declared kind (422 otherwise, listing the declared names). Replaced as a whole on PATCH.';
+    private const string VARIABLES_DESCRIPTION = 'Process variable name => value (string, integer or boolean), passed to the process when the route matches. Static values configured by an admin: nothing from an event\'s payload or note text ever flows into them. Names: letters, digits and underscores, not starting with a digit. Replaced as a whole on PATCH.';
 
     public const int MAX_NAME_LENGTH = 100;
     public const int MAX_EVENT_TYPE_LENGTH = WebhookEvent::MAX_TYPE_LENGTH;
@@ -60,59 +124,92 @@ class WebhookRoute
 
     #[ORM\Id]
     #[ORM\Column(type: 'uuid')]
+    #[ApiProperty(identifier: true, writable: false)]
+    #[Groups([self::GROUP_READ])]
     private Uuid $id;
 
     #[ORM\ManyToOne(targetEntity: WebhookEndpoint::class)]
     #[ORM\JoinColumn(name: 'endpoint_id', referencedColumnName: 'id', nullable: false, onDelete: 'CASCADE')]
     #[Assert\NotNull(message: 'A route belongs to an endpoint.')]
+    #[ApiProperty(
+        description: 'The endpoint the route belongs to (IRI). Required on create, cannot be changed afterwards.',
+        openapiContext: ['format' => 'iri-reference', 'x-label-property' => 'slug', 'x-search-property' => 'slug', 'x-collection' => '/api/admin/webhook_endpoints'],
+    )]
+    #[Groups([self::GROUP_READ, self::GROUP_CREATE])]
     #[Gedmo\Versioned]
     private ?WebhookEndpoint $endpoint = null;
 
     #[ORM\Column(type: Types::STRING, length: self::MAX_NAME_LENGTH)]
     #[Assert\NotBlank]
     #[Assert\Length(max: self::MAX_NAME_LENGTH)]
+    #[ApiProperty(description: 'Name of the route, unique per endpoint.')]
+    #[Groups([self::GROUP_READ, self::GROUP_WRITE])]
     #[Gedmo\Versioned]
     private string $name = '';
 
     #[ORM\Column(name: 'event_type', type: Types::STRING, length: self::MAX_EVENT_TYPE_LENGTH, nullable: true)]
     #[Assert\Length(max: self::MAX_EVENT_TYPE_LENGTH)]
+    #[ApiProperty(description: 'The event type (CloudEvents `type` as the adapter reports it) the route matches exactly; null or empty matches any type.')]
+    #[Groups([self::GROUP_READ, self::GROUP_WRITE])]
     #[Gedmo\Versioned]
     private ?string $eventType = null;
 
     /** @var array<string, string|int|bool> */
     #[ORM\Column(type: Types::JSON)]
+    #[ApiProperty(
+        description: self::FILTERS_DESCRIPTION,
+        schema: ['type' => 'object', 'additionalProperties' => ['type' => ['string', 'integer', 'boolean']], 'description' => self::FILTERS_DESCRIPTION],
+    )]
+    #[Groups([self::GROUP_READ, self::GROUP_WRITE])]
     #[Gedmo\Versioned]
     private array $filters = [];
 
     #[ORM\Column(name: 'process_definition_key', type: Types::STRING, length: self::MAX_REFERENCE_LENGTH)]
     #[Assert\NotBlank]
     #[Assert\Length(max: self::MAX_REFERENCE_LENGTH)]
+    #[ApiProperty(description: 'Key of the process definition started for a matching event.')]
+    #[Groups([self::GROUP_READ, self::GROUP_WRITE])]
     #[Gedmo\Versioned]
     private string $processDefinitionKey = '';
 
     /** @var array<string, string|int|bool> */
     #[ORM\Column(type: Types::JSON)]
+    #[ApiProperty(
+        description: self::VARIABLES_DESCRIPTION,
+        schema: ['type' => 'object', 'additionalProperties' => ['type' => ['string', 'integer', 'boolean']], 'description' => self::VARIABLES_DESCRIPTION],
+    )]
+    #[Groups([self::GROUP_READ, self::GROUP_WRITE])]
     #[Gedmo\Versioned]
     private array $variables = [];
 
     #[ORM\Column(type: Types::STRING, length: self::MAX_REFERENCE_LENGTH, nullable: true)]
     #[Assert\Length(max: self::MAX_REFERENCE_LENGTH)]
+    #[ApiProperty(description: 'Optional agent the process uses, as id or IRI; null or empty for none.')]
+    #[Groups([self::GROUP_READ, self::GROUP_WRITE])]
     #[Gedmo\Versioned]
     private ?string $agent = null;
 
     #[ORM\Column(type: Types::INTEGER, options: ['default' => 0])]
     #[Assert\Range(min: -self::MAX_PRIORITY, max: self::MAX_PRIORITY)]
+    #[ApiProperty(description: 'Order among the routes of the endpoint: lower is tried first; ties go by creation time. Default 0.')]
+    #[Groups([self::GROUP_READ, self::GROUP_WRITE])]
     #[Gedmo\Versioned]
     private int $priority = 0;
 
     #[ORM\Column(type: Types::BOOLEAN, options: ['default' => true])]
+    #[ApiProperty(description: 'An inactive route never matches.')]
+    #[Groups([self::GROUP_READ, self::GROUP_WRITE])]
     #[Gedmo\Versioned]
     private bool $active = true;
 
     #[ORM\Column(name: 'created_at', type: Types::DATETIMETZ_IMMUTABLE)]
+    #[ApiProperty(writable: false)]
+    #[Groups([self::GROUP_READ])]
     private \DateTimeImmutable $createdAt;
 
     #[ORM\Column(name: 'updated_at', type: Types::DATETIMETZ_IMMUTABLE)]
+    #[ApiProperty(writable: false)]
+    #[Groups([self::GROUP_READ])]
     private \DateTimeImmutable $updatedAt;
 
     public function __construct()
@@ -336,3 +433,5 @@ class WebhookRoute
         }
     }
 }
+
+// - revised 2026-12-03 (admin API: resource, groups, descriptions, filter check against the adapter)

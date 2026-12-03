@@ -80,7 +80,9 @@ use function Symfony\Component\DependencyInjection\Loader\Configurator\service;
  *   independent of the run time.
  * - `dmstr_webhook`: all three adapters enabled ({@see self::ADAPTERS}), so
  *   the tests reach every verification strategy; the bundle default
- *   (`passthrough` only) is covered without kernel.
+ *   (`passthrough` only) is covered without kernel. Also enabled: the
+ *   test-only {@see FilterAttributesTestAdapter} (`test_filters`), the one
+ *   adapter that declares filter attributes, for the route rules.
  * - Monolog: the bundle's channel `webhook` and the channel `request` (the
  *   RouterListener's "Matched route" record and the 405 exception record)
  *   go unbuffered to `<logs_dir>/<environment>.log`, read by the tests
@@ -134,6 +136,7 @@ final class TestKernel extends Kernel implements CompilerPassInterface
         'passthrough' => true,
         'passthrough_path' => true,
         'standard_webhooks' => true,
+        FilterAttributesTestAdapter::SOURCE => true,
     ];
 
     public const string PERMISSION_TAG = 'za7_core.permission';
@@ -406,6 +409,8 @@ final class TestKernel extends Kernel implements CompilerPassInterface
 
         $services->set(TestHeaderAuthenticator::class);
         $services->set(TestActorProvider::class);
+        // Tagged `dmstr_webhook.adapter` through its #[AsWebhookAdapter].
+        $services->set(FilterAttributesTestAdapter::class);
 
         if ($this->hasPermissionVoter()) {
             // Autoconfiguration adds the `security.voter` tag; public so that
@@ -446,3 +451,4 @@ final class TestKernel extends Kernel implements CompilerPassInterface
 }
 
 // - revised 2026-12-01 (project dir outside the bundle, API Platform discovers the bundle's resources)
+// - revised 2026-12-03 (test-only adapter with filter attributes for the route rules)

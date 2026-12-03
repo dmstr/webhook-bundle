@@ -32,6 +32,7 @@ services:
             - '../src/Validator/IpAllowlist.php'
             - '../src/Validator/WebhookSecret.php'
             - '../src/Validator/EnabledSourceType.php'
+            - '../src/Validator/DeclaredRouteFilters.php'
             # Source-neutral value objects and enums of the adapter contract.
             - '../src/Model/'
             # Value objects and enums of the intake.
@@ -77,3 +78,4 @@ services:
 # - revised 2026-11-30 (clock of the Standard Webhooks parser)
 # - revised 2026-12-03 (rate limiter: shared SlidingWindowLimiter service)
 # - revised 2026-12-03 (adapter contract: src/Model/ excluded from discovery)
+# - revised 2026-12-03 (route filters constraint excluded from discovery)

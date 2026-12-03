@@ -7,7 +7,9 @@ declare(strict_types=1);
 namespace Dmstr\Webhook\Tests\Integration\Command;
 
 use Dmstr\Webhook\Entity\WebhookEndpoint;
+use Dmstr\Webhook\Entity\WebhookRoute;
 use Dmstr\Webhook\Secret\WebhookEndpointSecrets;
+use Dmstr\Webhook\Tests\Kernel\FilterAttributesTestAdapter;
 use Dmstr\Webhook\Tests\Kernel\TestDatabase;
 use Doctrine\DBAL\Connection;
 use Doctrine\ORM\EntityManagerInterface;
@@ -23,7 +25,9 @@ use Symfony\Component\Console\Tester\CommandTester;
  * prints only the mask, the slug uniqueness of the API applies, a rotation
  * stamps `secretChangedAt`, the audit entries never contain the secret or
  * its ciphertext, a delete takes the events with it, and the event list and
- * detail never show the payload.
+ * detail never show the payload. The `webhook:route:*` twins: a route's
+ * lifecycle with the filter check against the adapter, the unique name per
+ * endpoint and the audit entries; an endpoint delete takes its routes.
  *
  * Endpoints carry the slug prefix {@see PREFIX} and are removed by SQL,
  * together with their audit entries and (by cascade) their events
@@ -53,7 +57,7 @@ final class WebhookCommandsDatabaseTest extends KernelTestCase
     {
         $application = new Application(self::bootKernel());
 
-        foreach (['webhook:endpoint:list', 'webhook:endpoint:show', 'webhook:endpoint:create', 'webhook:endpoint:update', 'webhook:endpoint:delete', 'webhook:event:list', 'webhook:event:show'] as $name) {
+        foreach (['webhook:endpoint:list', 'webhook:endpoint:show', 'webhook:endpoint:create', 'webhook:endpoint:update', 'webhook:endpoint:delete', 'webhook:event:list', 'webhook:event:show', 'webhook:route:list', 'webhook:route:show', 'webhook:route:create', 'webhook:route:update', 'webhook:route:delete'] as $name) {
             self::assertTrue($application->has($name), $name);
         }
     }
@@ -171,6 +175,83 @@ final class WebhookCommandsDatabaseTest extends KernelTestCase
         self::assertSame(0, TestDatabase::eventCount(self::dbal(), $endpointId));
     }
 
+    public function testRouteLifecycleIsValidatedAndAudited(): void
+    {
+        $slug = self::PREFIX.'routes';
+        self::assertSame(Command::SUCCESS, self::runCommand('webhook:endpoint:create', ['slug' => $slug, '--mode' => 'process', '--source-type' => FilterAttributesTestAdapter::SOURCE, '--secret' => self::SECRET])->getStatusCode());
+        $endpointId = TestDatabase::endpointId(self::dbal(), $slug);
+
+        $create = self::runCommand('webhook:route:create', [
+            'name' => 'mention',
+            '--endpoint' => $slug,
+            '--event-type' => 'note',
+            '--filter' => ['noteable_type=MergeRequest', 'project_id=42'],
+            '--process-definition-key' => 'answer-mention',
+            '--variable' => ['language=en', 'ref="42"'],
+        ]);
+        self::assertSame(Command::SUCCESS, $create->getStatusCode(), $create->getDisplay());
+        $row = self::dbal()->fetchAssociative('SELECT id, filters, variables, event_type FROM webhook_route WHERE endpoint_id = ? AND name = ?', [$endpointId, 'mention'], ['uuid']);
+        self::assertIsArray($row);
+        $routeId = TestDatabase::uuid(self::dbal(), $row['id']);
+        self::assertSame(['noteable_type' => 'MergeRequest', 'project_id' => 42], self::jsonMap($row['filters']));
+        self::assertSame(['language' => 'en', 'ref' => '42'], self::jsonMap($row['variables']));
+        self::assertSame('note', $row['event_type']);
+
+        // The filter check against the adapter and the unique name per endpoint.
+        $undeclared = self::runCommand('webhook:route:create', ['name' => 'labels', '--endpoint' => $slug, '--process-definition-key' => 'p', '--filter' => ['labels=bug']]);
+        self::assertSame(Command::FAILURE, $undeclared->getStatusCode());
+        self::assertStringContainsString('filters[labels]', $undeclared->getDisplay());
+        $duplicate = self::runCommand('webhook:route:create', ['name' => 'mention', '--endpoint' => $slug, '--process-definition-key' => 'p']);
+        self::assertSame(Command::FAILURE, $duplicate->getStatusCode());
+        self::assertStringContainsString('name:', $duplicate->getDisplay());
+        $rejected = self::runCommand('webhook:route:update', ['route' => $routeId, '--filter' => ['project_id="42"'], '--name' => 'renamed']);
+        self::assertSame(Command::FAILURE, $rejected->getStatusCode());
+        self::assertStringContainsString('filters[project_id]', $rejected->getDisplay());
+        self::assertSame(1, (int) self::dbal()->fetchOne('SELECT count(*) FROM webhook_route WHERE endpoint_id = ?', [$endpointId], ['uuid']));
+        self::assertSame('mention', self::dbal()->fetchOne('SELECT name FROM webhook_route WHERE id = ?', [$routeId], ['uuid']));
+
+        $update = self::runCommand('webhook:route:update', ['route' => 'mention', '--endpoint' => $slug, '--priority' => '-3', '--filter' => ['confidential=false']]);
+        self::assertSame(Command::SUCCESS, $update->getStatusCode(), $update->getDisplay());
+        $after = self::dbal()->fetchAssociative('SELECT priority, filters FROM webhook_route WHERE id = ?', [$routeId], ['uuid']);
+        self::assertIsArray($after);
+        self::assertSame(-3, (int) $after['priority']);
+        self::assertSame(['confidential' => false], self::jsonMap($after['filters']));
+
+        $show = self::runCommand('webhook:route:show', ['route' => $routeId]);
+        self::assertSame(Command::SUCCESS, $show->getStatusCode());
+        self::assertStringContainsString('confidential=false', $show->getDisplay());
+        $list = self::runCommand('webhook:route:list', ['--endpoint' => $slug]);
+        self::assertStringContainsString('1 row(s).', $list->getDisplay());
+
+        $delete = self::runCommand('webhook:route:delete', ['route' => $routeId, '--force' => true]);
+        self::assertSame(Command::SUCCESS, $delete->getStatusCode(), $delete->getDisplay());
+        self::assertFalse(self::dbal()->fetchOne('SELECT 1 FROM webhook_route WHERE id = ?', [$routeId], ['uuid']));
+
+        $entries = self::dbal()->fetchAllAssociative(
+            'SELECT action, data FROM dmstr_log_entries WHERE object_class = ? AND object_id = ? ORDER BY version',
+            [WebhookRoute::class, $routeId],
+        );
+        self::assertSame(['create', 'update', 'remove'], array_column($entries, 'action'));
+        self::assertStringContainsString('answer-mention', (string) $entries[0]['data']);
+        self::assertStringContainsString('confidential', (string) $entries[1]['data']);
+    }
+
+    public function testDeletingAnEndpointTakesItsRoutes(): void
+    {
+        $slug = self::PREFIX.'route-cascade';
+        self::assertSame(Command::SUCCESS, self::runCommand('webhook:endpoint:create', ['slug' => $slug, '--mode' => 'process', '--secret' => self::SECRET])->getStatusCode());
+        $endpointId = TestDatabase::endpointId(self::dbal(), $slug);
+        foreach (['first', 'second'] as $name) {
+            $create = self::runCommand('webhook:route:create', ['name' => $name, '--endpoint' => $slug, '--process-definition-key' => 'p']);
+            self::assertSame(Command::SUCCESS, $create->getStatusCode(), $create->getDisplay());
+        }
+        self::assertSame(2, (int) self::dbal()->fetchOne('SELECT count(*) FROM webhook_route WHERE endpoint_id = ?', [$endpointId], ['uuid']));
+
+        self::assertSame(Command::SUCCESS, self::runCommand('webhook:endpoint:delete', ['endpoint' => $slug, '--force' => true])->getStatusCode());
+
+        self::assertSame(0, (int) self::dbal()->fetchOne('SELECT count(*) FROM webhook_route WHERE endpoint_id = ?', [$endpointId], ['uuid']));
+    }
+
     /**
      * Runs one command in a fresh kernel, so no entity state leaks between
      * runs.
@@ -202,6 +283,21 @@ final class WebhookCommandsDatabaseTest extends KernelTestCase
         return $secret;
     }
 
+    /**
+     * A JSON map column as an array sorted by key: MySQL returns the keys
+     * of a JSON column in its own order.
+     *
+     * @return array<mixed>
+     */
+    private static function jsonMap(mixed $value): array
+    {
+        $map = json_decode((string) $value, true, 512, \JSON_THROW_ON_ERROR);
+        self::assertIsArray($map);
+        ksort($map);
+
+        return $map;
+    }
+
     /** One event row inserted through DBAL, as the intake does; its id. */
     private static function insertEvent(string $endpointId, string $dedupeKey): string
     {
@@ -230,3 +326,4 @@ final class WebhookCommandsDatabaseTest extends KernelTestCase
 }
 
 // - revised 2026-12-03 (endpoint mode in the console twins)
+// - revised 2026-12-03 (webhook:route:* console twins against the database)
