@@ -16,11 +16,23 @@ use Symfony\Component\RemoteEvent\RemoteEvent;
 use Symfony\Component\Uid\Uuid;
 
 /**
- * Stores accepted deliveries in `webhook_event` with one DBAL insert each,
- * not through the ORM: a unique violation on (`endpoint_id`, `dedupe_key`)
- * is the duplicate of an earlier (or concurrent) delivery, and a failed
- * ORM flush would close the EntityManager. The insert runs outside a
- * transaction, so the violation leaves the connection usable.
+ * Writes `webhook_event` rows through DBAL, not through the ORM.
+ *
+ * {@see self::insert()}: one insert per accepted event. A unique violation
+ * on (`endpoint_id`, `dedupe_key`) is the duplicate of an earlier (or
+ * concurrent) delivery, and a failed ORM flush would close the
+ * EntityManager. The insert runs outside a transaction, so the violation
+ * leaves the connection usable. An event the intake decides on before
+ * storing it (an ignored one) is inserted with its final status and reason,
+ * so it is written exactly once.
+ *
+ * {@see self::transition()}: the only way the bundle changes the status of
+ * a stored event, one conditional `UPDATE … WHERE id = ? AND status =
+ * 'received'`. It never leaves a status other than `received`, so it is
+ * race-free: of two concurrent transitions exactly one changes the row.
+ *
+ * Both are plain DBAL calls with the id bound as type `uuid` (native UUID on
+ * PostgreSQL, BINARY(16) on MySQL), portable to every Doctrine platform.
  */
 final readonly class EventStore
 {
@@ -29,12 +41,15 @@ final readonly class EventStore
     }
 
     /**
-     * @param string $payload the raw request body
+     * @param string      $payload the raw request body
+     * @param string      $status  the status of the new row: `received`, unless the intake decided on the event already
+     * @param string|null $reason  why the event has that status (e.g. an {@see \Dmstr\Webhook\Model\IgnoreReason} value)
      *
      * @return Uuid|null the id of the new event row; null for a duplicate
      */
-    public function insert(WebhookEndpoint $endpoint, RemoteEvent $event, string $source, string $payload): ?Uuid
+    public function insert(WebhookEndpoint $endpoint, RemoteEvent $event, string $source, string $payload, string $status = WebhookEvent::STATUS_RECEIVED, ?string $reason = null): ?Uuid
     {
+        self::assertStatus($status);
         $id = Uuid::v7();
 
         try {
@@ -43,8 +58,9 @@ final readonly class EventStore
                 'endpoint_id' => $endpoint->getId(),
                 'source' => mb_substr($source, 0, WebhookEvent::MAX_SOURCE_LENGTH),
                 'type' => mb_substr($event->getName(), 0, WebhookEvent::MAX_TYPE_LENGTH),
-                'event_time' => $event instanceof WebhookRemoteEvent ? $event->getTime() : null,
-                'status' => WebhookEvent::STATUS_RECEIVED,
+                'event_time' => WebhookRemoteEvent::timeOf($event),
+                'status' => $status,
+                'reason' => self::clipReason($reason),
                 'dedupe_key' => self::dedupeKey($event->getId()),
                 'payload' => $payload,
                 'received_at' => new \DateTimeImmutable(),
@@ -61,9 +77,57 @@ final readonly class EventStore
         return $id;
     }
 
+    /**
+     * Moves the event from `received` to $status with $reason (and, for
+     * `routed`, the route id) in one conditional update. Nothing happens
+     * when the event does not exist or has left `received` already.
+     *
+     * @param string|null $reason null clears the reason
+     * @param string|null $route  the id (RFC 4122) of the matching route; the column is written only when given
+     *
+     * @return bool whether the row changed
+     */
+    public function transition(Uuid $eventId, string $status, ?string $reason = null, ?string $route = null): bool
+    {
+        self::assertStatus($status);
+        if (WebhookEvent::STATUS_RECEIVED === $status) {
+            throw new \InvalidArgumentException('An event cannot move to the status "received".');
+        }
+
+        $data = ['status' => $status, 'reason' => self::clipReason($reason)];
+        if (null !== $route) {
+            $data['route'] = mb_substr($route, 0, WebhookEvent::MAX_REFERENCE_LENGTH);
+        }
+
+        // The status always changes, so the affected rows equal the matched
+        // rows on MySQL too (which counts changed rows by default).
+        $changed = $this->entityManager->getConnection()->update(
+            WebhookEvent::TABLE,
+            $data,
+            ['id' => $eventId, 'status' => WebhookEvent::STATUS_RECEIVED],
+            ['id' => 'uuid'],
+        );
+
+        return (int) $changed > 0;
+    }
+
     /** The adapter's id, or its SHA-256 hex when it exceeds the column. */
     public static function dedupeKey(string $id): string
     {
         return \strlen($id) > WebhookEvent::MAX_DEDUPE_KEY_LENGTH ? hash('sha256', $id) : $id;
     }
+
+    private static function clipReason(?string $reason): ?string
+    {
+        return null === $reason ? null : mb_substr($reason, 0, WebhookEvent::MAX_REASON_LENGTH);
+    }
+
+    private static function assertStatus(string $status): void
+    {
+        if (!\in_array($status, WebhookEvent::STATUSES, true)) {
+            throw new \InvalidArgumentException(\sprintf('Unknown webhook event status "%s".', $status));
+        }
+    }
 }
+
+// - revised 2026-12-03 (insert with final status and reason, conditional status transition)

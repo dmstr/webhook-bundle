@@ -14,6 +14,7 @@ use Dmstr\DoctrineAuditLog\DoctrineAuditLogBundle;
 use Dmstr\DoctrineAuditLog\Entity\LogEntry;
 use Dmstr\OpenApiJsonSchema\OpenApiJsonSchemaBundle;
 use Dmstr\OpenApiJsonSchema\Service\OperationInputSchemaResolver;
+use Dmstr\Webhook\Tests\Support\RecordingDeliveryHandler;
 use Dmstr\Webhook\WebhookBundle;
 use Doctrine\Bundle\DoctrineBundle\DoctrineBundle;
 use Doctrine\Bundle\MigrationsBundle\DoctrineMigrationsBundle;
@@ -81,8 +82,14 @@ use function Symfony\Component\DependencyInjection\Loader\Configurator\service;
  * - `dmstr_webhook`: all three adapters enabled ({@see self::ADAPTERS}), so
  *   the tests reach every verification strategy; the bundle default
  *   (`passthrough` only) is covered without kernel. Also enabled: the
- *   test-only {@see FilterAttributesTestAdapter} (`test_filters`), the one
- *   adapter that declares filter attributes, for the route rules.
+ *   test-only {@see FilterAttributesTestAdapter} (`test_filters`), which
+ *   declares filter attributes for the route rules, the test-only
+ *   {@see ContextTestAdapter} (`test_context`), whose event context comes
+ *   from the request body (filter, rate limit and routing cases of the
+ *   intake), and the test-only {@see ActorlessTestAdapter}
+ *   (`test_actorless`), a second source without actor, mention,
+ *   confidentiality and discussion. The test-only delivery handler
+ *   {@see RecordingDeliveryHandler} records every hand-over.
  * - Monolog: the bundle's channel `webhook` and the channel `request` (the
  *   RouterListener's "Matched route" record and the 405 exception record)
  *   go unbuffered to `<logs_dir>/<environment>.log`, read by the tests
@@ -136,6 +143,9 @@ final class TestKernel extends Kernel implements CompilerPassInterface
         'passthrough' => true,
         'passthrough_path' => true,
         'standard_webhooks' => true,
+        // Sorted by source, as the bundle publishes the map.
+        ActorlessTestAdapter::SOURCE => true,
+        ContextTestAdapter::SOURCE => true,
         FilterAttributesTestAdapter::SOURCE => true,
     ];
 
@@ -411,6 +421,12 @@ final class TestKernel extends Kernel implements CompilerPassInterface
         $services->set(TestActorProvider::class);
         // Tagged `dmstr_webhook.adapter` through its #[AsWebhookAdapter].
         $services->set(FilterAttributesTestAdapter::class);
+        $services->set(ContextTestAdapter::class);
+        $services->set(ActorlessTestAdapter::class);
+        // Records the hand-over of endpoints in the mode `handler` (static
+        // state, reset by the tests that read it); tagged
+        // `dmstr_webhook.delivery_handler` through autoconfiguration.
+        $services->set(RecordingDeliveryHandler::class);
 
         if ($this->hasPermissionVoter()) {
             // Autoconfiguration adds the `security.voter` tag; public so that
@@ -452,3 +468,4 @@ final class TestKernel extends Kernel implements CompilerPassInterface
 
 // - revised 2026-12-01 (project dir outside the bundle, API Platform discovers the bundle's resources)
 // - revised 2026-12-03 (test-only adapter with filter attributes for the route rules)
+// - revised 2026-12-03 (test-only adapters test_context and test_actorless for the intake modes)

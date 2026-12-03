@@ -6,45 +6,30 @@ declare(strict_types=1);
 
 namespace Dmstr\Webhook\Tests\Unit\Intake;
 
-use Dmstr\ApiPlatformUtils\Service\CredentialEncryption;
-use Dmstr\Webhook\Adapter\PassthroughParser;
-use Dmstr\Webhook\Adapter\PassthroughPathParser;
 use Dmstr\Webhook\Adapter\StandardWebhooksParser;
-use Dmstr\Webhook\Adapter\WebhookAdapterRegistry;
 use Dmstr\Webhook\Entity\WebhookEndpoint;
 use Dmstr\Webhook\Entity\WebhookEvent;
 use Dmstr\Webhook\Intake\AcceptedDelivery;
 use Dmstr\Webhook\Intake\DeliveryHandlerInterface;
 use Dmstr\Webhook\Intake\DeliveryHandOff;
-use Dmstr\Webhook\Intake\EndpointRateLimiter;
-use Dmstr\Webhook\Intake\EventStore;
 use Dmstr\Webhook\Intake\IntakeOutcome;
-use Dmstr\Webhook\Intake\IpAllowlistMatcher;
-use Dmstr\Webhook\Intake\SlidingWindowLimiter;
 use Dmstr\Webhook\Intake\WebhookIntake;
-use Dmstr\Webhook\Log\WebhookSecretRedactionProcessor;
 use Dmstr\Webhook\Model\EndpointMode;
-use Dmstr\Webhook\Secret\WebhookEndpointSecrets;
-use Doctrine\DBAL\Connection;
-use Doctrine\DBAL\Driver\Exception as DriverException;
-use Doctrine\DBAL\Exception\UniqueConstraintViolationException;
-use Doctrine\ORM\EntityManagerInterface;
-use Doctrine\ORM\EntityRepository;
+use Dmstr\Webhook\Tests\Support\IntakeHarness;
 use Monolog\Formatter\LineFormatter;
 use Monolog\Handler\TestHandler;
 use Monolog\Logger;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Symfony\Component\Clock\MockClock;
-use Symfony\Component\DependencyInjection\ServiceLocator;
 use Symfony\Component\HttpFoundation\Request;
-use Symfony\Component\RateLimiter\Storage\InMemoryStorage;
 
 /**
- * The intake service without kernel and database: the entity manager,
- * its repository and the DBAL connection are stubs that record the
- * inserts, the log channel is a Monolog TestHandler behind the redaction
- * processor. Covers the fixed check order, the identical 404, the IP
+ * The intake service without kernel and database ({@see IntakeHarness}:
+ * the entity manager, its repositories and the DBAL connection are the
+ * in-memory stubs of {@see \Dmstr\Webhook\Tests\Support\InMemoryWebhookStore}
+ * that record the rows, the log channel is a Monolog TestHandler behind the
+ * redaction processor). Covers the fixed check order, the identical 404, the IP
  * allowlist behind a trusted proxy, body cap, rate limit (per endpoint,
  * limit change, only after the IP check), every verification strategy,
  * storing and duplicates, the one rejection line per rejected delivery
@@ -61,15 +46,8 @@ final class WebhookIntakeUnitTest extends TestCase
     /** The frozen server time of the Standard Webhooks adapter. */
     private const string NOW = '2026-11-27 10:00:00 UTC';
 
-    /** @var array<string, WebhookEndpoint> */
-    private array $endpoints = [];
-    /** @var list<array<string, mixed>> */
-    private array $inserted = [];
-    /** @var array<string, true> */
-    private array $keys = [];
+    private IntakeHarness $harness;
     private TestHandler $log;
-    private WebhookEndpointSecrets $secrets;
-    private WebhookIntake $intake;
     private MockClock $clock;
 
     /** @var array{list<string>, int} */
@@ -80,46 +58,9 @@ final class WebhookIntakeUnitTest extends TestCase
         $this->trusted = [Request::getTrustedProxies(), Request::getTrustedHeaderSet()];
         Request::setTrustedProxies(['127.0.0.1'], Request::HEADER_X_FORWARDED_FOR);
 
-        $this->secrets = new WebhookEndpointSecrets(new CredentialEncryption(random_bytes(\SODIUM_CRYPTO_SECRETBOX_KEYBYTES)));
-        $this->log = new TestHandler();
-        $this->clock = new MockClock(self::NOW);
-        $clock = $this->clock;
-
-        $repository = $this->createStub(EntityRepository::class);
-        $repository->method('findOneBy')->willReturnCallback(fn (array $criteria): ?WebhookEndpoint => $this->endpoints[$criteria['slug']] ?? null);
-
-        $connection = $this->createStub(Connection::class);
-        $connection->method('insert')->willReturnCallback(function (string $table, array $row): int {
-            self::assertSame(WebhookEvent::TABLE, $table);
-            $key = $row['endpoint_id'].'|'.$row['dedupe_key'];
-            if (isset($this->keys[$key])) {
-                throw new UniqueConstraintViolationException($this->createStub(DriverException::class), null);
-            }
-            $this->keys[$key] = true;
-            $this->inserted[] = $row;
-
-            return 1;
-        });
-
-        $entityManager = $this->createStub(EntityManagerInterface::class);
-        $entityManager->method('getRepository')->willReturn($repository);
-        $entityManager->method('getConnection')->willReturn($connection);
-
-        $this->intake = new WebhookIntake(
-            $entityManager,
-            new WebhookAdapterRegistry(new ServiceLocator([
-                'passthrough' => static fn (): PassthroughParser => new PassthroughParser(),
-                'passthrough_path' => static fn (): PassthroughPathParser => new PassthroughPathParser(),
-                'standard_webhooks' => static fn (): StandardWebhooksParser => new StandardWebhooksParser($clock),
-            ])),
-            $this->secrets,
-            new IpAllowlistMatcher(),
-            new EndpointRateLimiter(new SlidingWindowLimiter(new InMemoryStorage())),
-            new EventStore($entityManager),
-            new Logger('webhook', [$this->log], [new WebhookSecretRedactionProcessor()]),
-            1048576,
-            60,
-        );
+        $this->harness = new IntakeHarness($this);
+        $this->log = $this->harness->log;
+        $this->clock = $this->harness->clock;
     }
 
     protected function tearDown(): void
@@ -135,8 +76,8 @@ final class WebhookIntakeUnitTest extends TestCase
 
         self::assertSame(202, $outcome->statusCode());
         self::assertSame('{"status":"accepted"}', $outcome->toResponse()->getContent());
-        self::assertCount(1, $this->inserted);
-        $row = $this->inserted[0];
+        self::assertCount(1, $this->inserted());
+        $row = $this->inserted()[0];
         self::assertEquals($endpoint->getId(), $row['endpoint_id']);
         self::assertSame('/webhook/ok', $row['source']);
         self::assertSame('webhook.passthrough', $row['type']);
@@ -158,7 +99,7 @@ final class WebhookIntakeUnitTest extends TestCase
 
         self::assertSame(202, $second->statusCode());
         self::assertSame($first->toResponse()->getContent(), $second->toResponse()->getContent());
-        self::assertCount(1, $this->inserted);
+        self::assertCount(1, $this->inserted());
         self::assertSame([], $second->accepted);
     }
 
@@ -175,7 +116,7 @@ final class WebhookIntakeUnitTest extends TestCase
         }
 
         self::assertCount(1, array_unique($responses));
-        self::assertSame([], $this->inserted);
+        self::assertSame([], $this->inserted());
         self::assertRejections(array_fill(0, 7, 'unknown_endpoint'));
     }
 
@@ -192,7 +133,7 @@ final class WebhookIntakeUnitTest extends TestCase
         self::assertSame(202, $this->receive('ip', $headers, '{"n":2}', null, '2001:db8::5')->statusCode());
         self::assertSame(403, $this->receive('ip', $headers + ['X-Forwarded-For' => '2001:db9::1'], self::BODY, null, '127.0.0.1')->statusCode());
 
-        self::assertCount(2, $this->inserted);
+        self::assertCount(2, $this->inserted());
         self::assertRejections(['ip_not_allowed', 'ip_not_allowed', 'ip_not_allowed']);
         self::assertSame('203.0.113.5', $this->log->getRecords()[1]->context['ip']);
     }
@@ -206,7 +147,7 @@ final class WebhookIntakeUnitTest extends TestCase
         self::assertSame(413, $this->receive('cap', $headers + ['Content-Length' => '100000'], 'x')->statusCode());
         self::assertSame(202, $this->receive('cap', $headers, str_repeat('x', 16))->statusCode());
 
-        self::assertCount(1, $this->inserted);
+        self::assertCount(1, $this->inserted());
         self::assertRejections(['body_too_large', 'body_too_large']);
     }
 
@@ -264,7 +205,7 @@ final class WebhookIntakeUnitTest extends TestCase
         self::assertSame(429, $this->receive('order', $bad, 'x', null, '192.0.2.1')->statusCode());
 
         self::assertRejections(['unknown_endpoint', 'ip_not_allowed', 'body_too_large', 'verification_failed', 'rate_limited']);
-        self::assertSame([], $this->inserted);
+        self::assertSame([], $this->inserted());
     }
 
     /**
@@ -294,7 +235,7 @@ final class WebhookIntakeUnitTest extends TestCase
         $outcome = $this->receive('verify', $headers + ['X-Request-Id' => 'req-1'], self::BODY, $pathSecret);
 
         self::assertSame(401, $outcome->statusCode());
-        self::assertSame([], $this->inserted);
+        self::assertSame([], $this->inserted());
         self::assertRejections(['verification_failed']);
         self::assertSame('req-1', $this->log->getRecords()[0]->context['delivery_id']);
     }
@@ -304,7 +245,7 @@ final class WebhookIntakeUnitTest extends TestCase
         $this->endpoint('path', 'passthrough_path');
 
         self::assertSame(202, $this->receive('path', [], self::BODY, self::TOKEN)->statusCode());
-        self::assertSame('webhook.passthrough_path', $this->inserted[0]['type']);
+        self::assertSame('webhook.passthrough_path', $this->inserted()[0]['type']);
     }
 
     public function testStandardWebhooksAcceptsAndDedupesByMessageId(): void
@@ -322,10 +263,10 @@ final class WebhookIntakeUnitTest extends TestCase
             self::assertSame(202, $outcome->statusCode());
         }
 
-        self::assertCount(1, $this->inserted);
-        self::assertSame('msg_42', $this->inserted[0]['dedupe_key']);
-        self::assertSame('invoice.paid', $this->inserted[0]['type']);
-        self::assertEquals(new \DateTimeImmutable('2026-11-27T10:00:00Z'), $this->inserted[0]['event_time']);
+        self::assertCount(1, $this->inserted());
+        self::assertSame('msg_42', $this->inserted()[0]['dedupe_key']);
+        self::assertSame('invoice.paid', $this->inserted()[0]['type']);
+        self::assertEquals(new \DateTimeImmutable('2026-11-27T10:00:00Z'), $this->inserted()[0]['event_time']);
     }
 
     /**
@@ -352,7 +293,7 @@ final class WebhookIntakeUnitTest extends TestCase
         ]);
 
         self::assertSame(401, $outcome->statusCode());
-        self::assertSame([], $this->inserted);
+        self::assertSame([], $this->inserted());
         self::assertRejections(['verification_failed']);
         self::assertSame('msg_r', $this->log->getRecords()[0]->context['delivery_id']);
     }
@@ -376,7 +317,7 @@ final class WebhookIntakeUnitTest extends TestCase
             self::assertSame($status, $outcome->statusCode(), (string) $offset);
         }
 
-        self::assertSame(['msg_-300', 'msg_300'], array_column($this->inserted, 'dedupe_key'));
+        self::assertSame(['msg_-300', 'msg_300'], array_column($this->inserted(), 'dedupe_key'));
         self::assertRejections(['verification_failed', 'verification_failed']);
     }
 
@@ -426,12 +367,15 @@ final class WebhookIntakeUnitTest extends TestCase
         };
         $log = new TestHandler();
 
-        new DeliveryHandOff([$failing, $recording], new Logger('webhook', [$log]))->handOff($outcome->accepted);
+        new DeliveryHandOff([$failing, $recording], $this->harness->transition, new Logger('webhook', [$log]))->handOff($outcome->accepted);
 
         self::assertCount(1, $seen);
         self::assertSame($outcome->accepted[0], $seen[0]);
         self::assertCount(1, $log->getRecords());
         self::assertSame('RuntimeException', $log->getRecords()[0]->context['exception_class']);
+        // The throwing handler left the event failed, with the exception class only.
+        self::assertSame(WebhookEvent::STATUS_FAILED, $this->inserted()[0]['status']);
+        self::assertSame('handler_exception: RuntimeException', $this->inserted()[0]['reason']);
     }
 
     /** The frozen server time in Unix seconds. */
@@ -443,10 +387,17 @@ final class WebhookIntakeUnitTest extends TestCase
     private function endpoint(string $slug, string $source = 'passthrough', string $secret = self::TOKEN): WebhookEndpoint
     {
         // Mode handler: every new event goes to the delivery handlers.
-        $endpoint = new WebhookEndpoint()->setSlug($slug)->setSourceType($source)->setMode(EndpointMode::Handler->value)->setSecret($secret);
-        $this->secrets->storeNewSecret($endpoint);
+        return $this->harness->endpoint($slug, $source, $secret, EndpointMode::Handler);
+    }
 
-        return $this->endpoints[$slug] = $endpoint;
+    /**
+     * The `webhook_event` rows in insert order, as written through DBAL.
+     *
+     * @return list<array<string, mixed>>
+     */
+    private function inserted(): array
+    {
+        return array_values($this->harness->store->rows);
     }
 
     /**
@@ -459,7 +410,7 @@ final class WebhookIntakeUnitTest extends TestCase
             $request->headers->set($name, $value);
         }
 
-        return $this->intake->receive($request, $slug, $pathSecret);
+        return $this->harness->intake->receive($request, $slug, $pathSecret);
     }
 
     /**
@@ -477,3 +428,4 @@ final class WebhookIntakeUnitTest extends TestCase
 }
 
 // - revised 2026-12-03 (endpoints in mode handler)
+// - revised 2026-12-03 (intake with modes through IntakeHarness, a throwing handler leaves the event failed)

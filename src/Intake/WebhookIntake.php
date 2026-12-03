@@ -7,9 +7,14 @@ declare(strict_types=1);
 namespace Dmstr\Webhook\Intake;
 
 use Dmstr\Webhook\Adapter\VerificationStrategy;
+use Dmstr\Webhook\Adapter\WebhookRemoteEvent;
 use Dmstr\Webhook\Adapter\WebhookAdapterInterface;
 use Dmstr\Webhook\Adapter\WebhookAdapterRegistry;
 use Dmstr\Webhook\Entity\WebhookEndpoint;
+use Dmstr\Webhook\Entity\WebhookEvent;
+use Dmstr\Webhook\Model\EventDisposition;
+use Dmstr\Webhook\Model\IgnoreReason;
+use Dmstr\Webhook\Routing\EventRouter;
 use Dmstr\Webhook\Secret\WebhookEndpointSecrets;
 use Doctrine\ORM\EntityManagerInterface;
 use Psr\Log\LoggerInterface;
@@ -34,13 +39,32 @@ use Symfony\Component\Webhook\Exception\RejectWebhookException;
  *  4. endpoint's deliveries per minute used up → 429 (only requests that
  *     passed 1 to 3 count; see {@see EndpointRateLimiter} for the trade-off)
  *  5. verification by the adapter's strategy fails → 401
- *  6. store one event row per remote event (DBAL insert; a duplicate of
- *     (endpoint, dedupe key) is accepted without a second row)
- *  7. accepted (202); the caller hands the new events to
+ *  6. per remote event (see below), then accepted (202) for every verified
+ *     delivery, whatever happened to its events; the caller hands the
+ *     deliveries of {@see IntakeOutcome::$accepted} to
  *     {@see DeliveryHandOff} after the response.
  *
- * The request path does the lookup, the verification and one insert per
- * event, nothing else.
+ * Per event, with the source-neutral context of the adapter
+ * ({@see WebhookRemoteEvent::contextOf()}):
+ *
+ *  a. {@see EventFilter::decide()}. A rejected event is inserted directly
+ *     as `ignored` with the reason (one write); a duplicate writes nothing.
+ *  b. Mode `handler`: inserted as `received` (one write) and, when new,
+ *     queued for the delivery handlers with its payload unchanged; the
+ *     handlers set the terminal status ({@see EventStatusTransition}).
+ *  c. Mode `process` (or no valid mode): inserted as `received`; only a new
+ *     event goes on. {@see ActorRateLimiter::consume()}: over the budget it
+ *     becomes `ignored` (`actor_rate_limited`); else
+ *     {@see EventRouter::route()}: `routed` with the route id, or `ignored`
+ *     (`no_route`, the budget is used). One conditional update after the
+ *     insert ({@see EventStore::transition()}), so at most two writes.
+ *     Nothing of this mode reaches a delivery handler.
+ *
+ * Each `ignored` or `routed` decision writes one `info` line on the channel
+ * `webhook` (slug, event id, type, status, reason, route, delivery id;
+ * never the payload). The request path does the lookup, the verification,
+ * the filter, the limiter and the routing, and at most two writes per
+ * event; no other I/O.
  */
 final readonly class WebhookIntake
 {
@@ -59,6 +83,9 @@ final readonly class WebhookIntake
 
     public const string REJECTION_MESSAGE = 'Webhook delivery rejected: {reason}.';
 
+    /** The `info` line of an event the intake ignored or routed. */
+    public const string DECISION_MESSAGE = 'Webhook event {status}.';
+
     private const int MAX_LOGGED_LENGTH = 255;
 
     public function __construct(
@@ -68,6 +95,9 @@ final readonly class WebhookIntake
         private IpAllowlistMatcher $ipAllowlist,
         private EndpointRateLimiter $rateLimiter,
         private EventStore $events,
+        private EventFilter $filter,
+        private ActorRateLimiter $actorRateLimiter,
+        private EventRouter $router,
         private LoggerInterface $webhookLogger,
         #[Autowire(param: 'dmstr_webhook.body_cap')]
         private int $defaultBodyCap,
@@ -114,18 +144,88 @@ final readonly class WebhookIntake
             return $this->reject($request, $slug, RejectionReason::VerificationFailed);
         }
 
-        // 6. Store; a duplicate is accepted without a new row.
+        // 6. Filter, store, limit and route each event; accepted.
         $source = '/webhook/'.$endpoint->getSlug();
-        $stored = [];
+        $deliveries = [];
+        $dispositions = [];
         foreach ($events as $event) {
-            $eventId = $this->events->insert($endpoint, $event, $source, $request->getContent());
-            if (null !== $eventId) {
-                $stored[] = new AcceptedDelivery($eventId, $endpoint, $event, $source);
+            $disposition = $this->accept($endpoint, $event, $source, $request);
+            if ($disposition->handOff && null !== $disposition->eventId) {
+                $deliveries[] = new AcceptedDelivery($disposition->eventId, $endpoint, $event, $source);
             }
+            $dispositions[] = $disposition;
         }
 
-        // 7. Accepted.
-        return IntakeOutcome::accepted($stored);
+        return IntakeOutcome::accepted($deliveries, $dispositions, $endpoint->getMode());
+    }
+
+    /** Steps a to c of the class comment for one event. */
+    private function accept(WebhookEndpoint $endpoint, RemoteEvent $event, string $source, Request $request): EventDisposition
+    {
+        $type = $event->getName();
+        $dedupeKey = EventStore::dedupeKey($event->getId());
+        $context = WebhookRemoteEvent::contextOf($event);
+
+        // a. Filter: an ignored event is written once, with its reason.
+        $reason = $this->filter->decide($endpoint, $context);
+        if (null !== $reason) {
+            $eventId = $this->events->insert($endpoint, $event, $source, $request->getContent(), WebhookEvent::STATUS_IGNORED, $reason->value);
+            if (null === $eventId) {
+                return new EventDisposition($type, $dedupeKey);
+            }
+
+            return $this->decided($request, $endpoint, new EventDisposition($type, $dedupeKey, $eventId, WebhookEvent::STATUS_IGNORED, $reason));
+        }
+
+        $eventId = $this->events->insert($endpoint, $event, $source, $request->getContent());
+        if (null === $eventId) {
+            return new EventDisposition($type, $dedupeKey);
+        }
+
+        // b. Mode handler: to the delivery handlers, unchanged.
+        if ($endpoint->isHandlerMode()) {
+            return new EventDisposition($type, $dedupeKey, $eventId, WebhookEvent::STATUS_RECEIVED, handOff: true);
+        }
+
+        // c. Mode process: rate limit per actor, then routing; one update.
+        // The filter let the event pass, so it has an actor on the allowlist.
+        $actorId = $context->actorId();
+        $route = null;
+        $reason = null === $actorId ? IgnoreReason::ActorNotAllowed : null;
+        if (null === $reason && null !== $this->actorRateLimiter->consume($endpoint, $actorId)) {
+            $reason = IgnoreReason::ActorRateLimited;
+        }
+        if (null === $reason) {
+            $route = $this->router->route($endpoint, $type, $context);
+            $reason = null === $route ? IgnoreReason::NoRoute : null;
+        }
+
+        if (null !== $reason) {
+            $this->events->transition($eventId, WebhookEvent::STATUS_IGNORED, $reason->value);
+
+            return $this->decided($request, $endpoint, new EventDisposition($type, $dedupeKey, $eventId, WebhookEvent::STATUS_IGNORED, $reason));
+        }
+
+        $routeId = $route?->getId()->toRfc4122();
+        $this->events->transition($eventId, WebhookEvent::STATUS_ROUTED, null, $routeId);
+
+        return $this->decided($request, $endpoint, new EventDisposition($type, $dedupeKey, $eventId, WebhookEvent::STATUS_ROUTED, route: $routeId));
+    }
+
+    /** The `info` line of an ignored or routed event; never the payload. */
+    private function decided(Request $request, WebhookEndpoint $endpoint, EventDisposition $disposition): EventDisposition
+    {
+        $this->webhookLogger->info(self::DECISION_MESSAGE, [
+            'slug' => $endpoint->getSlug(),
+            'event_id' => $disposition->eventId?->toRfc4122(),
+            'type' => self::clip($disposition->type),
+            'status' => $disposition->status,
+            'reason' => $disposition->reason?->value,
+            'route' => $disposition->route,
+            'delivery_id' => self::deliveryId($request),
+        ]);
+
+        return $disposition;
     }
 
     private function findEndpoint(string $slug): ?WebhookEndpoint
@@ -209,3 +309,4 @@ final readonly class WebhookIntake
 }
 
 // - revised 2026-12-03 (endpoint handle request attribute for adapters)
+// - revised 2026-12-03 (endpoint modes: filter, insert with final status, rate limit per actor, routing, hand-off only in mode handler)

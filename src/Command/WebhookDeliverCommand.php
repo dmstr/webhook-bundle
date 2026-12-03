@@ -8,6 +8,7 @@ namespace Dmstr\Webhook\Command;
 
 use Dmstr\Webhook\Intake\DeliveryHandOff;
 use Dmstr\Webhook\Intake\WebhookIntake;
+use Dmstr\Webhook\Model\EventDisposition;
 use Symfony\Component\Console\Attribute\AsCommand;
 use Symfony\Component\Console\Command\Command;
 use Symfony\Component\Console\Input\InputArgument;
@@ -19,9 +20,13 @@ use Symfony\Component\HttpFoundation\Request;
 /**
  * Console twin of the intake `POST /webhook/{slug}/{secret?}`: runs a
  * delivery read from a file through the same {@see WebhookIntake} (same
- * checks, same rejection log line, same event row), prints the status code
- * and the response body, then hands the stored events off like the HTTP
- * path.
+ * checks, filter, rate limits, routing, log lines and event rows), prints
+ * the status code and the response body, then one line per event of an
+ * accepted delivery (id, status, reason or route; "duplicate" for one that
+ * was stored before), and hands the new events off like the HTTP path:
+ * only for an endpoint in the mode `handler`. For an endpoint in the mode
+ * `process` it hands over nothing and says so; {@see DeliveryHandOff}
+ * enforces the same.
  *
  * The client address is `--ip` (default 127.0.0.1); `X-Forwarded-*` and
  * `Forwarded` headers given with `--header` are dropped, so the address
@@ -48,8 +53,12 @@ final class WebhookDeliverCommand extends Command
             ->addOption('secret', null, InputOption::VALUE_REQUIRED, 'Secret path segment (path strategy only)')
             ->addOption('ip', null, InputOption::VALUE_REQUIRED, 'Client address checked against the IP allowlist', self::DEFAULT_IP)
             ->setHelp(<<<'HELP'
-                Exit code 0 when the delivery is accepted (202, also for a duplicate),
-                1 when it is rejected (404, 403, 413, 429, 401), 2 for invalid input.
+                Exit code 0 when the delivery is accepted (202, also for a duplicate or
+                an ignored event), 1 when it is rejected (404, 403, 413, 429, 401),
+                2 for invalid input. After the response, one line per event: its id,
+                type and status with the reason (ignored) or the route (routed), or
+                "duplicate". Only an endpoint in the mode "handler" hands its new
+                events to the delivery handlers; the mode "process" hands over nothing.
 
                   bin/console webhook:deliver my-endpoint payload.json --header='X-Webhook-Token: <secret>'
                 HELP);
@@ -106,9 +115,42 @@ final class WebhookDeliverCommand extends Command
         $outcome = $this->intake->receive($request, $slug, $secret);
         $response = $outcome->toResponse();
         $output->writeln(\sprintf('%d %s', $response->getStatusCode(), (string) $response->getContent()));
+        if (!$outcome->isAccepted()) {
+            return Command::FAILURE;
+        }
+
+        foreach ($outcome->events as $event) {
+            $output->writeln(self::describe($event));
+        }
+
+        if (!$outcome->handsOff()) {
+            $output->writeln(\sprintf('Endpoint mode "%s": nothing is handed over to the delivery handlers.', $outcome->mode ?? 'none'));
+
+            return Command::SUCCESS;
+        }
 
         $this->handOff->handOff($outcome->accepted);
+        $output->writeln(\sprintf('Handed over to the delivery handlers: %d event(s).', \count($outcome->accepted)));
 
-        return $outcome->isAccepted() ? Command::SUCCESS : Command::FAILURE;
+        return Command::SUCCESS;
+    }
+
+    private static function describe(EventDisposition $event): string
+    {
+        if ($event->isDuplicate()) {
+            return \sprintf('duplicate %s (stored before, nothing written)', $event->type);
+        }
+
+        $line = \sprintf('event %s %s %s', $event->eventId?->toRfc4122(), $event->type, $event->status);
+        if (null !== $event->reason) {
+            $line .= ' reason='.$event->reason->value;
+        }
+        if (null !== $event->route) {
+            $line .= ' route='.$event->route;
+        }
+
+        return $line;
     }
 }
+
+// - revised 2026-12-03 (event lines, hand-off only for endpoints in the mode handler)

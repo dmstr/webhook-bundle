@@ -52,11 +52,12 @@ final class WebhookWiringTest extends KernelTestCase
         // The test kernel also enables the path and Standard Webhooks
         // adapters (TestKernel::ADAPTERS), so the intake tests can prove
         // every verification strategy, and the test-only adapter with
-        // filter attributes for the route rules; the bundle default
+        // filter attributes for the route rules and the two test-only
+        // adapters of the intake mode tests; the bundle default
         // (passthrough only) is WebhookBundleConfigurationTest.
         self::assertSame(TestKernel::ADAPTERS, $container->getParameter('dmstr_webhook.adapters'));
-        self::assertSame(['passthrough' => true, 'passthrough_path' => true, 'standard_webhooks' => true, 'test_filters' => true], $container->getParameter('dmstr_webhook.adapters'));
-        self::assertSame(['passthrough', 'passthrough_path', 'standard_webhooks', 'test_filters'], $container->getParameter('dmstr_webhook.enabled_adapters'));
+        self::assertSame(['passthrough' => true, 'passthrough_path' => true, 'standard_webhooks' => true, 'test_actorless' => true, 'test_context' => true, 'test_filters' => true], $container->getParameter('dmstr_webhook.adapters'));
+        self::assertSame(['passthrough', 'passthrough_path', 'standard_webhooks', 'test_actorless', 'test_context', 'test_filters'], $container->getParameter('dmstr_webhook.enabled_adapters'));
         self::assertSame(WebhookBundle::MAX_BODY_CAP, $container->getParameter('dmstr_webhook.body_cap'));
         self::assertSame(60, $container->getParameter('dmstr_webhook.rate_limit'));
     }
@@ -357,3 +358,4 @@ final class WebhookWiringTest extends KernelTestCase
 
 // - revised 2026-12-01 (resources discovered through the registered bundle)
 // - revised 2026-12-03 (route resource, route filter validation, exactly three permissions)
+// - revised 2026-12-03 (test-only adapters test_context and test_actorless)
