@@ -10,11 +10,17 @@ use Dmstr\ApiConfiguration\Entity\ApiConfiguration;
 use Dmstr\ApiPlatformUtils\Service\CredentialEncryption;
 use Dmstr\Webhook\Entity\WebhookEndpoint;
 use Dmstr\Webhook\Entity\WebhookEvent;
+use Dmstr\Webhook\Entity\WebhookRoute;
+use Dmstr\Webhook\Model\EndpointMode;
 use Dmstr\Webhook\Secret\WebhookEndpointSecrets;
 use Dmstr\Webhook\Validator\EnabledSourceTypeValidator;
+use Doctrine\DBAL\Connection;
+use Doctrine\DBAL\Driver\Exception as DriverException;
+use Doctrine\DBAL\Exception\UniqueConstraintViolationException;
 use Doctrine\ORM\EntityManagerInterface;
 use Doctrine\ORM\EntityRepository;
 use PHPUnit\Framework\TestCase;
+use Symfony\Component\Uid\Uuid;
 use Symfony\Component\Validator\Constraint;
 use Symfony\Component\Validator\ConstraintValidator;
 use Symfony\Component\Validator\ConstraintValidatorFactory;
@@ -24,12 +30,20 @@ use Symfony\Component\Validator\Validation;
 use Symfony\Component\Validator\Validator\ValidatorInterface;
 
 /**
- * Kernel- and database-free collaborators of the webhook console commands:
- * an entity manager stub over in-memory endpoints, events and connections
- * (find, findOneBy, findBy, count, persist, remove, flush, refresh), the
- * real validator with the entity's constraints (only `passthrough`
- * enabled; `UniqueEntity` needs Doctrine and is a no-op here, the database
- * test covers it) and the real secret encryption with a random key.
+ * Kernel- and database-free collaborators of the webhook console commands
+ * and the intake: an entity manager stub over in-memory endpoints, events,
+ * routes and connections (find, findOneBy, findBy, count, persist, remove,
+ * flush, refresh), the real validator with the entity's constraints (only
+ * `passthrough` enabled; `UniqueEntity` needs Doctrine and is a no-op here,
+ * the database test covers it) and the real secret encryption with a random
+ * key.
+ *
+ * The DBAL connection of the entity manager keeps the rows the intake
+ * writes to `webhook_event` in {@see self::$rows} (by id, as inserted and
+ * updated) and every write in {@see self::$writes}: `insert` throws a
+ * unique violation for a known (endpoint, dedupe key) pair, compared
+ * exactly as the unique index does; `update` changes the rows that match
+ * every criterion (a conditional update) and returns their number.
  */
 final class InMemoryWebhookStore
 {
@@ -41,6 +55,19 @@ final class InMemoryWebhookStore
 
     /** @var array<string, ApiConfiguration> by id */
     public array $connections = [];
+
+    /** @var array<string, WebhookRoute> by id */
+    public array $routes = [];
+
+    /** @var array<string, array<string, mixed>> `webhook_event` rows written through DBAL, by id (RFC 4122) */
+    public array $rows = [];
+
+    /**
+     * Every DBAL write in order: [operation, event id (RFC 4122), changed].
+     *
+     * @var list<array{string, string, bool}>
+     */
+    public array $writes = [];
 
     public int $flushes = 0;
     public int $refreshes = 0;
@@ -87,19 +114,67 @@ final class InMemoryWebhookStore
         return $endpoint;
     }
 
-    /** An endpoint stored as through a previous write: secret encrypted and stamped. */
-    public function stored(string $slug, string $secret, ?\DateTimeImmutable $changedAt = null): WebhookEndpoint
+    /**
+     * An endpoint stored as through a previous write: secret encrypted and
+     * stamped; mode `handler` unless $mode says otherwise.
+     */
+    public function stored(string $slug, string $secret, ?\DateTimeImmutable $changedAt = null, EndpointMode $mode = EndpointMode::Handler): WebhookEndpoint
     {
-        $endpoint = new WebhookEndpoint()->setSlug($slug)->setSecret($secret);
+        $endpoint = new WebhookEndpoint()->setSlug($slug)->setMode($mode->value)->setSecret($secret);
         $this->secrets->storeNewSecret($endpoint, $changedAt ?? new \DateTimeImmutable('2026-01-01 00:00:00'));
 
         return $this->add($endpoint);
     }
 
+    /**
+     * An active route of the endpoint; `createdAt` is now, so routes added
+     * later sort later on equal priority.
+     *
+     * @param array<string, string|int|bool> $filters
+     */
+    public function route(WebhookEndpoint $endpoint, string $name, ?string $eventType = null, array $filters = [], int $priority = 0, bool $active = true): WebhookRoute
+    {
+        $route = new WebhookRoute()
+            ->setEndpoint($endpoint)
+            ->setName($name)
+            ->setEventType($eventType)
+            ->setFilters($filters)
+            ->setProcessDefinitionKey('process-'.$name)
+            ->setPriority($priority)
+            ->setActive($active);
+
+        return $this->routes[(string) $route->getId()] = $route;
+    }
+
+    /**
+     * The `webhook_event` rows of the endpoint, in insert order.
+     *
+     * @return list<array<string, mixed>>
+     */
+    public function rowsOf(WebhookEndpoint $endpoint): array
+    {
+        return array_values(array_filter($this->rows, static fn (array $row): bool => (string) $row['endpoint_id'] === (string) $endpoint->getId()));
+    }
+
+    /**
+     * The writes of one event row.
+     *
+     * @return list<string> the operations (`insert`, `update`) that changed it
+     */
+    public function writesOf(Uuid|string $eventId): array
+    {
+        $id = (string) ($eventId instanceof Uuid ? $eventId->toRfc4122() : Uuid::fromString($eventId)->toRfc4122());
+
+        return array_values(array_map(
+            static fn (array $write): string => $write[0],
+            array_filter($this->writes, static fn (array $write): bool => $write[1] === $id && $write[2]),
+        ));
+    }
+
     public function entityManager(TestCase $test): EntityManagerInterface
     {
         $repositories = [];
-        foreach ([WebhookEndpoint::class, WebhookEvent::class, ApiConfiguration::class] as $class) {
+        foreach ([WebhookEndpoint::class, WebhookEvent::class, WebhookRoute::class, ApiConfiguration::class] as $class) {
             $repository = (fn (): EntityRepository => $this->createStub(EntityRepository::class))->call($test);
             $repository->method('findOneBy')->willReturnCallback(fn (array $criteria): ?object => $this->filter($class, $criteria)[0] ?? null);
             $repository->method('findBy')->willReturnCallback(function (array $criteria, ?array $orderBy = null, ?int $limit = null) use ($class): array {
@@ -144,8 +219,56 @@ final class InMemoryWebhookStore
         $entityManager->method('refresh')->willReturnCallback(function (): void {
             ++$this->refreshes;
         });
+        $entityManager->method('getConnection')->willReturn($this->connection($test));
 
         return $entityManager;
+    }
+
+    /** The DBAL connection stub over {@see self::$rows} (see the class comment). */
+    private function connection(TestCase $test): Connection
+    {
+        $connection = (fn (): Connection => $this->createStub(Connection::class))->call($test);
+        $driverException = (fn (): DriverException => $this->createStub(DriverException::class))->call($test);
+
+        $connection->method('insert')->willReturnCallback(function (string $table, array $data) use ($driverException): int {
+            if (WebhookEvent::TABLE !== $table) {
+                throw new \LogicException(\sprintf('No in-memory table "%s".', $table));
+            }
+            foreach ($this->rows as $row) {
+                if ((string) $row['endpoint_id'] === (string) $data['endpoint_id'] && $row['dedupe_key'] === $data['dedupe_key']) {
+                    throw new UniqueConstraintViolationException($driverException, null);
+                }
+            }
+            $id = (string) $data['id'];
+            $this->rows[$id] = $data;
+            $this->writes[] = ['insert', $id, true];
+
+            return 1;
+        });
+
+        $connection->method('update')->willReturnCallback(function (string $table, array $data, array $criteria): int {
+            if (WebhookEvent::TABLE !== $table) {
+                throw new \LogicException(\sprintf('No in-memory table "%s".', $table));
+            }
+            $changed = 0;
+            foreach ($this->rows as $id => $row) {
+                foreach ($criteria as $column => $value) {
+                    if (!\array_key_exists($column, $row) || ($value instanceof Uuid ? (string) $row[$column] !== (string) $value : $row[$column] !== $value)) {
+                        continue 2;
+                    }
+                }
+                $this->rows[$id] = array_replace($row, $data);
+                $this->writes[] = ['update', $id, true];
+                ++$changed;
+            }
+            if (0 === $changed && isset($criteria['id'])) {
+                $this->writes[] = ['update', (string) $criteria['id'], false];
+            }
+
+            return $changed;
+        });
+
+        return $connection;
     }
 
     /**
@@ -158,6 +281,7 @@ final class InMemoryWebhookStore
         $rows = match ($class) {
             WebhookEndpoint::class => array_values($this->endpoints),
             WebhookEvent::class => $this->events,
+            WebhookRoute::class => array_values($this->routes),
             ApiConfiguration::class => array_values($this->connections),
             default => [],
         };
@@ -185,3 +309,6 @@ final class InMemoryWebhookStore
         throw new \LogicException(\sprintf('No getter for "%s" on %s.', $field, $row::class));
     }
 }
+
+// - revised 2026-12-03 (stored endpoints have a mode)
+// - revised 2026-12-03 (routes, DBAL rows of webhook_event with conditional updates and a write log)

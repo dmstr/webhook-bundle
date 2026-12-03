@@ -1,0 +1,107 @@
+# file generated with AI assistance: Claude Code - 2026-12-03 21:56:40 UTC
+# GitLab 15.11 delivery, anonymised: Confidential Note Hook, internal note on an issue
+origin: 'captured'
+headers:
+  Content-Type: 'application/json'
+  User-Agent: 'GitLab/15.11.13'
+  X-Gitlab-Event: 'Confidential Note Hook'
+  X-Gitlab-Instance: 'https://gitlab.example.com'
+  X-Gitlab-Token: 'fixture-token-gitlab-7Qm2Xv9Lr4Tn8Kp3Wd6Hs1'
+  X-Gitlab-Event-UUID: 'ad8f6bc4-7a5e-4c9b-8e4a-3b9d5abf7c28'
+body: |
+  {
+    "object_kind": "note",
+    "event_type": "confidential_note",
+    "user": {
+      "id": 31,
+      "name": "Ann Example",
+      "username": "ann.example",
+      "avatar_url": "https://gitlab.example.com/uploads/-/system/user/avatar/31/avatar.png",
+      "email": "ann.example@example.com"
+    },
+    "project_id": 101,
+    "project": {
+      "id": 101,
+      "name": "sample-project",
+      "description": "Sample project for webhook fixtures.",
+      "web_url": "https://gitlab.example.com/example-group/sample-project",
+      "avatar_url": null,
+      "git_ssh_url": "git@gitlab.example.com:example-group/sample-project.git",
+      "git_http_url": "https://gitlab.example.com/example-group/sample-project.git",
+      "namespace": "example-group",
+      "visibility_level": 0,
+      "path_with_namespace": "example-group/sample-project",
+      "default_branch": "main",
+      "ci_config_path": null,
+      "homepage": "https://gitlab.example.com/example-group/sample-project",
+      "url": "git@gitlab.example.com:example-group/sample-project.git",
+      "ssh_url": "git@gitlab.example.com:example-group/sample-project.git",
+      "http_url": "https://gitlab.example.com/example-group/sample-project.git"
+    },
+    "object_attributes": {
+      "attachment": null,
+      "author_id": 31,
+      "change_position": null,
+      "commit_id": null,
+      "created_at": "2026-01-15 09:12:29 UTC",
+      "discussion_id": "e5b8a1d4f7c0e3b6a9d2f5c8e1b4a7d0f3c6e9b2",
+      "id": 70006,
+      "line_code": null,
+      "note": "@agent-example please read this internal note.",
+      "noteable_id": 6101,
+      "noteable_type": "Issue",
+      "original_position": null,
+      "position": null,
+      "project_id": 101,
+      "resolved_at": null,
+      "resolved_by_id": null,
+      "resolved_by_push": null,
+      "st_diff": null,
+      "system": false,
+      "type": null,
+      "updated_at": "2026-01-15 09:12:29 UTC",
+      "updated_by_id": null,
+      "description": "@agent-example please read this internal note.",
+      "url": "https://gitlab.example.com/example-group/sample-project/-/issues/3#note_70006"
+    },
+    "repository": {
+      "name": "sample-project",
+      "url": "git@gitlab.example.com:example-group/sample-project.git",
+      "description": "Sample project for webhook fixtures.",
+      "homepage": "https://gitlab.example.com/example-group/sample-project"
+    },
+    "issue": {
+      "author_id": 31,
+      "closed_at": null,
+      "confidential": false,
+      "created_at": "2026-01-15 09:12:16 UTC",
+      "description": "Sample issue description.",
+      "discussion_locked": null,
+      "due_date": null,
+      "id": 6101,
+      "iid": 3,
+      "last_edited_at": null,
+      "last_edited_by_id": null,
+      "milestone_id": null,
+      "moved_to_id": null,
+      "duplicated_to_id": null,
+      "project_id": 101,
+      "relative_position": 1073741900,
+      "state_id": 1,
+      "time_estimate": 0,
+      "title": "Sample issue",
+      "updated_at": "2026-01-15 09:12:16 UTC",
+      "updated_by_id": null,
+      "url": "https://gitlab.example.com/example-group/sample-project/-/issues/3",
+      "total_time_spent": 0,
+      "time_change": 0,
+      "human_total_time_spent": null,
+      "human_time_change": null,
+      "human_time_estimate": null,
+      "assignee_ids": [],
+      "assignee_id": null,
+      "labels": [],
+      "state": "opened",
+      "severity": "unknown"
+    }
+  }

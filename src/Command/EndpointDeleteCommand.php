@@ -16,7 +16,7 @@ use Symfony\Component\Console\Style\SymfonyStyle;
 
 /**
  * Console twin of `DELETE /api/admin/webhook_endpoints/{id}`: removes the
- * endpoint and, through `ON DELETE CASCADE`, its events. Asks for
+ * endpoint and, through `ON DELETE CASCADE`, its routes and events. Asks for
  * confirmation unless `--force` is given; without a terminal and without
  * `--force` nothing is deleted.
  */
@@ -46,7 +46,7 @@ final class EndpointDeleteCommand extends AbstractEndpointCommand
         $events = $this->entityManager->getRepository(WebhookEvent::class)->count(['endpoint' => $endpoint]);
 
         if (!$input->getOption('force')
-            && !$io->confirm(\sprintf('Delete webhook endpoint "%s" (%s) and its %d event(s)?', $slug, $id, $events), false)) {
+            && !$io->confirm(\sprintf('Delete webhook endpoint "%s" (%s) with its routes and its %d event(s)?', $slug, $id, $events), false)) {
             $io->warning('Nothing deleted.');
 
             return self::FAILURE;
@@ -60,3 +60,5 @@ final class EndpointDeleteCommand extends AbstractEndpointCommand
         return self::SUCCESS;
     }
 }
+
+// - revised 2026-12-03 (confirmation mentions the routes deleted with the endpoint)

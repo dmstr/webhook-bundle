@@ -7,10 +7,6 @@ declare(strict_types=1);
 namespace Dmstr\Webhook\Intake;
 
 use Dmstr\Webhook\Entity\WebhookEndpoint;
-use Symfony\Component\Lock\LockFactory;
-use Symfony\Component\RateLimiter\LimiterInterface;
-use Symfony\Component\RateLimiter\RateLimiterFactory;
-use Symfony\Component\RateLimiter\Storage\StorageInterface;
 
 /**
  * Deliveries per endpoint within a sliding minute (pattern of the
@@ -37,8 +33,7 @@ final readonly class EndpointRateLimiter
     public const string INTERVAL = '1 minute';
 
     public function __construct(
-        private StorageInterface $storage,
-        private ?LockFactory $lockFactory = null,
+        private SlidingWindowLimiter $limiter,
     ) {
     }
 
@@ -51,28 +46,14 @@ final readonly class EndpointRateLimiter
      */
     public function consume(WebhookEndpoint $endpoint, int $limit): ?int
     {
-        $rateLimit = $this->limiter($endpoint, $limit)->consume();
-        if ($rateLimit->isAccepted()) {
-            return null;
-        }
-
-        return max(1, $rateLimit->getRetryAfter()->getTimestamp() - time());
+        return $this->limiter->consume(self::ID, self::INTERVAL, $limit, $endpoint->getId()->toRfc4122());
     }
 
     /** Forgets the endpoint's count (operators, tests). */
     public function reset(WebhookEndpoint $endpoint): void
     {
-        $this->limiter($endpoint, 1)->reset();
-    }
-
-    private function limiter(WebhookEndpoint $endpoint, int $limit): LimiterInterface
-    {
-        $factory = new RateLimiterFactory(
-            ['id' => self::ID, 'policy' => 'sliding_window', 'limit' => max(1, $limit), 'interval' => self::INTERVAL],
-            $this->storage,
-            $this->lockFactory,
-        );
-
-        return $factory->create($endpoint->getId()->toRfc4122());
+        $this->limiter->reset(self::ID, self::INTERVAL, $endpoint->getId()->toRfc4122());
     }
 }
+
+// - revised 2026-12-03 (sliding window extracted into SlidingWindowLimiter)

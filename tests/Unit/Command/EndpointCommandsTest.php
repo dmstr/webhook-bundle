@@ -15,6 +15,7 @@ use Dmstr\Webhook\Command\EndpointShowCommand;
 use Dmstr\Webhook\Command\EndpointUpdateCommand;
 use Dmstr\Webhook\Entity\WebhookEndpoint;
 use Dmstr\Webhook\Entity\WebhookEvent;
+use Dmstr\Webhook\Model\EndpointMode;
 use Dmstr\Webhook\Tests\Support\InMemoryWebhookStore;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
@@ -27,7 +28,8 @@ use Symfony\Component\Console\Tester\CommandTester;
  * real secret encryption. Create, update, delete, list and show; the
  * validation errors of the API; the secret never in the output (only the
  * mask); a rotation stamping and reporting `secretChangedAt`; omitted or
- * masked secret keeping the stored one. Uniqueness of the slug, the audit
+ * masked secret keeping the stored one; the mode required on create and
+ * changeable on update. Uniqueness of the slug, the audit
  * entries and the flush against PostgreSQL are covered by
  * {@see \Dmstr\Webhook\Tests\Integration\Command\WebhookCommandsDatabaseTest}
  * (group `database`).
@@ -53,6 +55,7 @@ final class EndpointCommandsTest extends TestCase
 
         $exitCode = $tester->execute([
             'slug' => 'gitlab-main',
+            '--mode' => 'process',
             '--secret' => self::SECRET,
             '--active' => 'false',
             '--actor-id' => '4711',
@@ -72,6 +75,8 @@ final class EndpointCommandsTest extends TestCase
         $endpoint = array_values($this->store->endpoints)[0];
         self::assertSame('gitlab-main', $endpoint->getSlug());
         self::assertSame('passthrough', $endpoint->getSourceType());
+        self::assertSame('process', $endpoint->getMode());
+        self::assertTrue($endpoint->isProcessMode());
         self::assertFalse($endpoint->isActive());
         self::assertSame('4711', $endpoint->getActorId());
         self::assertSame('test-bot', $endpoint->getActorHandle());
@@ -100,9 +105,11 @@ final class EndpointCommandsTest extends TestCase
     {
         $tester = $this->tester(EndpointCreateCommand::class);
 
-        self::assertSame(Command::SUCCESS, $tester->execute(['slug' => 'plain', '--secret' => self::WHSEC]), $tester->getDisplay());
+        self::assertSame(Command::SUCCESS, $tester->execute(['slug' => 'plain', '--mode' => 'handler', '--secret' => self::WHSEC]), $tester->getDisplay());
 
         $endpoint = array_values($this->store->endpoints)[0];
+        self::assertSame('handler', $endpoint->getMode());
+        self::assertTrue($endpoint->isHandlerMode());
         self::assertTrue($endpoint->isActive());
         self::assertSame([], $endpoint->getIpAllowlist());
         self::assertSame(WebhookEndpoint::DEFAULT_ACTOR_RATE_LIMIT, $endpoint->getActorRateLimit());
@@ -118,7 +125,7 @@ final class EndpointCommandsTest extends TestCase
         $tester = $this->tester(EndpointCreateCommand::class);
         $tester->setInputs([self::SECRET]);
 
-        self::assertSame(Command::SUCCESS, $tester->execute(['slug' => 'prompted', '--ask-secret' => true], ['interactive' => true]), $tester->getDisplay());
+        self::assertSame(Command::SUCCESS, $tester->execute(['slug' => 'prompted', '--mode' => 'process', '--ask-secret' => true], ['interactive' => true]), $tester->getDisplay());
 
         $endpoint = array_values($this->store->endpoints)[0];
         self::assertSame(self::SECRET, $this->store->secrets->secret($endpoint));
@@ -138,11 +145,15 @@ final class EndpointCommandsTest extends TestCase
     }
 
     /**
-     * @return iterable<string, array{array<string, string>, string}>
+     * @return iterable<string, array{array<string, ?string>, string}>
      */
     public static function invalidCreations(): iterable
     {
-        yield 'missing secret' => [[], 'secret: An endpoint needs a secret.'];
+        yield 'missing secret' => [['--secret' => null], 'secret: An endpoint needs a secret.'];
+        yield 'missing mode' => [['--mode' => null], 'mode: Choose the mode of the endpoint: process or handler.'];
+        yield 'empty mode' => [['--mode' => ''], 'mode: The mode must be process or handler.'];
+        yield 'unknown mode' => [['--mode' => 'route'], 'mode: The mode must be process or handler.'];
+        yield 'mode in upper case' => [['--mode' => 'Process'], 'mode: The mode must be process or handler.'];
         yield 'empty secret' => [['--secret' => ''], 'secret: The secret must be'];
         yield 'short secret' => [['--secret' => 'short'], 'secret: The secret must be'];
         yield 'secret with invalid characters' => [['--secret' => str_repeat('a', 32).'!'], 'secret: The secret must be'];
@@ -157,15 +168,12 @@ final class EndpointCommandsTest extends TestCase
     }
 
     /**
-     * @param array<string, string> $override
+     * @param array<string, ?string> $override null leaves the option out
      */
     #[DataProvider('invalidCreations')]
     public function testCreateValidatesLikeTheApi(array $override, string $message): void
     {
-        $input = $override + ['slug' => 'invalid', '--secret' => self::SECRET];
-        if ([] === $override) {
-            unset($input['--secret']);
-        }
+        $input = array_filter($override + ['slug' => 'invalid', '--mode' => 'process', '--secret' => self::SECRET], static fn (?string $value): bool => null !== $value);
         $tester = $this->tester(EndpointCreateCommand::class);
 
         self::assertSame(Command::FAILURE, $tester->execute($input));
@@ -198,7 +206,7 @@ final class EndpointCommandsTest extends TestCase
     {
         $tester = $this->tester(EndpointCreateCommand::class);
 
-        self::assertSame(Command::FAILURE, $tester->execute($override + ['slug' => 'unparsable', '--secret' => self::SECRET]));
+        self::assertSame(Command::FAILURE, $tester->execute($override + ['slug' => 'unparsable', '--mode' => 'process', '--secret' => self::SECRET]));
 
         self::assertStringContainsString($message, self::flat($tester->getDisplay()));
         self::assertSame([], $this->store->endpoints);
@@ -211,7 +219,7 @@ final class EndpointCommandsTest extends TestCase
         $this->connection('twin');
         $tester = $this->tester(EndpointCreateCommand::class);
 
-        self::assertSame(Command::FAILURE, $tester->execute(['slug' => 'ambiguous', '--secret' => self::SECRET, '--reply-connection' => 'twin']));
+        self::assertSame(Command::FAILURE, $tester->execute(['slug' => 'ambiguous', '--mode' => 'process', '--secret' => self::SECRET, '--reply-connection' => 'twin']));
         self::assertStringContainsString('is ambiguous', self::flat($tester->getDisplay()));
     }
 
@@ -302,6 +310,33 @@ final class EndpointCommandsTest extends TestCase
         self::assertSame($ciphertext, $endpoint->getSecretCiphertext());
     }
 
+    public function testUpdateChangesTheMode(): void
+    {
+        $endpoint = $this->store->stored('switch', self::SECRET, null, EndpointMode::Process);
+        $tester = $this->tester(EndpointUpdateCommand::class);
+
+        self::assertSame(Command::SUCCESS, $tester->execute(['endpoint' => 'switch', '--mode' => ' handler ']), $tester->getDisplay());
+
+        self::assertSame('handler', $endpoint->getMode());
+        self::assertTrue($endpoint->isHandlerMode());
+        self::assertFalse($endpoint->isProcessMode());
+        self::assertSame(1, $this->store->flushes);
+        self::assertMatchesRegularExpression('/mode\s+handler/', $tester->getDisplay());
+    }
+
+    public function testAnUnknownModeIsRejectedOnUpdate(): void
+    {
+        $this->store->stored('kept-mode', self::SECRET, null, EndpointMode::Process);
+        $tester = $this->tester(EndpointUpdateCommand::class);
+
+        foreach (['', 'none'] as $mode) {
+            self::assertSame(Command::FAILURE, $tester->execute(['endpoint' => 'kept-mode', '--mode' => $mode]));
+            self::assertStringContainsString('mode: The mode must be process or handler.', self::flat($tester->getDisplay()));
+        }
+        self::assertSame(2, $this->store->refreshes);
+        self::assertSame(0, $this->store->flushes);
+    }
+
     public function testUpdateOfAnUnknownEndpointFails(): void
     {
         $tester = $this->tester(EndpointUpdateCommand::class);
@@ -321,9 +356,10 @@ final class EndpointCommandsTest extends TestCase
             self::assertSame(Command::SUCCESS, $tester->execute(['endpoint' => $reference]));
 
             $display = $tester->getDisplay();
-            foreach (['slug', 'sourceType', 'active', 'secret', 'secretChangedAt', 'actorId', 'actorHandle', 'allowedActorIds', 'actorRateLimit', 'ipAllowlist', 'flowableConnection', 'replyConnection', 'classifierAgent', 'bodyCap', 'rateLimit'] as $field) {
+            foreach (['slug', 'sourceType', 'mode', 'active', 'secret', 'secretChangedAt', 'actorId', 'actorHandle', 'allowedActorIds', 'actorRateLimit', 'ipAllowlist', 'flowableConnection', 'replyConnection', 'classifierAgent', 'bodyCap', 'rateLimit'] as $field) {
                 self::assertStringContainsString($field, $display);
             }
+            self::assertMatchesRegularExpression('/mode\s+handler/', $display);
             self::assertStringContainsString('2026-03-04T05:06:07+00:00', $display);
             self::assertStringContainsString('192.0.2.0/24', $display);
             self::assertStringContainsString('engine', $display);
@@ -336,12 +372,15 @@ final class EndpointCommandsTest extends TestCase
 
     public function testListOrdersBySlugFiltersAndMasks(): void
     {
-        $this->store->stored('b-second', self::SECRET);
+        $this->store->stored('b-second', self::SECRET, null, EndpointMode::Process);
         $this->store->stored('a-first', self::ROTATED)->setActive(false);
         $tester = $this->tester(EndpointListCommand::class);
 
         self::assertSame(Command::SUCCESS, $tester->execute([]));
         $display = $tester->getDisplay();
+        self::assertStringContainsString('Mode', $display);
+        self::assertMatchesRegularExpression('/a-first\s+passthrough\s+handler\s/', $display);
+        self::assertMatchesRegularExpression('/b-second\s+passthrough\s+process\s/', $display);
         self::assertLessThan(strpos($display, 'b-second'), strpos($display, 'a-first'));
         self::assertStringContainsString('2 row(s).', $display);
         self::assertStringContainsString(WebhookEndpoint::MASK, $display);
@@ -440,3 +479,5 @@ final class EndpointCommandsTest extends TestCase
         }
     }
 }
+
+// - revised 2026-12-03 (endpoint mode: required on create, changeable, shown)

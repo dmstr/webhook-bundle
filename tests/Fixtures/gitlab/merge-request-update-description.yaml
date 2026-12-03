@@ -1,0 +1,160 @@
+# file generated with AI assistance: Claude Code - 2026-12-03 21:56:40 UTC
+# GitLab 15.11 delivery, anonymised: Merge Request Hook, action update (description)
+origin: 'captured'
+headers:
+  Content-Type: 'application/json'
+  User-Agent: 'GitLab/15.11.13'
+  X-Gitlab-Event: 'Merge Request Hook'
+  X-Gitlab-Instance: 'https://gitlab.example.com'
+  X-Gitlab-Token: 'fixture-token-gitlab-7Qm2Xv9Lr4Tn8Kp3Wd6Hs1'
+  X-Gitlab-Event-UUID: 'be9a7cd5-8b6f-4dac-9f5b-4cae6bca8d39'
+body: |
+  {
+    "object_kind": "merge_request",
+    "event_type": "merge_request",
+    "user": {
+      "id": 31,
+      "name": "Ann Example",
+      "username": "ann.example",
+      "avatar_url": "https://gitlab.example.com/uploads/-/system/user/avatar/31/avatar.png",
+      "email": "ann.example@example.com"
+    },
+    "project": {
+      "id": 101,
+      "name": "sample-project",
+      "description": "Sample project for webhook fixtures.",
+      "web_url": "https://gitlab.example.com/example-group/sample-project",
+      "avatar_url": null,
+      "git_ssh_url": "git@gitlab.example.com:example-group/sample-project.git",
+      "git_http_url": "https://gitlab.example.com/example-group/sample-project.git",
+      "namespace": "example-group",
+      "visibility_level": 0,
+      "path_with_namespace": "example-group/sample-project",
+      "default_branch": "main",
+      "ci_config_path": null,
+      "homepage": "https://gitlab.example.com/example-group/sample-project",
+      "url": "git@gitlab.example.com:example-group/sample-project.git",
+      "ssh_url": "git@gitlab.example.com:example-group/sample-project.git",
+      "http_url": "https://gitlab.example.com/example-group/sample-project.git"
+    },
+    "object_attributes": {
+      "assignee_id": null,
+      "author_id": 31,
+      "created_at": "2026-01-15 09:12:20 UTC",
+      "description": "Updated sample description.",
+      "head_pipeline_id": null,
+      "id": 5101,
+      "iid": 12,
+      "last_edited_at": "2026-01-15 09:12:32 UTC",
+      "last_edited_by_id": 31,
+      "merge_commit_sha": null,
+      "merge_error": null,
+      "merge_params": {
+        "force_remove_source_branch": null
+      },
+      "merge_status": "cannot_be_merged",
+      "merge_user_id": null,
+      "merge_when_pipeline_succeeds": false,
+      "milestone_id": null,
+      "source_branch": "feature/sample-change",
+      "source_project_id": 101,
+      "state_id": 1,
+      "target_branch": "main",
+      "target_project_id": 101,
+      "time_estimate": 0,
+      "title": "Add a sample feature",
+      "updated_at": "2026-01-15 09:12:32 UTC",
+      "updated_by_id": 31,
+      "url": "https://gitlab.example.com/example-group/sample-project/-/merge_requests/12",
+      "source": {
+        "id": 101,
+        "name": "sample-project",
+        "description": "Sample project for webhook fixtures.",
+        "web_url": "https://gitlab.example.com/example-group/sample-project",
+        "avatar_url": null,
+        "git_ssh_url": "git@gitlab.example.com:example-group/sample-project.git",
+        "git_http_url": "https://gitlab.example.com/example-group/sample-project.git",
+        "namespace": "example-group",
+        "visibility_level": 0,
+        "path_with_namespace": "example-group/sample-project",
+        "default_branch": "main",
+        "ci_config_path": null,
+        "homepage": "https://gitlab.example.com/example-group/sample-project",
+        "url": "git@gitlab.example.com:example-group/sample-project.git",
+        "ssh_url": "git@gitlab.example.com:example-group/sample-project.git",
+        "http_url": "https://gitlab.example.com/example-group/sample-project.git"
+      },
+      "target": {
+        "id": 101,
+        "name": "sample-project",
+        "description": "Sample project for webhook fixtures.",
+        "web_url": "https://gitlab.example.com/example-group/sample-project",
+        "avatar_url": null,
+        "git_ssh_url": "git@gitlab.example.com:example-group/sample-project.git",
+        "git_http_url": "https://gitlab.example.com/example-group/sample-project.git",
+        "namespace": "example-group",
+        "visibility_level": 0,
+        "path_with_namespace": "example-group/sample-project",
+        "default_branch": "main",
+        "ci_config_path": null,
+        "homepage": "https://gitlab.example.com/example-group/sample-project",
+        "url": "git@gitlab.example.com:example-group/sample-project.git",
+        "ssh_url": "git@gitlab.example.com:example-group/sample-project.git",
+        "http_url": "https://gitlab.example.com/example-group/sample-project.git"
+      },
+      "last_commit": {
+        "id": "3f2a9c1e7b4d8a6f0e5c2b9d1a7f4e8c6b3d0a92",
+        "message": "feat: add a sample feature\n",
+        "title": "feat: add a sample feature",
+        "timestamp": "2026-01-14T16:20:00+00:00",
+        "url": "https://gitlab.example.com/example-group/sample-project/-/commit/3f2a9c1e7b4d8a6f0e5c2b9d1a7f4e8c6b3d0a92",
+        "author": {
+          "name": "Ann Example",
+          "email": "ann.example@example.com"
+        }
+      },
+      "work_in_progress": false,
+      "total_time_spent": 0,
+      "time_change": 0,
+      "human_total_time_spent": null,
+      "human_time_change": null,
+      "human_time_estimate": null,
+      "assignee_ids": [],
+      "reviewer_ids": [],
+      "labels": [],
+      "state": "opened",
+      "blocking_discussions_resolved": true,
+      "first_contribution": false,
+      "detailed_merge_status": "broken_status",
+      "action": "update"
+    },
+    "labels": [],
+    "changes": {
+      "description": {
+        "previous": null,
+        "current": "Updated sample description."
+      },
+      "last_edited_at": {
+        "previous": null,
+        "current": "2026-01-15 09:12:32 UTC"
+      },
+      "last_edited_by_id": {
+        "previous": null,
+        "current": 31
+      },
+      "updated_at": {
+        "previous": "2026-01-15 09:12:20 UTC",
+        "current": "2026-01-15 09:12:32 UTC"
+      },
+      "updated_by_id": {
+        "previous": null,
+        "current": 31
+      }
+    },
+    "repository": {
+      "name": "sample-project",
+      "url": "git@gitlab.example.com:example-group/sample-project.git",
+      "description": "Sample project for webhook fixtures.",
+      "homepage": "https://gitlab.example.com/example-group/sample-project"
+    }
+  }

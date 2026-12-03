@@ -8,8 +8,10 @@ namespace Dmstr\Webhook\Tests\Integration\Migration;
 
 use Dmstr\Webhook\Tests\Kernel\TestDatabase;
 use Doctrine\DBAL\Connection;
+use Doctrine\DBAL\Types\Types;
 use PHPUnit\Framework\Attributes\Group;
 use Symfony\Bundle\FrameworkBundle\Test\KernelTestCase;
+use Symfony\Component\Uid\Uuid;
 
 /**
  * All registered migrations on an empty database, in the order Doctrine
@@ -25,13 +27,25 @@ use Symfony\Bundle\FrameworkBundle\Test\KernelTestCase;
  * Every migration of the bundle is recorded as executed on every platform,
  * including `Version20261201180000`, which changes nothing outside MySQL:
  * a skipped migration would stay pending.
+ *
+ * `Version20261203182500` runs on a table with an endpoint: the endpoint
+ * gets the mode `process`, the column is NOT NULL without a default, and
+ * down() removes the column and `webhook_route` again. Each migration run
+ * boots a new kernel: Doctrine Migrations freezes a migration instance
+ * after it ran once.
  */
 #[Group('database')]
 final class MigrationTest extends KernelTestCase
 {
+    private const string MODE_MIGRATION = 'Dmstr\\Webhook\\Migrations\\Version20261203182500';
+    /** The migration before {@see self::MODE_MIGRATION}. */
+    private const string PREVIOUS_MIGRATION = 'Dmstr\\Webhook\\Migrations\\Version20261201180000';
+    private const string SLUG_PREFIX = 'migration-test-';
+
     private const array MIGRATIONS = [
         'Dmstr\\Webhook\\Migrations\\Version20261127220000',
         'Dmstr\\Webhook\\Migrations\\Version20261201180000',
+        'Dmstr\\Webhook\\Migrations\\Version20261203182500',
     ];
 
     public function testMigrationsRunOnAnEmptyDatabaseInBundleOrder(): void
@@ -48,7 +62,7 @@ final class MigrationTest extends KernelTestCase
             self::assertContains($migration, $executed);
         }
         self::assertNotSame([], array_filter($executed, static fn (string $version): bool => str_starts_with($version, 'Dmstr\\ApiConfiguration\\Migrations\\')));
-        self::assertTrue($connection->createSchemaManager()->tablesExist(['dmstr_api_configuration', 'webhook_endpoint', 'webhook_event']));
+        self::assertTrue($connection->createSchemaManager()->tablesExist(['dmstr_api_configuration', 'webhook_endpoint', 'webhook_event', 'webhook_route']));
 
         self::assertSame([
             ['flowable_connection_id', 'dmstr_api_configuration', 'SET NULL'],
@@ -57,6 +71,76 @@ final class MigrationTest extends KernelTestCase
         self::assertSame([
             ['endpoint_id', 'webhook_endpoint', 'CASCADE'],
         ], self::foreignKeys($connection, 'webhook_event'));
+        self::assertSame([
+            ['endpoint_id', 'webhook_endpoint', 'CASCADE'],
+        ], self::foreignKeys($connection, 'webhook_route'));
+    }
+
+    public function testExistingEndpointsGetTheModeProcessAndDownRemovesModeAndRoutes(): void
+    {
+        $connection = TestDatabase::connection(self::bootKernel());
+        TestDatabase::recreateSchema($connection);
+        TestDatabase::run(self::bootKernel(), self::PREVIOUS_MIGRATION);
+
+        $connection = TestDatabase::connection(self::bootKernel());
+        self::assertFalse($connection->createSchemaManager()->introspectTable('webhook_endpoint')->hasColumn('mode'));
+        self::assertFalse($connection->createSchemaManager()->tablesExist(['webhook_route']));
+        $id = self::insertEndpointWithoutMode($connection, self::SLUG_PREFIX.'existing');
+
+        try {
+            TestDatabase::run(self::bootKernel());
+
+            $connection = TestDatabase::connection(self::bootKernel());
+            self::assertContains(self::MODE_MIGRATION, $connection->fetchFirstColumn('SELECT version FROM doctrine_migration_versions'));
+            self::assertSame('process', $connection->fetchOne('SELECT mode FROM webhook_endpoint WHERE id = ?', [$id], ['uuid']));
+            $mode = $connection->createSchemaManager()->introspectTable('webhook_endpoint')->getColumn('mode');
+            self::assertTrue($mode->getNotnull());
+            self::assertNull($mode->getDefault(), 'The migration leaves no default for mode.');
+            self::assertTrue($connection->createSchemaManager()->tablesExist(['webhook_route']));
+
+            TestDatabase::run(self::bootKernel(), self::PREVIOUS_MIGRATION);
+
+            $connection = TestDatabase::connection(self::bootKernel());
+            self::assertNotContains(self::MODE_MIGRATION, $connection->fetchFirstColumn('SELECT version FROM doctrine_migration_versions'));
+            self::assertFalse($connection->createSchemaManager()->introspectTable('webhook_endpoint')->hasColumn('mode'));
+            self::assertFalse($connection->createSchemaManager()->tablesExist(['webhook_route']));
+            self::assertSame(1, (int) $connection->fetchOne('SELECT count(*) FROM webhook_endpoint WHERE id = ?', [$id], ['uuid']));
+        } finally {
+            // Leave the database fully migrated and without the endpoint.
+            TestDatabase::migrate(self::bootKernel());
+            TestDatabase::removeEndpoints(TestDatabase::connection(self::bootKernel()), self::SLUG_PREFIX);
+        }
+    }
+
+    /**
+     * An endpoint row as 0.1.x stored it: the columns of
+     * `Version20261127220000`, no mode. Returns its id (RFC 4122).
+     */
+    private static function insertEndpointWithoutMode(Connection $connection, string $slug): string
+    {
+        $id = Uuid::v4();
+        $now = new \DateTimeImmutable();
+        $connection->insert('webhook_endpoint', [
+            'id' => $id,
+            'slug' => $slug,
+            'source_type' => 'passthrough',
+            'active' => true,
+            'allowed_actor_ids' => [],
+            'actor_rate_limit' => 20,
+            'ip_allowlist' => [],
+            'created_at' => $now,
+            'updated_at' => $now,
+        ], [
+            'id' => 'uuid',
+            'active' => Types::BOOLEAN,
+            'allowed_actor_ids' => Types::JSON,
+            'actor_rate_limit' => Types::INTEGER,
+            'ip_allowlist' => Types::JSON,
+            'created_at' => Types::DATETIMETZ_IMMUTABLE,
+            'updated_at' => Types::DATETIMETZ_IMMUTABLE,
+        ]);
+
+        return $id->toRfc4122();
     }
 
     /**
@@ -73,3 +157,5 @@ final class MigrationTest extends KernelTestCase
         return $keys;
     }
 }
+
+// - revised 2026-12-03 (endpoint mode migration on existing rows, up and down; webhook_route)

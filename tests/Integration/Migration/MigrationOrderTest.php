@@ -18,7 +18,8 @@ use Symfony\Bundle\FrameworkBundle\Test\KernelTestCase;
  * exactly the ones there (applications store the class names, so they
  * never change). The bundle's own migrations run in timestamp order: the
  * MySQL collation of `Version20261201180000` changes the table that
- * `Version20261127220000` creates.
+ * `Version20261127220000` creates, and `Version20261203182500` adds a
+ * column to `webhook_endpoint` and a table that references it.
  *
  * Order: `webhook_endpoint` has foreign keys to `dmstr_api_configuration`
  * of dmstr/api-configuration-bundle, so that table must exist first. The
@@ -37,6 +38,7 @@ final class MigrationOrderTest extends KernelTestCase
     private const array MIGRATIONS = [
         'Dmstr\\Webhook\\Migrations\\Version20261127220000',
         'Dmstr\\Webhook\\Migrations\\Version20261201180000',
+        'Dmstr\\Webhook\\Migrations\\Version20261203182500',
     ];
     private const string API_CONFIGURATION_NAMESPACE = 'Dmstr\\ApiConfiguration\\Migrations\\';
 
@@ -128,3 +130,5 @@ final class MigrationOrderTest extends KernelTestCase
         return $factory;
     }
 }
+
+// - revised 2026-12-03 (third migration: endpoint mode and webhook_route)

@@ -7,11 +7,14 @@ declare(strict_types=1);
 namespace Dmstr\Webhook\Tests\Integration;
 
 use Dmstr\Webhook\Entity\WebhookEndpoint;
+use Dmstr\Webhook\Entity\WebhookRoute;
 use Dmstr\Webhook\Secret\WebhookEndpointSecrets;
 use Dmstr\Webhook\Security\WebhookPermissions;
+use Dmstr\Webhook\Tests\Kernel\FilterAttributesTestAdapter;
 use Dmstr\Webhook\Tests\Kernel\TestKernel;
 use Dmstr\Webhook\Tests\Kernel\TestPermissionVoter;
 use Dmstr\Webhook\Tests\Kernel\TestRoles;
+use Dmstr\Webhook\Validator\DeclaredRouteFilters;
 use Dmstr\Webhook\Validator\EnabledSourceType;
 use Dmstr\Webhook\Validator\IpAllowlist;
 use Dmstr\Webhook\Validator\WebhookSecret;
@@ -35,7 +38,8 @@ use Symfony\Component\Validator\Validator\ValidatorInterface;
  * registered bundle, no route of FrameworkBundle's
  * webhook controller, the log channel, the secret service, and the property
  * validation of an endpoint (secret format, IP allowlist, body cap, source
- * type).
+ * type), the route admin resource and the check of route filters against
+ * the adapter declaration; exactly three permissions of the bundle.
  */
 final class WebhookWiringTest extends KernelTestCase
 {
@@ -45,13 +49,16 @@ final class WebhookWiringTest extends KernelTestCase
     {
         $container = self::getContainer();
 
-        // The test kernel also enables the path and Standard Webhooks
-        // adapters (TestKernel::ADAPTERS), so the intake tests can prove
-        // every verification strategy; the bundle default (passthrough
-        // only) is WebhookBundleConfigurationTest.
+        // The test kernel also enables the GitLab, path and Standard
+        // Webhooks adapters (TestKernel::ADAPTERS), so the intake tests can
+        // prove every verification strategy and run the GitLab fixtures,
+        // and the test-only adapter with
+        // filter attributes for the route rules and the two test-only
+        // adapters of the intake mode tests; the bundle default
+        // (passthrough only) is WebhookBundleConfigurationTest.
         self::assertSame(TestKernel::ADAPTERS, $container->getParameter('dmstr_webhook.adapters'));
-        self::assertSame(['passthrough' => true, 'passthrough_path' => true, 'standard_webhooks' => true], $container->getParameter('dmstr_webhook.adapters'));
-        self::assertSame(['passthrough', 'passthrough_path', 'standard_webhooks'], $container->getParameter('dmstr_webhook.enabled_adapters'));
+        self::assertSame(['gitlab' => true, 'passthrough' => true, 'passthrough_path' => true, 'standard_webhooks' => true, 'test_actorless' => true, 'test_context' => true, 'test_filters' => true], $container->getParameter('dmstr_webhook.adapters'));
+        self::assertSame(['gitlab', 'passthrough', 'passthrough_path', 'standard_webhooks', 'test_actorless', 'test_context', 'test_filters'], $container->getParameter('dmstr_webhook.enabled_adapters'));
         self::assertSame(WebhookBundle::MAX_BODY_CAP, $container->getParameter('dmstr_webhook.body_cap'));
         self::assertSame(60, $container->getParameter('dmstr_webhook.rate_limit'));
     }
@@ -67,6 +74,12 @@ final class WebhookWiringTest extends KernelTestCase
         foreach (WebhookPermissions::ALL as $permission) {
             self::assertContains($permission, $registered);
         }
+        // Exactly these three: the route resource brings no permission of
+        // its own.
+        self::assertSame(
+            ['webhook:endpoint:manage', 'webhook:event:read', 'webhook:route:manage'],
+            array_values(array_filter($registered, static fn (mixed $permission): bool => \is_string($permission) && str_starts_with($permission, 'webhook:'))),
+        );
         self::assertSame(TestRoles::PERMISSIONS, $container->getParameter(TestKernel::PERMISSION_MAP_PARAMETER));
         self::assertTrue($container->has(TestPermissionVoter::class));
     }
@@ -132,17 +145,61 @@ final class WebhookWiringTest extends KernelTestCase
         self::assertContains('/api/admin/webhook_endpoints/{id}.{_format}', $paths);
         self::assertContains('/api/admin/webhook_events.{_format}', $paths);
         self::assertContains('/api/admin/webhook_events/{id}.{_format}', $paths);
+        self::assertContains('/api/admin/webhook_routes.{_format}', $paths);
+        self::assertContains('/api/admin/webhook_routes/{id}.{_format}', $paths);
         foreach ($routes as $name => $route) {
             self::assertNotSame('_webhook_controller', $name);
             self::assertStringNotContainsString('WebhookController', (string) $route->getDefault('_controller'), $name);
         }
 
-        // The event resource is read-only.
+        // The event resource is read-only; the route resource has the
+        // same operations as the endpoint resource.
+        $routeMethods = [];
         foreach ($routes as $name => $route) {
             if (str_starts_with($route->getPath(), '/api/admin/webhook_events')) {
                 self::assertSame(['GET'], $route->getMethods(), $name);
             }
+            if (str_starts_with($route->getPath(), '/api/admin/webhook_routes')) {
+                $routeMethods = [...$routeMethods, ...$route->getMethods()];
+            }
         }
+        sort($routeMethods);
+        self::assertSame(['DELETE', 'GET', 'GET', 'PATCH', 'POST'], $routeMethods);
+    }
+
+    /**
+     * The check of route filters against the adapter declaration is wired
+     * into the container's validator, in its own group, which the API and
+     * the console validate with `Default` ({@see WebhookRoute::VALIDATION_GROUPS}).
+     * Only that group here: `Default` holds `UniqueEntity`, which needs the
+     * database.
+     */
+    public function testRouteFiltersAreValidatedAgainstTheAdapter(): void
+    {
+        $validator = $this->validator();
+        $endpoint = new WebhookEndpoint()->setSlug('rules')->setMode('process')->setSourceType(FilterAttributesTestAdapter::SOURCE);
+        $route = new WebhookRoute()->setEndpoint($endpoint)->setName('rule')->setProcessDefinitionKey('process')
+            ->setFilters(['noteable_type' => 'MergeRequest', 'project_id' => '42', 'labels' => 'bug']);
+
+        self::assertSame(['Default', DeclaredRouteFilters::GROUP], WebhookRoute::VALIDATION_GROUPS);
+
+        $violations = $validator->validate($route, null, [DeclaredRouteFilters::GROUP]);
+        self::assertSame(['filters[project_id]', 'filters[labels]'], self::paths($violations));
+        self::assertSame([DeclaredRouteFilters::WRONG_KIND_ERROR, DeclaredRouteFilters::UNDECLARED_ERROR], self::codes($violations));
+        self::assertStringContainsString('declared: confidential, noteable_type, project_id', (string) $violations[1]->getMessage());
+
+        $route->setFilters(['noteable_type' => 'Issue', 'project_id' => 42, 'confidential' => false]);
+        self::assertSame([], self::codes($validator->validate($route, null, [DeclaredRouteFilters::GROUP])));
+
+        $endpoint->setSourceType('passthrough');
+        $violations = $validator->validate($route, null, [DeclaredRouteFilters::GROUP]);
+        self::assertSame(['filters[noteable_type]', 'filters[project_id]', 'filters[confidential]'], self::paths($violations));
+        self::assertStringContainsString('declared: none', (string) $violations[0]->getMessage());
+
+        $endpoint->setSourceType('not_enabled');
+        $violations = $validator->validate($route, null, [DeclaredRouteFilters::GROUP]);
+        self::assertSame(['filters'], self::paths($violations));
+        self::assertSame([DeclaredRouteFilters::UNKNOWN_SOURCE_ERROR], self::codes($violations));
     }
 
     /**
@@ -262,7 +319,7 @@ final class WebhookWiringTest extends KernelTestCase
         $validator = $this->validator();
 
         self::assertSame([], self::codes($validator->validateProperty(new WebhookEndpoint()->setSourceType('passthrough'), 'sourceType')));
-        self::assertSame([EnabledSourceType::NOT_ENABLED_ERROR], self::codes($validator->validateProperty(new WebhookEndpoint()->setSourceType('gitlab'), 'sourceType')));
+        self::assertSame([EnabledSourceType::NOT_ENABLED_ERROR], self::codes($validator->validateProperty(new WebhookEndpoint()->setSourceType('not_enabled'), 'sourceType')));
     }
 
     private function validator(): ValidatorInterface
@@ -301,3 +358,7 @@ final class WebhookWiringTest extends KernelTestCase
 }
 
 // - revised 2026-12-01 (resources discovered through the registered bundle)
+// - revised 2026-12-03 (route resource, route filter validation, exactly three permissions)
+// - revised 2026-12-03 (test-only adapters test_context and test_actorless)
+// - revised 2026-12-03 (GitLab adapter enabled in the test kernel)
+// - revised 2026-12-03 (a source that is never enabled for the disabled-adapter case, gitlab is a shipped adapter now)

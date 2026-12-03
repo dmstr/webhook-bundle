@@ -6,6 +6,7 @@ declare(strict_types=1);
 
 namespace Dmstr\Webhook\Tests\Unit\DependencyInjection;
 
+use Dmstr\Webhook\Adapter\GitlabParser;
 use Dmstr\Webhook\Adapter\PassthroughParser;
 use Dmstr\Webhook\Adapter\PassthroughPathParser;
 use Dmstr\Webhook\Adapter\StandardWebhooksParser;
@@ -28,6 +29,7 @@ use Symfony\Component\DependencyInjection\ContainerBuilder;
 final class AdapterRegistrationTest extends TestCase
 {
     private const array ADAPTERS = [
+        'gitlab' => GitlabParser::class,
         'passthrough' => PassthroughParser::class,
         'passthrough_path' => PassthroughPathParser::class,
         'standard_webhooks' => StandardWebhooksParser::class,
@@ -39,7 +41,10 @@ final class AdapterRegistrationTest extends TestCase
     public static function configurations(): iterable
     {
         yield 'defaults' => [[], ['passthrough']];
-        yield 'all enabled' => [['passthrough_path' => true, 'standard_webhooks' => true], ['passthrough', 'passthrough_path', 'standard_webhooks']];
+        yield 'all enabled' => [['gitlab' => true, 'passthrough_path' => true, 'standard_webhooks' => true], ['gitlab', 'passthrough', 'passthrough_path', 'standard_webhooks']];
+        yield 'gitlab enabled' => [['gitlab' => true], ['gitlab', 'passthrough']];
+        yield 'gitlab switched off' => [['gitlab' => false, 'standard_webhooks' => true], ['passthrough', 'standard_webhooks']];
+        yield 'only gitlab' => [['gitlab' => true, 'passthrough' => false], ['gitlab']];
         yield 'passthrough switched off' => [['passthrough' => false, 'standard_webhooks' => true], ['standard_webhooks']];
     }
 
@@ -87,3 +92,5 @@ final class AdapterRegistrationTest extends TestCase
         return $container;
     }
 }
+
+// - revised 2026-12-03 (GitLab adapter: registered only when enabled)

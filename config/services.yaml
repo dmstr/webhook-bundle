@@ -26,12 +26,16 @@ services:
             - '../src/Entity/'
             # Attributes, constants and static helpers.
             - '../src/Adapter/AsWebhookAdapter.php'
+            - '../src/Adapter/MarkdownMention.php'
             - '../src/OpenApi/'
             - '../src/Secret/WebhookSecretFormat.php'
             - '../src/Validator/IpAllowlistEntry.php'
             - '../src/Validator/IpAllowlist.php'
             - '../src/Validator/WebhookSecret.php'
             - '../src/Validator/EnabledSourceType.php'
+            - '../src/Validator/DeclaredRouteFilters.php'
+            # Source-neutral value objects and enums of the adapter contract.
+            - '../src/Model/'
             # Value objects and enums of the intake.
             - '../src/Adapter/VerificationStrategy.php'
             - '../src/Adapter/WebhookRemoteEvent.php'
@@ -47,7 +51,9 @@ services:
         class: Symfony\Component\RateLimiter\Storage\CacheStorage
         arguments: ['@cache.rate_limiter']
 
-    Dmstr\Webhook\Intake\EndpointRateLimiter:
+    # Shared sliding-window mechanism of the intake limiters (autowired into
+    # EndpointRateLimiter).
+    Dmstr\Webhook\Intake\SlidingWindowLimiter:
         arguments:
             $storage: '@dmstr_webhook.rate_limiter_storage'
             $lockFactory: '@?lock.factory'
@@ -71,3 +77,7 @@ services:
             - { name: za7_core.permission, permission: !php/const Dmstr\Webhook\Security\WebhookPermissions::EVENT_READ }
 # - revised 2026-11-27 (intake: value object excludes, rate limiter storage)
 # - revised 2026-11-30 (clock of the Standard Webhooks parser)
+# - revised 2026-12-03 (rate limiter: shared SlidingWindowLimiter service)
+# - revised 2026-12-03 (adapter contract: src/Model/ excluded from discovery)
+# - revised 2026-12-03 (route filters constraint excluded from discovery)
+# - revised 2026-12-03 (GitLab adapter: mention helper excluded from discovery)

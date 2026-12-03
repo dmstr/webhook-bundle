@@ -1,0 +1,74 @@
+# file generated with AI assistance: Claude Code - 2026-12-03 21:56:40 UTC
+# GitLab 15.11 delivery, anonymised: Push Hook, derived
+origin: 'derived from tag-push-create (Push Hook: branch push, a hook kind the adapter skips)'
+headers:
+  Content-Type: 'application/json'
+  User-Agent: 'GitLab/15.11.13'
+  X-Gitlab-Event: 'Push Hook'
+  X-Gitlab-Instance: 'https://gitlab.example.com'
+  X-Gitlab-Token: 'fixture-token-gitlab-7Qm2Xv9Lr4Tn8Kp3Wd6Hs1'
+  X-Gitlab-Event-UUID: '0d112a34-b529-50d5-97d7-9597029aeb79'
+body: |
+  {
+    "object_kind": "push",
+    "event_name": "push",
+    "before": "9e1b4d7a0c3f6e9b2d5a8c1f4e7b0d3a6c9f2e58",
+    "after": "3f2a9c1e7b4d8a6f0e5c2b9d1a7f4e8c6b3d0a92",
+    "ref": "refs/heads/main",
+    "checkout_sha": "3f2a9c1e7b4d8a6f0e5c2b9d1a7f4e8c6b3d0a92",
+    "message": null,
+    "user_id": 31,
+    "user_name": "Ann Example",
+    "user_username": "ann.example",
+    "user_email": "",
+    "user_avatar": "https://gitlab.example.com/uploads/-/system/user/avatar/31/avatar.png",
+    "project_id": 101,
+    "project": {
+      "id": 101,
+      "name": "sample-project",
+      "description": "Sample project for webhook fixtures.",
+      "web_url": "https://gitlab.example.com/example-group/sample-project",
+      "avatar_url": null,
+      "git_ssh_url": "git@gitlab.example.com:example-group/sample-project.git",
+      "git_http_url": "https://gitlab.example.com/example-group/sample-project.git",
+      "namespace": "example-group",
+      "visibility_level": 0,
+      "path_with_namespace": "example-group/sample-project",
+      "default_branch": "main",
+      "ci_config_path": null,
+      "homepage": "https://gitlab.example.com/example-group/sample-project",
+      "url": "git@gitlab.example.com:example-group/sample-project.git",
+      "ssh_url": "git@gitlab.example.com:example-group/sample-project.git",
+      "http_url": "https://gitlab.example.com/example-group/sample-project.git"
+    },
+    "commits": [
+      {
+        "id": "3f2a9c1e7b4d8a6f0e5c2b9d1a7f4e8c6b3d0a92",
+        "message": "feat: add a sample feature\n",
+        "title": "feat: add a sample feature",
+        "timestamp": "2026-01-14T16:20:00+00:00",
+        "url": "https://gitlab.example.com/example-group/sample-project/-/commit/3f2a9c1e7b4d8a6f0e5c2b9d1a7f4e8c6b3d0a92",
+        "author": {
+          "name": "Ann Example",
+          "email": "ann.example@example.com"
+        },
+        "added": [
+          "src/SampleFeature.php",
+          "tests/SampleFeatureTest.php"
+        ],
+        "modified": [],
+        "removed": []
+      }
+    ],
+    "total_commits_count": 1,
+    "push_options": {},
+    "repository": {
+      "name": "sample-project",
+      "url": "git@gitlab.example.com:example-group/sample-project.git",
+      "description": "Sample project for webhook fixtures.",
+      "homepage": "https://gitlab.example.com/example-group/sample-project",
+      "git_http_url": "https://gitlab.example.com/example-group/sample-project.git",
+      "git_ssh_url": "git@gitlab.example.com:example-group/sample-project.git",
+      "visibility_level": 0
+    }
+  }

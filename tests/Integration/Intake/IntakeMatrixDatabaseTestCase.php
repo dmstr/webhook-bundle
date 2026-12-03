@@ -1,0 +1,211 @@
+<?php
+
+// file generated with AI assistance: Claude Code - 2026-12-03 20:20:45 UTC
+
+declare(strict_types=1);
+
+namespace Dmstr\Webhook\Tests\Integration\Intake;
+
+use ApiPlatform\Symfony\Bundle\Test\ApiTestCase;
+use ApiPlatform\Symfony\Bundle\Test\Client;
+use Dmstr\Webhook\Model\EndpointMode;
+use Dmstr\Webhook\Tests\Kernel\TestDatabase;
+use Dmstr\Webhook\Tests\Support\IntakeCase;
+use Dmstr\Webhook\Tests\Support\IntakeHarness;
+use Dmstr\Webhook\Tests\Support\RecordingDeliveryHandler;
+use Doctrine\DBAL\Connection;
+use Symfony\Component\HttpFoundation\Response;
+
+/**
+ * Base of the intake matrix tests against the database (CI only; a
+ * subclass carries `#[Group('database')]`): {@see self::check()} runs one
+ * {@see IntakeCase} in one mode through the real kernel. The endpoint and
+ * its routes are created through the admin API, the request goes to
+ * `POST /webhook/{slug}[/{secret}]` (the test client terminates the kernel,
+ * so the hand-off runs), and the event row is read with plain DBAL; the
+ * hand-over is read from the test kernel's {@see RecordingDeliveryHandler}.
+ *
+ * A source with fixtures extends this class with its own data provider
+ * and calls {@see self::check()} per row and mode; its adapter must be
+ * enabled in {@see \Dmstr\Webhook\Tests\Kernel\TestKernel::ADAPTERS}.
+ *
+ * Endpoints carry the slug prefix {@see self::PREFIX}; their events and
+ * routes go with them (ON DELETE CASCADE, {@see TestDatabase::removeEndpoints()}).
+ * Every query binds ids with the `uuid` type or joins on them, portable
+ * between PostgreSQL and MySQL.
+ */
+abstract class IntakeMatrixDatabaseTestCase extends ApiTestCase
+{
+    protected static ?bool $alwaysBootKernel = true;
+
+    protected const string PREFIX = 'test-webhook-matrix-';
+    protected const string ENDPOINTS = '/api/admin/webhook_endpoints';
+    protected const string ROUTES = '/api/admin/webhook_routes';
+
+    protected Client $client;
+
+    protected function setUp(): void
+    {
+        self::cleanUp();
+        RecordingDeliveryHandler::reset();
+        $this->client = static::createClient();
+    }
+
+    protected function tearDown(): void
+    {
+        RecordingDeliveryHandler::reset();
+        self::cleanUp();
+        parent::tearDown();
+    }
+
+    /**
+     * Runs the case in the mode on a fresh endpoint and asserts the HTTP
+     * status, the one event row (status, reason, route, raw payload) or
+     * none, the hand-over exactly once with the payload unchanged or none;
+     * then the same request again, which must be a duplicate.
+     */
+    protected function check(IntakeCase $case, EndpointMode $mode, string $label = ''): void
+    {
+        $label = '' === $label ? $mode->value : $label.' ['.$mode->value.']';
+        $expected = $case->expectation($mode);
+        [$slug, $routes] = $this->endpointFor($case, $mode);
+
+        $response = $this->deliver($slug, $case->headers, $case->body, $case->pathSecret);
+
+        self::assertSame($expected->httpStatus, $response->getStatusCode(), $label.': '.$response->getContent());
+        $rows = $this->eventRows($slug);
+        $delivered = RecordingDeliveryHandler::deliveriesOf($slug);
+        if (null === $expected->status) {
+            self::assertSame([], $rows, $label.': no event row');
+            self::assertSame([], $delivered, $label.': nothing handed over');
+
+            return;
+        }
+
+        self::assertCount(1, $rows, $label.': one event row');
+        $row = $rows[0];
+        self::assertSame($expected->status, $row['status'], $label.': status');
+        self::assertSame($expected->reason, $row['reason'], $label.': reason');
+        self::assertSame(null === $expected->route ? null : ($routes[$expected->route] ?? 'unknown route '.$expected->route), $row['route'], $label.': route');
+        self::assertSame($case->body, $row['payload'], $label.': raw payload');
+
+        if ($expected->handedOver) {
+            self::assertCount(1, $delivered, $label.': handed over once');
+            self::assertSame(TestDatabase::uuid($this->dbal(), $row['id']), $delivered[0]->eventId->toRfc4122(), $label);
+            self::assertSame(IntakeHarness::decoded($case->body), $delivered[0]->event->getPayload(), $label.': payload unchanged');
+        } else {
+            self::assertSame([], $delivered, $label.': nothing handed over');
+        }
+
+        $again = $this->deliver($slug, $case->headers, $case->body, $case->pathSecret);
+        self::assertSame(202, $again->getStatusCode(), $label.': duplicate');
+        self::assertSame([$row], $this->eventRows($slug), $label.': duplicate, row unchanged');
+        self::assertCount($expected->handedOver ? 1 : 0, RecordingDeliveryHandler::deliveriesOf($slug), $label.': duplicate, no second hand-over');
+    }
+
+    /**
+     * The endpoint and routes of a case, created through the admin API; its
+     * slug and the route ids by name.
+     *
+     * @return array{string, array<string, string>}
+     */
+    protected function endpointFor(IntakeCase $case, EndpointMode $mode): array
+    {
+        $slug = static::PREFIX.$mode->value.'-'.bin2hex(random_bytes(4));
+        $response = $this->api('POST', self::ENDPOINTS, [
+            'slug' => $slug,
+            'sourceType' => $case->sourceType(),
+            'mode' => $mode->value,
+            'secret' => $case->secret(),
+        ] + $case->endpointFields());
+        self::assertSame(201, $response->getStatusCode(), (string) $response->getContent());
+        $endpoint = json_decode((string) $response->getContent(), true, 512, \JSON_THROW_ON_ERROR);
+
+        $routes = [];
+        foreach ($case->routes() as $route) {
+            $created = $this->api('POST', self::ROUTES, [
+                'endpoint' => $endpoint['@id'],
+                'name' => $route['name'],
+                'eventType' => $route['eventType'],
+                'filters' => (object) $route['filters'],
+                'processDefinitionKey' => 'process-'.$route['name'],
+                'priority' => $route['priority'],
+                'active' => $route['active'],
+            ]);
+            self::assertSame(201, $created->getStatusCode(), (string) $created->getContent());
+            $routes[$route['name']] = (string) json_decode((string) $created->getContent(), true, 512, \JSON_THROW_ON_ERROR)['id'];
+        }
+
+        return [$slug, $routes];
+    }
+
+    /**
+     * An admin API request as `test-admin` (ROLE_ADMIN); PATCH as merge patch.
+     *
+     * @param array<string, mixed> $json
+     */
+    protected function api(string $method, string $uri, array $json): Response
+    {
+        $this->client->getKernelBrowser()->request($method, $uri, server: [
+            'HTTP_ACCEPT' => 'application/ld+json',
+            'CONTENT_TYPE' => 'PATCH' === $method ? 'application/merge-patch+json' : 'application/ld+json',
+        ], content: json_encode($json, \JSON_THROW_ON_ERROR));
+
+        return $this->client->getKernelBrowser()->getResponse();
+    }
+
+    /**
+     * One delivery `POST /webhook/{slug}[/{secret}]` from 127.0.0.1.
+     *
+     * @param array<string, string> $headers
+     */
+    protected function deliver(string $slug, array $headers, string $body, ?string $pathSecret = null): Response
+    {
+        $server = ['REMOTE_ADDR' => '127.0.0.1'];
+        foreach ($headers as $name => $value) {
+            $key = strtoupper(str_replace('-', '_', $name));
+            $server[\in_array($key, ['CONTENT_TYPE', 'CONTENT_LENGTH'], true) ? $key : 'HTTP_'.$key] = $value;
+        }
+        $this->client->getKernelBrowser()->request('POST', '/webhook/'.$slug.(null !== $pathSecret ? '/'.$pathSecret : ''), server: $server, content: $body);
+
+        return $this->client->getKernelBrowser()->getResponse();
+    }
+
+    /**
+     * The event rows of the endpoint, oldest first (ids are UUID v7, ordered
+     * by their bytes on both platforms: native UUID on PostgreSQL,
+     * BINARY(16) on MySQL): id (as fetched), status, reason, route, payload.
+     *
+     * @return list<array<string, mixed>>
+     */
+    protected function eventRows(string $slug): array
+    {
+        /** @var list<array<string, mixed>> $rows */
+        $rows = $this->dbal()->fetchAllAssociative(
+            'SELECT e.id, e.status, e.reason, e.route, e.payload FROM webhook_event e JOIN webhook_endpoint p ON p.id = e.endpoint_id WHERE p.slug = ? ORDER BY e.id',
+            [$slug],
+        );
+
+        return $rows;
+    }
+
+    protected function dbal(): Connection
+    {
+        /** @var Connection $connection */
+        $connection = $this->client->getContainer()->get('doctrine.dbal.default_connection');
+
+        return $connection;
+    }
+
+    private static function cleanUp(): void
+    {
+        TestDatabase::migrate(static::$kernel ?? static::bootKernel());
+        if (null === static::$kernel) {
+            static::bootKernel();
+        }
+        /** @var Connection $database */
+        $database = static::getContainer()->get('doctrine.dbal.default_connection');
+        TestDatabase::removeEndpoints($database, static::PREFIX);
+        static::ensureKernelShutdown();
+    }
+}

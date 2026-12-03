@@ -2,15 +2,19 @@
 
 # dmstr/webhook-bundle
 
-Symfony bundle for incoming webhooks. Each source gets an endpoint under its own URL `/webhook/{slug}` with an encrypted, write-only secret, an optional sender IP allowlist and its own limits. The intake verifies a delivery, stores it exactly once per endpoint and dedupe key, and answers immediately; processing happens later, behind a hand-off seam that runs after the response. Endpoints and the accepted deliveries (events) are managed through an audited admin API for API Platform and through console twins. Events carry CloudEvents-aligned fields, and source adapters implement `Dmstr\Webhook\Adapter\WebhookAdapterInterface`, an extension of the `RequestParserInterface` of `symfony/webhook`.
+Symfony bundle for incoming webhooks. Each source gets an endpoint under its own URL `/webhook/{slug}` with an encrypted, write-only secret, an optional sender IP allowlist and its own limits. The intake verifies a delivery, stores each event exactly once per endpoint and dedupe key, and answers immediately. What happens to a stored event depends on the endpoint's mode: in the mode `process` the bundle filters it, applies a rate limit per actor and routes it to a process; in the mode `handler` it hands it to the application's delivery handlers after the response. Endpoints, routes and the accepted deliveries (events) are managed through an audited admin API for API Platform and through console twins. Events carry CloudEvents-aligned fields, and source adapters implement `Dmstr\Webhook\Adapter\WebhookAdapterInterface`, an extension of the `RequestParserInterface` of `symfony/webhook`.
 
 - [Requirements](#requirements)
 - [Installation and wiring](#installation-and-wiring)
 - [Configuration reference](#configuration-reference)
 - [Endpoints](#endpoints)
+- [Endpoint modes](#endpoint-modes)
 - [Secrets](#secrets)
 - [Intake](#intake)
-- [Hand-off](#hand-off)
+- [Filters and reasons](#filters-and-reasons)
+- [Rate limit per actor](#rate-limit-per-actor)
+- [Routes](#routes)
+- [Delivery handlers](#delivery-handlers)
 - [Adapters](#adapters)
 - [Events](#events)
 - [Audit and logging](#audit-and-logging)
@@ -18,6 +22,7 @@ Symfony bundle for incoming webhooks. Each source gets an endpoint under its own
 - [Trusted proxies](#trusted-proxies)
 - [Console commands](#console-commands)
 - [Writing an own adapter](#writing-an-own-adapter)
+- [Upgrade from 0.1.x](#upgrade-from-01x)
 - [Not built yet](#not-built-yet)
 - [Tests](#tests)
 
@@ -26,17 +31,17 @@ Symfony bundle for incoming webhooks. Each source gets an endpoint under its own
 - PHP 8.5, Symfony 7.4, API Platform 4.4, Doctrine ORM 3 with DBAL 3.8 or later
 - PostgreSQL (tested with 16) or MySQL 8 (tested with 8.0, `utf8mb4`); the migrations use the portable Schema API, see [Database platforms](#database-platforms)
 - `symfony/webhook` and `symfony/remote-event` 7.4 (only their parser and event contracts; the webhook controller and the consumers of their FrameworkBundle integration are not used, see [FrameworkBundle integration](#frameworkbundle-integration))
-- `symfony/rate-limiter` (sliding window per endpoint) with the cache pool `cache.rate_limiter` of FrameworkBundle (`symfony/cache`, which FrameworkBundle installs); `symfony/lock` (recommended) keeps concurrent deliveries of one endpoint from overshooting the limit
+- `symfony/rate-limiter` (sliding windows per endpoint and per endpoint and actor) with the cache pool `cache.rate_limiter` of FrameworkBundle (`symfony/cache`, which FrameworkBundle installs); `symfony/lock` (recommended) keeps concurrent deliveries of one endpoint from overshooting the limits
 - `psr/clock`; with `symfony/clock` (optional) FrameworkBundle registers the service `clock`, which the Standard Webhooks adapter then uses for its replay window (system time without it)
 - `symfony/console` for the console commands
 - `monolog/monolog` 3 with `symfony/monolog-bundle` (recommended) for the log channel `webhook` and the secret redaction processor
 - `dmstr/api-platform-utils-bundle` for the encryption of the secret (`Dmstr\ApiPlatformUtils\Service\CredentialEncryption`, key `CREDENTIALS_ENCRYPTION_KEY`)
 - `dmstr/api-configuration-bundle` for the connections an endpoint references (`flowableConnection`, `replyConnection`)
-- `gedmo/doctrine-extensions` (the endpoint is `Loggable`); changes are audited when the application registers a loggable listener, for example through `dmstr/doctrine-audit-log-bundle`
+- `gedmo/doctrine-extensions` (endpoints and routes are `Loggable`); changes are audited when the application registers a loggable listener, for example through `dmstr/doctrine-audit-log-bundle`
 - `symfony/security-bundle` for the firewall of the intake and the `is_granted()` checks of the admin API
 - a permission voter that decides the permission strings of the bundle (see [Permissions](#permissions))
 
-The bundle requires neither a process engine nor a specific platform bundle; a reference to a process engine is only a connection record.
+The bundle requires neither a process engine nor a specific platform bundle; a reference to a process engine is only a connection record, and a route names its process by a definition key.
 
 ## Installation and wiring
 
@@ -79,7 +84,9 @@ Two columns of `webhook_event` differ between the platforms, so both hold the sa
 
 The migration `Dmstr\Webhook\Migrations\Version20261201180000` sets the collation on MySQL (on MariaDB and MySQL before 8.0, which lack `utf8mb4_0900_bin`, it is `utf8mb4_bin`, which ignores trailing spaces) and changes nothing on other platforms; it is recorded as executed everywhere. The listener `Dmstr\Webhook\Doctrine\DedupeKeyCollationListener` adds the same collation to the schema the ORM generates, so `doctrine:schema:validate` and `doctrine:migrations:diff` report no difference for the bundle's tables.
 
-### Routes
+The migration `Dmstr\Webhook\Migrations\Version20261203182500` adds the column `webhook_endpoint.mode` (every existing endpoint gets `process`, see [Upgrade from 0.1.x](#upgrade-from-01x)) and creates the table `webhook_route`.
+
+### Intake route
 
 Import the routes of the bundle, which define the intake `POST /webhook/{slug}/{secret}` (route name `dmstr_webhook_intake`, `secret` optional):
 
@@ -102,7 +109,7 @@ framework:
         enabled: false
 ```
 
-The admin resources come with the API Platform routes of the application (`/api/admin/webhook_endpoints` and `/api/admin/webhook_events` when API Platform is mounted at `/api`).
+The admin resources come with the API Platform routes of the application (`/api/admin/webhook_endpoints`, `/api/admin/webhook_routes` and `/api/admin/webhook_events` when API Platform is mounted at `/api`).
 
 ### Firewall and access control
 
@@ -131,10 +138,10 @@ The admin API checks permissions; the intake needs none. The bundle announces th
 | Permission | Grants |
 | --- | --- |
 | `webhook:endpoint:manage` | `/api/admin/webhook_endpoints`: list, read, create, update, delete |
-| `webhook:route:manage` | the admin API of routes (reserved, see [Not built yet](#not-built-yet)) |
+| `webhook:route:manage` | `/api/admin/webhook_routes`: list, read, create, update, delete |
 | `webhook:event:read` | `/api/admin/webhook_events`: list and read |
 
-The host application decides who holds them, typically with a permission voter that maps each permission string to roles. Without a voter that knows these strings, `is_granted()` denies them for everyone. Grant them to administrators only: an endpoint holds a secret and decides which deliveries reach later processing.
+The host application decides who holds them, typically with a permission voter that maps each permission string to roles. Without a voter that knows these strings, `is_granted()` denies them for everyone. Grant them to administrators only: an endpoint holds a secret and decides which deliveries reach later processing, and a route decides which process an event starts.
 
 ### Encryption key
 
@@ -146,6 +153,7 @@ The secret is encrypted at rest with `CREDENTIALS_ENCRYPTION_KEY`, the key of `d
 # config/packages/dmstr_webhook.yaml
 dmstr_webhook:
     adapters:
+        gitlab: false            # off by default
         passthrough: true        # on by default
         passthrough_path: false  # off by default
         standard_webhooks: false # off by default
@@ -159,7 +167,7 @@ dmstr_webhook:
 | `body_cap` | int, 1 to 1048576 | `1048576` (1 MiB) | Request body cap for endpoints without their own `bodyCap`. 1 MiB is also the hard upper bound, because the reverse proxy caps every webhook body at 1 MiB (see [Log redaction](#log-redaction)). |
 | `rate_limit` | int, at least 1 | `60` | Deliveries per minute (sliding window) for endpoints without their own `rateLimit`. |
 
-The values are also published as container parameters: `dmstr_webhook.adapters` (the full map), `dmstr_webhook.enabled_adapters` (list of enabled source names), `dmstr_webhook.body_cap` and `dmstr_webhook.rate_limit`.
+The values are also published as container parameters: `dmstr_webhook.adapters` (the full map), `dmstr_webhook.enabled_adapters` (list of enabled source names), `dmstr_webhook.body_cap` and `dmstr_webhook.rate_limit`. The rate limit per actor has no bundle default to configure; it is the endpoint field `actorRateLimit` (default 20).
 
 ## Endpoints
 
@@ -170,13 +178,14 @@ The values are also published as container parameters: `dmstr_webhook.adapters` 
 | `id` | UUID | generated | read-only |
 | `slug` | string | required | URL segment `/webhook/<slug>`: lowercase letters, digits and single dashes, at most 100 characters, unique |
 | `sourceType` | string | `passthrough` | the adapter that verifies and parses deliveries; must be an enabled source |
+| `mode` | `process` or `handler` | none, required on create | what happens to a stored event, see [Endpoint modes](#endpoint-modes); `null` or another value is rejected with 422 |
 | `secret` | string | required on create | write-only, always read as `********`, see [Secrets](#secrets) |
 | `secretChangedAt` | datetime | set with the secret | read-only; when the secret was last set or rotated |
 | `active` | bool | `true` | an inactive endpoint answers 404 like an unknown one |
-| `actorId` | string or null | null | the endpoint's own actor id in the source (e.g. the user id of a bot account), so later processing does not answer its own events |
-| `actorHandle` | string or null | null | the endpoint's own handle in the source (e.g. the username a mention addresses) |
-| `allowedActorIds` | list of strings | `[]` | actor ids in the source that may trigger processing; stored now, applied by a later stage |
-| `actorRateLimit` | int, 1 to 10000 | `20` | runs per actor and hour; stored now, applied by a later stage |
+| `actorId` | string or null | null | the endpoint's own actor id in the source (e.g. the user id of a bot account); events of this actor are ignored in both modes (`own_actor`), so the endpoint does not answer its own events |
+| `actorHandle` | string or null | null | the endpoint's own handle in the source (e.g. the username a mention addresses); passed to the adapter, which decides whether an event mentions the endpoint |
+| `allowedActorIds` | list of strings | `[]` | actor ids in the source that may trigger processing, applied in the mode `process`; an empty list allows nobody, see [Filters and reasons](#filters-and-reasons) |
+| `actorRateLimit` | int, 1 to 10000 | `20` | events per actor and hour, applied in the mode `process`, see [Rate limit per actor](#rate-limit-per-actor) |
 | `ipAllowlist` | list of strings | `[]` | sender addresses and CIDR ranges, IPv4 or IPv6 (`192.0.2.10`, `192.0.2.0/24`, `2001:db8::/32`); a non-empty list rejects other senders with 403, an empty list filters nothing |
 | `flowableConnection` | IRI or null | null | the connection (`dmstr/api-configuration-bundle`) later processing runs on |
 | `replyConnection` | IRI or null | null | the connection answers are posted with |
@@ -191,10 +200,32 @@ Example:
 curl --request POST "https://app.example.com/api/admin/webhook_endpoints" \
     --header "Authorization: Bearer ${TOKEN}" \
     --header "Content-Type: application/ld+json" \
-    --data '{"slug": "ci-builds", "sourceType": "passthrough", "secret": "'"${WEBHOOK_SECRET}"'", "ipAllowlist": ["192.0.2.0/24"]}'
+    --data '{"slug": "ci-builds", "sourceType": "passthrough", "mode": "handler", "secret": "'"${WEBHOOK_SECRET}"'", "ipAllowlist": ["192.0.2.0/24"]}'
 ```
 
-Deleting an endpoint deletes its events (`ON DELETE CASCADE`).
+Deleting an endpoint deletes its routes and its events (`ON DELETE CASCADE`).
+
+## Endpoint modes
+
+Every endpoint has a mode, `process` or `handler` (`Dmstr\Webhook\Model\EndpointMode`). The mode is mandatory: there is no default, and creating an endpoint without it fails with 422 in the admin API and in `webhook:endpoint:create`. Change it with `PATCH /api/admin/webhook_endpoints/{id}` and the body `{"mode": "handler"}` (`application/merge-patch+json`) or with `webhook:endpoint:update <endpoint> --mode=handler`; the change is audited like every endpoint field and applies to the next delivery.
+
+Both modes share the checks of the [intake](#intake) (404, 403, 413, 429, 401) and answer every verified delivery with the same `202`. After the verification, each event the adapter returns goes through these steps:
+
+**Mode `process`**: the bundle decides.
+
+1. The [filters](#filters-and-reasons) run in their fixed order. If one applies, the event is inserted directly as `ignored` with its reason (one write), and nothing else happens.
+2. Otherwise the event is inserted as `received`. A duplicate (same endpoint and dedupe key) writes nothing and stops here.
+3. The [rate limit per actor](#rate-limit-per-actor) counts the event. Over the budget, the event becomes `ignored` with `actor_rate_limited`.
+4. The [routes](#routes) of the endpoint are matched. The first matching route makes the event `routed` with the route's id in `route`; without a match it becomes `ignored` with `no_route`.
+5. Steps 3 and 4 end in one conditional update, so an event is written at most twice. Nothing of this mode reaches a delivery handler.
+
+**Mode `handler`**: the application decides.
+
+1. Only the filter on the endpoint's own identity runs: an event whose actor id equals the endpoint's `actorId` is inserted as `ignored` with `own_actor` (one write) and is not handed over.
+2. Otherwise the event is inserted as `received` (one write). A duplicate writes nothing and is not handed over again.
+3. After the response, the new event goes to every [delivery handler](#delivery-handlers) of the application, once, with the payload unchanged. The handlers set its terminal status (`handled`, `ignored` or `failed`). No other filter, no rate limit per actor and no routing apply; routes of such an endpoint are stored but never consulted.
+
+Which mode fits: the mode `process` needs an adapter that reports who caused an event (an actor), because the allowlist allows no event without one (see [Filters and reasons](#filters-and-reasons)). A source whose adapter reports no actor, which includes the shipped adapters `passthrough`, `passthrough_path` and `standard_webhooks`, is in practice only usable in the mode `handler`; the shipped [GitLab adapter](#gitlab) reports an actor and works in both modes.
 
 ## Secrets
 
@@ -232,48 +263,156 @@ Step 5 also rejects a `secret` path segment on an endpoint whose adapter does no
 
 Every rejection answers its status code with the JSON body `{"status":"rejected","reason":"<reason>"}`, where `<reason>` is `unknown_endpoint` (404), `ip_not_allowed` (403), `body_too_large` (413), `rate_limited` (429) or `verification_failed` (401).
 
-A verified delivery is stored once per (endpoint, dedupe key) and answered `202 Accepted` with `{"status":"accepted"}`. A duplicate gets the same answer and stores nothing; this also holds for two identical deliveries arriving at the same time (unique index on `endpoint_id` and `dedupe_key`; a unique violation counts as a duplicate). An adapter that returns no event (null) gets the same answer too, so the response never tells a sender anything about earlier deliveries. The request path does nothing beyond the lookup, the verification and one database insert per event; the new events are passed to the [hand-off](#hand-off) after the response.
+A verified delivery is answered `202 Accepted` with `{"status":"accepted"}`, whatever happens to its events: stored, duplicate, ignored by a filter or routed. Each event is stored once per (endpoint, dedupe key); a duplicate gets the same answer and stores nothing. This also holds for two identical deliveries arriving at the same time (unique index on `endpoint_id` and `dedupe_key`; a unique violation counts as a duplicate). An adapter that returns no event (null) gets the same answer too, so the response never tells a sender anything about earlier deliveries or about the filters. What happens to each event after the verification depends on the [endpoint mode](#endpoint-modes); the request path does the lookup, the verification, the filters, the rate limit per actor and the routing, with at most two writes per event (see [Events](#events)) and no other I/O. New events of an endpoint in the mode `handler` are passed to the [delivery handlers](#delivery-handlers) after the response.
 
-**Rate limit before verification.** The limit is consumed after the IP allowlist and the body cap but before the verification, so a party that knows the slug and passes the IP allowlist can use up the budget with unverified requests and delay genuine deliveries with 429 (some senders, GitLab for example, disable a hook after repeated 4xx answers). This is a decided trade-off of the fixed check order. The mitigation is the IP allowlist, because the requests it rejects never reach the limiter: set it wherever the source publishes its sender addresses.
+**Rate limit before verification.** The endpoint's limit is consumed after the IP allowlist and the body cap but before the verification, so a party that knows the slug and passes the IP allowlist can use up the budget with unverified requests and delay genuine deliveries with 429 (some senders disable a hook after repeated 4xx answers). This is a decided trade-off of the fixed check order. The mitigation is the IP allowlist, because the requests it rejects never reach the limiter: set it wherever the source publishes its sender addresses. The [rate limit per actor](#rate-limit-per-actor) is a second, separate limit that never rejects a delivery.
 
 **Body cap.** The cap of an endpoint can only lower the 1 MiB of the reverse proxy, never raise it.
 
-## Hand-off
+## Filters and reasons
 
-The seam after the intake is `Dmstr\Webhook\Intake\DeliveryHandlerInterface`:
+The filters decide, per event and without I/O, whether the intake ignores it. They read the source-neutral context the adapter reports (actor, facts; see [Writing an own adapter](#writing-an-own-adapter)). They run in this fixed order, and when several apply, the first one is the reason stored in the event's `reason` (`Dmstr\Webhook\Model\IgnoreReason`; the values never change):
+
+| Order | Reason | The event is ignored when | Mode |
+| --- | --- | --- | --- |
+| 1 | `own_actor` | its actor id equals the endpoint's `actorId` (both set) | `process` and `handler` |
+| 2 | `system_generated` | the fact "system generated" is yes (the source generated the event itself) | `process` |
+| 3 | `edit` | the fact "edit" is yes (the event is the edit of something that existed before) | `process` |
+| 4 | `not_mentioned` | the fact "mentions the endpoint" is no | `process` |
+| 5 | `confidential` | the fact "confidential or internal" is yes | `process` |
+| 6 | `actor_not_allowed` | the actor id is not in `allowedActorIds`, or the event has no actor | `process` |
+| 7 | `actor_rate_limited` | the actor used up its budget at the endpoint, see [Rate limit per actor](#rate-limit-per-actor) | `process` |
+| 8 | `no_route` | no active route of the endpoint matches, see [Routes](#routes) | `process` |
+
+Reasons 1 to 6 are decided before the event is stored, so a filtered event is inserted once with its final status `ignored`. Reasons 7 and 8 come after the insert of a new event, in one conditional update.
+
+- **Unknown facts are neutral.** Each fact is yes, no or unknown (`Dmstr\Webhook\Model\Fact`), and an unknown fact never triggers its filter. A source that cannot tell whether an event is an edit, for example, never gets `edit`.
+- **The allowlist allows only the listed ids.** An empty `allowedActorIds` allows nobody, so a new endpoint in the mode `process` ignores every event with `actor_not_allowed` until actors are added. An event without actor is never on the allowlist. A source whose adapter reports no actor therefore ends every event `ignored` with `actor_not_allowed` in the mode `process` and is in practice only usable in the mode `handler`; creating such an endpoint is not rejected.
+- **Actors are compared by id.** The ids are strings compared exactly (`===`), never display names, so a renamed actor keeps its place on the allowlist and a reused name gains nothing. Put the source's stable account ids into `allowedActorIds` and `actorId`, not usernames.
+- **Passing.** An event that passes filters 1 to 6 is stored as `received` and goes on to the rate limit per actor and the routing.
+
+Every `ignored` or `routed` decision writes one `info` line on the log channel `webhook` (see [Audit and logging](#audit-and-logging)).
+
+## Rate limit per actor
+
+In the mode `process`, each pair of endpoint and actor has its own budget: `actorRateLimit` events (default 20, 1 to 10000) within a sliding hour. It is a second limit next to the endpoint's `rateLimit` (deliveries per minute, 429), with its own limiter id (`dmstr_webhook_actor`) on the same storage (the cache pool `cache.rate_limiter`) and the same lock factory. A changed `actorRateLimit` applies to the next event.
+
+- **What consumes budget:** only a new event that passed all filters (reasons 1 to 6). Duplicates, filtered events and events of endpoints in the mode `handler` consume nothing.
+- **Over the budget**, the event is stored as `ignored` with `actor_rate_limited`. The delivery is still answered `202`; nothing is retried, and the sender is not told.
+- **Counted before routing.** The budget is consumed before the routes are matched, so an event that matches no route has used budget as well. An endpoint in the mode `process` without a matching route (no routes, all routes inactive, or a rule that never matches) burns the budget of its allowed actors while nothing is started. Recognise it by events `ignored` with the reason `no_route` (`webhook:event:list --endpoint=<endpoint> --status=ignored`, or the filter `status=ignored` of `/api/admin/webhook_events`), followed by `actor_rate_limited` once the budget is used up.
+
+## Routes
+
+A route is a routing rule of an endpoint in the mode `process` (`Dmstr\Webhook\Entity\WebhookRoute`, table `webhook_route`): an event that passed the filters and the rate limit per actor and matches the rule is `routed` to the process the route names. Routes of an endpoint in the mode `handler` are accepted but never consulted.
+
+`/api/admin/webhook_routes` (GET collection, GET, POST, PATCH as merge patch, DELETE), permission `webhook:route:manage`, filters `endpoint`, `name`, `eventType` and `active`, ordered by `priority`, `createdAt` and `id` (the order in which routes are tried), 30 items per page.
+
+| Field | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `id` | UUID | generated | read-only |
+| `endpoint` | IRI | required on create | the endpoint the route belongs to; cannot be changed afterwards (a PATCH ignores it) |
+| `name` | string | required | at most 100 characters, unique per endpoint |
+| `eventType` | string or null | null | the event type (CloudEvents `type` as the adapter reports it) the route matches exactly; null or empty matches any type |
+| `filters` | map of attribute name to string, integer or boolean | `{}` | every entry must equal the event's attribute of that name; an empty map adds no condition; at most 50 entries; only attributes the endpoint's adapter declares, see below |
+| `processDefinitionKey` | string | required | key of the process definition to start, at most 255 characters |
+| `variables` | map of name to string, integer or boolean | `{}` | process variables passed with a matching event; names of letters, digits and underscores, not starting with a digit, at most 64 characters; at most 50 entries |
+| `agent` | string or null | null | optional agent the process uses, as id or IRI |
+| `priority` | int, -1000000 to 1000000 | `0` | lower is tried first |
+| `active` | bool | `true` | an inactive route never matches |
+| `createdAt`, `updatedAt` | datetime | set by the bundle | read-only |
+
+`filters` and `variables` are replaced as a whole on PATCH. String values of both maps are at most 1000 characters.
+
+**Variables are static.** They are values an administrator configures on the route; nothing of an event (payload, note or comment text) is ever written into them.
+
+**Matching.** A route matches an event when it is active, its `eventType` is null or exactly the event's type, and every entry of `filters` is strictly equal (`===`) to the event's attribute of that name: `"1"` does not match `1`, `1` does not match `true`, and an attribute the event does not carry matches no value. The active routes of the endpoint are tried by `priority` ascending, then `createdAt`, then `id`; the first match wins.
+
+**Validation against the adapter.** Each adapter declares the attributes a route may filter on, by name and kind (`string`, `integer` or `boolean`; see [Writing an own adapter](#writing-an-own-adapter)). Creating or changing a route checks every filter against the declaration of the endpoint's adapter: a filter on an undeclared attribute, or with a value of another kind, is rejected with 422 at `filters[<name>]`, and the message lists the declared names. Filters on an endpoint whose source type is not an enabled adapter are rejected at `filters`. The GitLab adapter declares `project_id`, `project_path`, `noteable_type`, `target_iid` and `action` (see [GitLab](#gitlab)); the other shipped adapters declare no attributes, so their routes can only use `eventType`.
+
+**Result on the event.** A matching route sets the event to `routed` and stores the route's id (a UUID string, no foreign key) in the event's `route`; the id stays when the route is renamed or deleted. Without a match the event is `ignored` with `no_route`. Starting the process of a `routed` event is not part of the bundle yet (see [Not built yet](#not-built-yet)).
+
+Example:
+
+```bash
+curl --request POST "https://app.example.com/api/admin/webhook_routes" \
+    --header "Authorization: Bearer ${TOKEN}" \
+    --header "Content-Type: application/ld+json" \
+    --data '{"endpoint": "/api/admin/webhook_endpoints/<endpoint-uuid>", "name": "mention", "eventType": "acme.comment", "filters": {"project_id": 42}, "processDefinitionKey": "answer-mention", "variables": {"language": "en"}, "priority": 10}'
+```
+
+The console twins are listed under [Console commands](#console-commands).
+
+## Delivery handlers
+
+The seam for endpoints in the mode `handler` is `Dmstr\Webhook\Intake\DeliveryHandlerInterface`:
 
 ```php
 public function handle(Dmstr\Webhook\Intake\AcceptedDelivery $delivery): void;
 ```
 
-`AcceptedDelivery` carries `eventId` (the id of the stored event row), `endpoint`, `event` (the adapter's `RemoteEvent`: id = dedupe key, name = type, decoded payload) and `source` (`/webhook/<slug>`).
+`AcceptedDelivery` carries `eventId` (the id of the stored event row), `endpoint`, `event` (the adapter's `RemoteEvent`: id = dedupe key, name = type, decoded payload, unchanged) and `source` (`/webhook/<slug>`).
 
-- Every service implementing the interface is autoconfigured with the tag `dmstr_webhook.delivery_handler`.
-- Handlers run after the response: on `kernel.terminate` for HTTP (with php-fpm after the response was sent), and after the command printed the response for `webhook:deliver`.
-- They receive only newly stored events; a duplicate is not handed off, its first delivery was.
-- An exception of a handler is logged on the channel `webhook` (`slug`, `event_id`, `handler`, `exception_class`; no payload), the other handlers still run, and the delivery stays accepted.
-- Do no slow or remote work in a handler (no process start, no HTTP call): enqueue it, for example as a messenger message with the event id, and return. Return early for sources the handler does not serve (`$delivery->endpoint->getSourceType()`).
+- Every service implementing the interface is autoconfigured with the tag `dmstr_webhook.delivery_handler`. Every handler gets every delivery of every endpoint in the mode `handler`; return early for endpoints the handler does not serve (`$delivery->endpoint->getSourceType()`, the slug).
+- Only endpoints in the mode `handler` hand over. An endpoint in the mode `process` never reaches a delivery handler, neither after an HTTP delivery nor through `webhook:deliver`.
+- Each new event that was not ignored (`own_actor`) is handed over exactly once, after the response: on `kernel.terminate` for HTTP (with php-fpm after the response was sent), and after the command printed the response for `webhook:deliver`. A duplicate is not handed over; its first delivery was.
+- "Exactly once" is at most once in operation: if the PHP process dies between storing the event and the hand-over, the event stays `received` and is never handed over. Nothing is retried, neither a lost hand-over nor a failed handler.
+- Do no slow or remote work in a handler (no process start, no HTTP call): enqueue it, for example as a messenger message with the event id, and return.
 
-The bundle ships no implementation yet; without one, accepted events stay in status `received`.
+**Terminal status.** The event stays `received` until the application gives it a terminal status with `Dmstr\Webhook\Intake\EventStatusTransition`, either in the handler or later from asynchronous code that only knows the event id:
+
+```php
+use Dmstr\Webhook\Intake\AcceptedDelivery;
+use Dmstr\Webhook\Intake\DeliveryHandlerInterface;
+use Dmstr\Webhook\Intake\EventStatusTransition;
+use Symfony\Component\Messenger\MessageBusInterface;
+
+final readonly class CiBuildHandler implements DeliveryHandlerInterface
+{
+    public function __construct(
+        private MessageBusInterface $bus,
+        private EventStatusTransition $transition,
+    ) {
+    }
+
+    public function handle(AcceptedDelivery $delivery): void
+    {
+        if ('ci-builds' !== $delivery->endpoint->getSlug()) {
+            return;
+        }
+        if (!\is_int($delivery->event->getPayload()['build'] ?? null)) {
+            $this->transition->ignored($delivery->eventId, 'no build number');
+
+            return;
+        }
+
+        // The message handler calls $transition->handled($eventId) or ->failed($eventId, '...') when done.
+        $this->bus->dispatch(new ProcessCiBuild($delivery->eventId->toRfc4122()));
+    }
+}
+```
+
+- `handled()`, `ignored()` and `failed()` take the event id (`Uuid` or its string form) and an optional reason (at most 255 characters, clipped; it is shown in the admin API, so put no payload text in it).
+- A transition is allowed only from `received`, as one conditional `UPDATE … WHERE id = ? AND status = 'received'`: race-free, the first transition wins and a terminal status is never left. The return value says whether the call changed the event (false for an unknown id or an event that is no longer `received`, which includes events the intake ignored or routed).
+- **A handler that throws** is logged with one `error` line on the channel `webhook` (`slug`, `event_id`, `handler`, `exception_class`; no message, no payload), the event is set to `failed` with the reason `handler_exception: <exception class>` unless the handler already gave it a terminal status, and the other handlers still run. The delivery stays accepted.
+
+The bundle ships no delivery handler; without one, the events of an endpoint in the mode `handler` stay `received`.
 
 ## Adapters
 
-An adapter is a `symfony/webhook` request parser for one source type that also declares its verification strategy (`Dmstr\Webhook\Adapter\WebhookAdapterInterface`, see [Writing an own adapter](#writing-an-own-adapter)). It verifies the delivery and returns a `RemoteEvent` whose id is the dedupe key and whose name is the CloudEvents `type`. Adapters are enabled per source under `dmstr_webhook.adapters`; a disabled adapter registers no service, and an endpoint's `sourceType` must be an enabled source. All comparisons run in constant time (`hash_equals`, for HMACs after `hash_hmac`).
+An adapter is a `symfony/webhook` request parser for one source type that also declares its verification strategy and its filter attributes (`Dmstr\Webhook\Adapter\WebhookAdapterInterface`, see [Writing an own adapter](#writing-an-own-adapter)). It verifies the delivery and returns a `RemoteEvent` whose id is the dedupe key and whose name is the CloudEvents `type`, optionally with a source-neutral context for the filters and routes. Adapters are enabled per source under `dmstr_webhook.adapters`; a disabled adapter registers no service, and an endpoint's `sourceType` must be an enabled source. All comparisons run in constant time (`hash_equals`, for HMACs after `hash_hmac`).
+
+### Shipped adapters
 
 | Source | Default | Strategy and credential | Dedupe key | Type | Time |
 | --- | --- | --- | --- | --- | --- |
 | `passthrough` | enabled | header token: header `X-Webhook-Token` equal to the secret | SHA-256 hex of the body | `webhook.passthrough` | none |
 | `passthrough_path` | disabled | path secret: the secret as path segment, `/webhook/<slug>/<secret>`, for sources that cannot send a header | SHA-256 hex of the body | `webhook.passthrough_path` | none |
 | `standard_webhooks` | disabled | [Standard Webhooks](https://www.standardwebhooks.com/), see below | `webhook-id` | `payload.type` if it is a non-empty string, else `webhook.standard_webhooks` | `payload.timestamp` if it is an RFC 3339 date-time, else none |
+| `gitlab` | disabled | header token: header `X-Gitlab-Token` equal to the secret, see [GitLab](#gitlab) | semantic key per hook kind, see below | `gitlab.note`, `gitlab.merge_request`, `gitlab.tag_push` | `object_attributes.updated_at` of notes and merge requests, none for tag pushes |
 
-Standard Webhooks as built:
+The adapters `passthrough`, `passthrough_path` and `standard_webhooks` report no event context: no actor, all facts unknown, no references and no filter attributes. In the mode `process` every one of their events ends `ignored` with `actor_not_allowed`, so use them in the mode `handler`. The `gitlab` adapter reports a context and declares filter attributes, see [GitLab](#gitlab).
 
-- Headers `webhook-id` (message id, at most 255 characters), `webhook-timestamp` (Unix seconds) and `webhook-signature` (a space-separated list of `v1,<base64>`; other versions are ignored, any one matching `v1` signature verifies).
-- The signature is the base64 of HMAC-SHA256 over `<id>.<timestamp>.<raw body>`, keyed with the base64-decoded part of the endpoint secret `whsec_<base64>`; an endpoint secret without the `whsec_` prefix fails verification.
-- A timestamp that differs from the server time by more than 300 s in either direction, or is not an integer, fails verification (replay window; exactly 300 s is accepted). The server time comes from the service `clock` when the container has one (FrameworkBundle registers it with `symfony/clock`; tests can replace it with a `MockClock`), otherwise from the system time.
-- `type` and `time` of the event come from the JSON payload (`payload.type`, `payload.timestamp`), not from the headers.
-
-The pass-through adapters set no event time. The event row always stores the raw body; for a body that is not a JSON object or array, the decoded payload of the remote event (the one the [hand-off](#hand-off) receives) is empty.
+The pass-through adapters set no event time. The event row always stores the raw body; for a body that is not a JSON object or array, the decoded payload of the remote event (the one a [delivery handler](#delivery-handlers) receives) is empty.
 
 A pass-through delivery:
 
@@ -286,6 +425,86 @@ curl --request POST "https://app.example.com/webhook/ci-builds" \
 
 Because the dedupe key of the pass-through adapters is the hash of the body, two deliveries with the same body are one event. A source that may legitimately send the same body twice should include an id or a timestamp in it, or use Standard Webhooks.
 
+### Standard Webhooks
+
+As built:
+
+- Headers `webhook-id` (message id, at most 255 characters), `webhook-timestamp` (Unix seconds) and `webhook-signature` (a space-separated list of `v1,<base64>`; other versions are ignored, any one matching `v1` signature verifies).
+- The signature is the base64 of HMAC-SHA256 over `<id>.<timestamp>.<raw body>`, keyed with the base64-decoded part of the endpoint secret `whsec_<base64>`; an endpoint secret without the `whsec_` prefix fails verification.
+- A timestamp that differs from the server time by more than 300 s in either direction, or is not an integer, fails verification (replay window; exactly 300 s is accepted). The server time comes from the service `clock` when the container has one (FrameworkBundle registers it with `symfony/clock`; tests can replace it with a `MockClock`), otherwise from the system time.
+- `type` and `time` of the event come from the JSON payload (`payload.type`, `payload.timestamp`), not from the headers.
+
+### GitLab
+
+Project and group webhooks of GitLab. The adapter is built and tested against the payloads GitLab 15.11 delivers; the fixtures in `./tests/Fixtures/gitlab/` are anonymised copies of such deliveries (see [Tests](#tests)).
+
+**Enable it** in the bundle configuration and create an endpoint with the source type `gitlab`, the bot's GitLab user id as `actorId`, its username as `actorHandle` and the user ids allowed to trigger a run in `allowedActorIds`:
+
+```yaml
+# config/packages/dmstr_webhook.yaml
+dmstr_webhook:
+    adapters:
+        gitlab: true
+```
+
+**Hook settings in GitLab** (project or group, Settings, Webhooks): URL `https://<app>/webhook/<slug>`, "Secret token" = the endpoint secret (sent as `X-Gitlab-Token`), and the triggers "Comments" and "Confidential comments" (notes), "Merge request events" and "Tag push events". Other triggers can stay off; their deliveries are accepted with `202` and stored as nothing.
+
+**Hook kinds and event types.** The header `X-Gitlab-Event` selects the kind, and the payload's `object_kind` must agree, else the delivery is accepted without an event:
+
+| Header `X-Gitlab-Event` | `object_kind` | Event type | Notes |
+| --- | --- | --- | --- |
+| `Note Hook`, `Confidential Note Hook` | `note` | `gitlab.note` | only notes on a merge request or an issue (`noteable_type` `MergeRequest` or `Issue`); a note on a commit or a snippet is accepted without an event |
+| `Merge Request Hook` | `merge_request` | `gitlab.merge_request` | every action (`open`, `update`, `approved`, `merge`, `close`, …) |
+| `Tag Push Hook` | `tag_push` | `gitlab.tag_push` | created and deleted tags |
+| anything else (`Push Hook`, `Issue Hook`, `Pipeline Hook`, …) | | none | accepted with `202`, no event |
+
+A missing, empty or wrong `X-Gitlab-Token` fails verification (401, nothing stored); the token is compared with `hash_equals()` and masked in every log record (see [Log redaction](#log-redaction)).
+
+**Event context.**
+
+- Actor: the GitLab user id (`user.id`, for a tag push `user_id`) as a string, display name `user.name` (`user_name`). The username is never used for a decision, so a renamed user stays on the allowlist and a new account that takes over an old username does not.
+- References: project (`project_id`); target `merge_request` or `issue` with its project-scoped `iid` (the number in the URL and the API path `/projects/:id/merge_requests/:iid`), for a tag push `tag` with the tag name; for notes also the note (`object_attributes.id`) and the discussion (`object_attributes.discussion_id`, present on every note, also on a note that starts no thread; a reply carries the id of its thread).
+- `systemGenerated`: `object_attributes.system` of a note; unknown for merge request and tag push hooks.
+- `edit`: Yes when the note's `object_attributes.updated_at` differs from its `created_at`, No when they are equal (an unedited note has both the same); unknown for merge request and tag push hooks.
+- `confidential`: Yes when the payload's `event_type` is `confidential_note` or the header is `Confidential Note Hook`, or when `issue.confidential` is true. GitLab 15.11 sends both an internal note and a note on a confidential issue as `confidential_note`; an internal note has no `internal` or `confidential` field of its own, and its issue says `confidential: false`. No for every other note and for merge request and tag push hooks.
+- `mentionsEndpoint`: for a note, whether `object_attributes.note` mentions the endpoint's `actorHandle` (rule below); unknown when the endpoint has no handle. Merge request and tag push hooks report No, so in the mode `process` they end `ignored` with `not_mentioned` and use no budget; use them in the mode `handler`.
+
+**Mention rule.** A mention is `@<handle>` as a whole token, without regard to case; `actorHandle` may be stored with or without the leading `@`. The handle must end the token: `@agent-example-bot`, `@agent-example2` and `@agent-example.bot` do not mention `agent-example`, while `@agent-example.` or `@agent-example?` at the end of a sentence, `(@agent-example)` and a note that is only `@agent-example` do. A handle preceded by a letter, digit, `.`, `-`, `_`, `+`, `/` or `@` (an e-mail address, a path) is no mention. Occurrences inside fenced code blocks (```` ``` ```` or `~~~`) and inline code (backticks) do not count; indented code blocks are not recognised.
+
+**Filter attributes**, each only on the events whose payload has it:
+
+| Attribute | Kind | Events | Value |
+| --- | --- | --- | --- |
+| `project_id` | integer | all | `project_id` |
+| `project_path` | string | all | `project.path_with_namespace` |
+| `noteable_type` | string | notes | `MergeRequest` or `Issue` |
+| `target_iid` | integer | notes, merge requests | `iid` of the merge request or issue |
+| `action` | string | merge requests | `object_attributes.action`, e.g. `open`, `update`, `approved` |
+
+A route for mentions in merge request notes of one project:
+
+```json
+{"endpoint": "/api/admin/webhook_endpoints/<endpoint-uuid>", "name": "mr-mentions", "eventType": "gitlab.note", "filters": {"noteable_type": "MergeRequest", "project_path": "example-group/sample-project"}, "processDefinitionKey": "answer-mention"}
+```
+
+No text of a delivery (note bodies, titles, descriptions, commit messages) enters the context, the attributes, the type, the dedupe key or a log line; it stays in the stored payload, which a delivery handler receives unchanged.
+
+**Dedupe key.** The semantic key of the event, built from ids and timestamps only (the intake hashes a key longer than 255 characters):
+
+| Kind | Key |
+| --- | --- |
+| note | `gitlab:note:<project id>:<note id>:<object_attributes.updated_at>` |
+| merge request | `gitlab:merge_request:<project id>:<iid>:<action>:<object_attributes.updated_at>` |
+| tag push | `gitlab:tag_push:<project id>:<ref>:<before>:<after>` |
+
+When one of the parts is missing, the key is `gitlab:<kind>:sha256:<SHA-256 hex of the body>`. The delivery UUID is not part of the key: GitLab 15.11 sends `X-Gitlab-Event-UUID`, but a "Resend Request" from the hook's "Recent events" carries the identical body with a new UUID, so a key with the UUID would turn every resend into a second event. With the semantic key a resend is a duplicate, while the edit of a note (new `updated_at`), another action on the same merge request, and the deletion of a tag after its creation are events of their own.
+
+Accepted collisions of the semantic key: two updates of one merge request with the same action within the same second (`updated_at` has second precision; GitLab 15.11 sends a description change and a label change made in the same second as two `update` hooks with the same `updated_at`) are one event, and the second is dropped as a duplicate; likewise two approvals of one merge request by different users if `updated_at` does not change, and a tag that is created, deleted and created again on the same commit. A handler that needs every such delivery reads the current state from GitLab instead.
+
+**What GitLab 15.11 does not deliver.** The edit of a note and system notes (e.g. "changed the description", "approved this merge request") produced no Note Hook delivery on GitLab 15.11. The adapter still evaluates `edit` and `systemGenerated` for later versions that send them; the fixtures of these cases are derived from captured deliveries and marked as derived.
+
+<!-- Source adapters shipped with the bundle that report an event context get a subsection of their own here, after "Standard Webhooks", and a row in the table of shipped adapters above. -->
+
 ## Events
 
 `/api/admin/webhook_events` (GET collection, GET), permission `webhook:event:read`, read-only, newest first, filters `endpoint`, `status`, `type` and `dedupeKey`.
@@ -297,22 +516,48 @@ Because the dedupe key of the pass-through adapters is the hash of the body, two
 | `source` | CloudEvents `source`: `/webhook/<slug>` of the endpoint at receipt |
 | `type` | CloudEvents `type`, as the adapter names it (e.g. `webhook.passthrough`, see [Adapters](#adapters)) |
 | `time` | CloudEvents `time`: when the event happened according to the source (a `WebhookRemoteEvent` of the adapter), null if the source does not say |
-| `status` | `received`, `ignored`, `routed`, `started`, `completed` or `failed` |
-| `reason` | why the event has its status |
+| `status` | see below |
+| `reason` | why the event has its status: an [ignore reason](#filters-and-reasons), `handler_exception: <exception class>`, or the reason a delivery handler gave |
 | `dedupeKey` | the idempotency key, unique per endpoint: the id of the adapter's event, or its SHA-256 hex when it is longer than 255 characters |
-| `route`, `processInstanceId`, `replyReference`, `error` | filled by later processing |
+| `route` | the id of the route that matched (`routed`); no foreign key, kept when the route is renamed or deleted |
+| `processInstanceId`, `replyReference`, `error` | reserved for later processing |
 | `receivedAt` | when the delivery was accepted |
 
 The raw payload is stored but is in no serialization group: neither the list nor the item response contains it, and neither do the console commands.
 
+### Statuses and life cycle
+
+| Status | Meaning | Set by |
+| --- | --- | --- |
+| `received` | stored and not decided yet | the intake |
+| `ignored` | passed over, with a reason | the intake (filters, rate limit per actor, no route) or a delivery handler |
+| `routed` | a route matched; `route` holds its id | the intake, mode `process` |
+| `handled` | a delivery handler of the application processed the event | the application, mode `handler` |
+| `failed` | processing failed, with a reason | a delivery handler, or the bundle when a handler throws |
+| `started`, `completed` | reserved for the processing of routed events, which is not built yet | nothing in the bundle sets them |
+
+Life cycle per mode and the number of writes to `webhook_event` per event:
+
+| Case | Status after the intake | Writes by the intake |
+| --- | --- | --- |
+| rejected delivery (404, 403, 413, 429, 401) | no event | 0 |
+| duplicate (either mode) | the earlier event is unchanged | 0 |
+| filtered by reasons 1 to 6 (in the mode `handler` only `own_actor`) | `ignored` with the reason | 1 (insert with the final status) |
+| mode `process`, over the rate limit per actor or no matching route | `received`, then `ignored` with `actor_rate_limited` or `no_route` | 2 (insert, one conditional update) |
+| mode `process`, matching route | `received`, then `routed` with the route id | 2 (insert, one conditional update) |
+| mode `handler`, new event | `received`, then `handled`, `ignored` or `failed` by the application | 1 (insert); the terminal status is one more conditional update by the application, or by the bundle when a handler throws |
+
+Nothing in the bundle moves a `routed` event further, and `EventStatusTransition` only leaves `received`.
+
 ## Audit and logging
 
-- **Endpoint changes** are audited through Gedmo loggable: creation and every change of a configuration field, with the actor the application's loggable listener records (the authenticated user for the admin API). The secret and its ciphertext are never versioned; `secretChangedAt` is, so every rotation is in the audit log with its actor. Console writes run without a security token, so the actor of their entries is whatever the application's actor provider returns without one (often null).
+- **Endpoint and route changes** are audited through Gedmo loggable: creation and every change of a configuration field, with the actor the application's loggable listener records (the authenticated user for the admin API). The secret and its ciphertext are never versioned; `secretChangedAt` is, so every rotation is in the audit log with its actor. Console writes run without a security token, so the actor of their entries is whatever the application's actor provider returns without one (often null).
 - **Events** are not audited: they are the trail themselves.
 - **Rejected deliveries** are not stored. Each writes exactly one `warning` line on the log channel `webhook` with `slug`, `ip`, `reason` and `delivery_id` (the sender's delivery id from the first of the headers `webhook-id`, `X-Gitlab-Event-UUID` and `X-Request-Id` that is set), never the secret or the payload. Reasons: `unknown_endpoint`, `ip_not_allowed`, `body_too_large`, `rate_limited`, `verification_failed`, the same as in the response body.
-- **Failed hand-offs** write one `error` line on the channel `webhook` per failing handler (see [Hand-off](#hand-off)).
+- **Decisions of the intake**: every event the intake sets to `ignored` or `routed` writes one `info` line on the channel `webhook` with `slug`, `event_id`, `type`, `status`, `reason`, `route` and `delivery_id`, never the payload.
+- **Failed hand-overs** write one `error` line on the channel `webhook` per failing handler (see [Delivery handlers](#delivery-handlers)).
 
-The bundle registers the channel when MonologBundle is installed. In production, give it its own handler: a `fingers_crossed` main handler drops info and warning lines unless an error follows, so the rejection lines would be lost.
+The bundle registers the channel when MonologBundle is installed. In production, give it its own handler: a `fingers_crossed` main handler drops info and warning lines unless an error follows, so the rejection and decision lines would be lost.
 
 ```yaml
 # config/packages/monolog.yaml
@@ -389,32 +634,67 @@ Console twins of the admin API, with the same validation and the same secret sem
 | --- | --- |
 | `webhook:endpoint:list [--source-type=<type>] [--active=true\|false] [--limit=50]` | `GET /api/admin/webhook_endpoints` |
 | `webhook:endpoint:show <endpoint>` | `GET /api/admin/webhook_endpoints/{id}` |
-| `webhook:endpoint:create <slug> [options]` | `POST /api/admin/webhook_endpoints` |
+| `webhook:endpoint:create <slug> --mode=process\|handler [options]` | `POST /api/admin/webhook_endpoints` |
 | `webhook:endpoint:update <endpoint> [--slug=<new>] [options]` | `PATCH /api/admin/webhook_endpoints/{id}` |
 | `webhook:endpoint:delete <endpoint> [--force]` | `DELETE /api/admin/webhook_endpoints/{id}` |
+| `webhook:route:list [--endpoint=<endpoint>] [--name=<name>] [--event-type=<type>] [--active=true\|false] [--limit=50]` | `GET /api/admin/webhook_routes` |
+| `webhook:route:show <route> [--endpoint=<endpoint>]` | `GET /api/admin/webhook_routes/{id}` |
+| `webhook:route:create <name> --endpoint=<endpoint> --process-definition-key=<key> [options]` | `POST /api/admin/webhook_routes` |
+| `webhook:route:update <route> [--endpoint=<endpoint>] [--name=<new>] [options]` | `PATCH /api/admin/webhook_routes/{id}` |
+| `webhook:route:delete <route> [--endpoint=<endpoint>] [--force]` | `DELETE /api/admin/webhook_routes/{id}` |
 | `webhook:event:list [--endpoint=<endpoint>] [--status=<status>] [--type=<type>] [--dedupe-key=<key>] [--limit=50]` | `GET /api/admin/webhook_events` |
 | `webhook:event:show <id>` | `GET /api/admin/webhook_events/{id}` |
 | `webhook:deliver <slug> <file> [--header="Name: Value"]... [--secret=<path secret>] [--ip=<address>]` | `POST /webhook/{slug}[/{secret}]` |
 
-`<endpoint>` is a slug or a full UUID. The `webhook:*` options have no shortcuts that collide with the global options of the console application (`-h`, `-q`, `-v`, `-V`, `-n`, `-e`): `--endpoint` of `webhook:event:list` is long-only, because `-e` is `--env`; the remaining shortcuts are `-l` for `--limit` of both list commands and `-f` for `--force` of `webhook:endpoint:delete`. The options of create and update are the endpoint fields: `--source-type`, `--secret=<value>` or `--ask-secret` (hidden prompt; prefer it, because an option value lands in the shell history and the process list), `--active=true|false`, `--actor-id`, `--actor-handle`, `--allowed-actor-ids=<csv>`, `--actor-rate-limit`, `--ip-allowlist=<csv>`, `--flowable-connection` and `--reply-connection` (UUID, IRI or name of a connection), `--classifier-agent`, `--body-cap` and `--rate-limit`.
+`<endpoint>` is a slug or a full UUID. The `webhook:*` options have no shortcuts that collide with the global options of the console application (`-h`, `-q`, `-v`, `-V`, `-n`, `-e`): `--endpoint` is long-only everywhere, because `-e` is `--env`; the remaining shortcuts are `-l` for `--limit` of the list commands and `-f` for `--force` of `webhook:endpoint:delete` and `webhook:route:delete`.
 
+### Endpoint commands
+
+The options of create and update are the endpoint fields: `--source-type`, `--mode=process|handler`, `--secret=<value>` or `--ask-secret` (hidden prompt; prefer it, because an option value lands in the shell history and the process list), `--active=true|false`, `--actor-id`, `--actor-handle`, `--allowed-actor-ids=<csv>`, `--actor-rate-limit`, `--ip-allowlist=<csv>`, `--flowable-connection` and `--reply-connection` (UUID, IRI or name of a connection), `--classifier-agent`, `--body-cap` and `--rate-limit`.
+
+- `--mode` has no default: `webhook:endpoint:create` without it fails validation, as a POST without `mode` does. Scripts that create endpoints must pass it.
 - Update changes only the options given. An empty value clears an optional field (`--ip-allowlist=` removes the filter), `default` or an empty value resets `--body-cap` and `--rate-limit` to the bundle defaults, and `none` or an empty value clears a connection.
 - The mask `********` as `--secret` keeps the stored secret, an empty `--secret=` is rejected like `null` through the API, and a rotation reports the new `secretChangedAt`.
 - A rejected create or update writes nothing and prints the violations with their property paths, as the API answers 422.
-- Delete asks for confirmation unless `--force` is given, and reports how many events go with the endpoint.
+- Delete asks for confirmation unless `--force` is given, and reports how many events go with the endpoint; its routes are deleted with it.
 
 ```bash
-php bin/console webhook:endpoint:create ci-builds --ask-secret --ip-allowlist=192.0.2.0/24 --rate-limit=30
+php bin/console webhook:endpoint:create ci-builds --mode=handler --ask-secret --ip-allowlist=192.0.2.0/24 --rate-limit=30
 php bin/console webhook:endpoint:update ci-builds --ask-secret
-php bin/console webhook:event:list --endpoint=ci-builds --status=received
+php bin/console webhook:endpoint:update ci-builds --mode=process --allowed-actor-ids=4711,4712 --actor-rate-limit=10
+php bin/console webhook:event:list --endpoint=ci-builds --status=ignored
 ```
 
-`webhook:deliver` is the twin of the intake: it runs the raw body in `<file>` through the same checks, the same rejection log line and the same storage as the HTTP route, prints the status code and the response body (`202 {"status":"accepted"}`), and then hands the new events off like the HTTP path.
+### Route commands
+
+A route is addressed by its full UUID, or by its name together with `--endpoint=<slug or UUID>` (the name is unique per endpoint only). With a UUID and `--endpoint`, the route must belong to that endpoint. The options of create and update are the route fields: `--event-type` (empty: any type), `--filter=<name>=<value>` and `--variable=<name>=<value>` (one option per entry), `--process-definition-key`, `--agent` (empty clears), `--priority` and `--active=true|false`; update also takes `--name`.
+
+- Create needs `--endpoint` and `--process-definition-key`; left-out options take the defaults (any event type, no filters, no variables, no agent, priority 0, active). The endpoint cannot be changed later; on update `--endpoint` only addresses the route by name.
+- Update changes only the options given. The `--filter` and `--variable` options given replace the whole map, as `filters` and `variables` in a PATCH do; a single empty value (`--filter=`, `--variable=`) clears it.
+- A route is validated like a POST or PATCH through the admin API before anything is written, including the check of the filters against the adapter's declared attributes; a rejected write prints the violations and writes nothing.
+- Show and the output of create and update print the maps in the notation of the options, `name=<JSON value>`, so a printed entry can be passed back unchanged.
+- Delete asks for confirmation unless `--force` is given. Events that name the route keep its id.
+
+Typing of `--filter` and `--variable` values: the value is read as JSON when it is a JSON string, integer or boolean, and taken as a plain string otherwise. `confidential=true` is the boolean true, `project_id=42` the integer 42, `project_id='"42"'` the string "42", `flag='"true"'` the string "true", and `object_kind=comment` the string "comment" (not JSON, so taken as is). Quote a value as JSON to make it a string (mind the shell: `--filter 'ref="42"'`). `null`, numbers with a fraction or exponent, arrays and objects are rejected. Since route filters compare strictly, the kind must match the adapter's declaration: an integer attribute needs `project_id=42`, not `project_id='"42"'`.
+
+```bash
+php bin/console webhook:route:create mention --endpoint=acme --event-type=acme.comment --filter project_id=42 --process-definition-key=answer-mention --variable language=en --priority=10
+php bin/console webhook:route:list --endpoint=acme
+php bin/console webhook:route:update mention --endpoint=acme --active=false
+php bin/console webhook:route:update 0193a5c4-7e2b-7c1d-9f3e-2a4b6c8d0e1f --priority=-10 --filter=
+php bin/console webhook:route:delete mention --endpoint=acme --force
+```
+
+### Delivery twin
+
+`webhook:deliver` is the twin of the intake: it runs the raw body in `<file>` through the same checks, filters, rate limits, routing, log lines and storage as the HTTP route, prints the status code and the response body (`202 {"status":"accepted"}`), then one line per event of an accepted delivery, and then hands the new events over like the HTTP path, only for an endpoint in the mode `handler`.
 
 - `<file>` is the path of the raw request body, or `-` to read it from stdin.
 - `--header="Name: Value"` sets one request header and is repeatable; `X-Forwarded-*` and `Forwarded` headers given this way are dropped, so the sender address never comes from a header.
 - `--secret` is the secret path segment (path strategy only), `--ip` the sender address checked against the IP allowlist (default `127.0.0.1`).
-- Exit code `0` when the delivery is accepted (also a duplicate), `1` when it is rejected (404, 403, 413, 429, 401), `2` for invalid input (unreadable file, an `--ip` that is no IPv4 or IPv6 address, a `--header` without `Name: Value`).
+- Per event it prints `event <id> <type> <status>` with ` reason=<reason>` for an ignored event or ` route=<route id>` for a routed one, or `duplicate <type> (stored before, nothing written)`.
+- For an endpoint in the mode `handler` it ends with `Handed over to the delivery handlers: <n> event(s).`; for the mode `process` with `Endpoint mode "process": nothing is handed over to the delivery handlers.`
+- Exit code `0` when the delivery is accepted (also a duplicate or an ignored event), `1` when it is rejected (404, 403, 413, 429, 401), `2` for invalid input (unreadable file, an `--ip` that is no IPv4 or IPv6 address, a `--header` without `Name: Value`).
 
 ```bash
 php bin/console webhook:deliver ci-builds ./payload.json --header="X-Webhook-Token: ${WEBHOOK_SECRET}"
@@ -425,22 +705,51 @@ Like `--secret=<value>`, a `--header` value with a token lands in the shell hist
 
 ## Writing an own adapter
 
-An adapter is a service implementing `Dmstr\Webhook\Adapter\WebhookAdapterInterface` and marked with `#[Dmstr\Webhook\Adapter\AsWebhookAdapter('<source>')]`. The interface extends `Symfony\Component\Webhook\Client\RequestParserInterface` with `verificationStrategy(): VerificationStrategy`, the enum `Dmstr\Webhook\Adapter\VerificationStrategy` with the cases `HeaderToken`, `PathSecret` and `StandardWebhooks`. The attribute tags the service `dmstr_webhook.adapter` with the source name; when the source is not enabled under `dmstr_webhook.adapters`, the service is removed from the container. Classes under the application's own namespace need autoconfiguration (the default in `config/services.yaml`) for the attribute to take effect.
+An adapter is a service implementing `Dmstr\Webhook\Adapter\WebhookAdapterInterface` and marked with `#[Dmstr\Webhook\Adapter\AsWebhookAdapter('<source>')]`. The interface extends `Symfony\Component\Webhook\Client\RequestParserInterface` with two methods:
 
-The usual base is `Dmstr\Webhook\Adapter\AbstractWebhookParser`, an `AbstractRequestParser` that matches `POST` only and offers `bodyHash()` (SHA-256 hex of the raw body) and `jsonPayload()` (the body decoded as a JSON object or array, an empty array otherwise). Return a `Dmstr\Webhook\Adapter\WebhookRemoteEvent` to also pass the event time; a plain `RemoteEvent` has none.
+- `verificationStrategy(): VerificationStrategy`, the enum `Dmstr\Webhook\Adapter\VerificationStrategy` with the cases `HeaderToken`, `PathSecret` and `StandardWebhooks`;
+- `filterAttributes(): FilterAttributes`, the attributes a route may filter on (see below).
+
+The attribute tags the service `dmstr_webhook.adapter` with the source name; when the source is not enabled under `dmstr_webhook.adapters`, the service is removed from the container. Classes under the application's own namespace need autoconfiguration (the default in `config/services.yaml`) for the attribute to take effect.
+
+The usual base is `Dmstr\Webhook\Adapter\AbstractWebhookParser`, an `AbstractRequestParser` that matches `POST` only, declares no filter attributes (`FilterAttributes::none()`) and offers `bodyHash()` (SHA-256 hex of the raw body), `jsonPayload()` (the body decoded as a JSON object or array, an empty array otherwise) and `endpointHandle()` (the endpoint's handle, see below). Return a `Dmstr\Webhook\Adapter\WebhookRemoteEvent` to also pass the event time and the event context; a plain `RemoteEvent` has neither.
 
 How the intake calls `parse(Request $request, string $secret)`:
 
 - `$secret` is the endpoint's decrypted secret.
 - The secret path segment, if the request has one, is in the request attribute `Dmstr\Webhook\Intake\WebhookIntake::PATH_SECRET_ATTRIBUTE`; the intake lets it through only to an adapter whose strategy is `PathSecret`, and requires it there.
+- The endpoint's own handle (`actorHandle`), if it has one, is in the request attribute `Dmstr\Webhook\Intake\WebhookIntake::ENDPOINT_HANDLE_ATTRIBUTE` (null without); an adapter needs it only for the fact "mentions the endpoint", which is unknown when the endpoint has no handle.
 - A `RejectWebhookException` with any status code becomes `401 verification_failed`; `AbstractRequestParser` also turns a malformed body read with `$request->toArray()` into one, so prefer `jsonPayload()` after the verification.
-- Return one `RemoteEvent` or a list of them (one event row each), or null to accept the delivery without storing anything. `createSuccessfulResponse()` and `createRejectedResponse()` are not used: the intake's responses are the same for every source.
+- Return one `RemoteEvent` or a list of them (one event row each), or null to accept the delivery without storing anything (e.g. an event kind the adapter does not handle). `createSuccessfulResponse()` and `createRejectedResponse()` are not used: the intake's responses are the same for every source.
+- The id of each returned event is the complete dedupe key: the intake stores one row per endpoint and id, and treats a second event with the same id as a duplicate.
+
+### Event context
+
+`Dmstr\Webhook\Model\EventContext` is the source-neutral description of one event, passed as the fifth argument of `WebhookRemoteEvent`. Every part is optional; an event without a context has no actor, no references, all facts unknown and no attributes (`EventContext::none()`).
+
+- `actor`: `Dmstr\Webhook\Model\Actor` with `id`, the source's stable, immutable account id as a string (never a renamable username), and an optional `displayName` for humans only. The own-identity filter, the allowlist and the rate limit per actor compare `id` with `===`. Without an actor, an event never passes the allowlist of the mode `process`.
+- `project`, `target`, `note`, `discussion`: `Dmstr\Webhook\Model\Reference` with a lower snake_case `kind` (suggested: `project`, `merge_request`, `issue`, `note`, `discussion`; a source uses its own word where none fits) and the source's `id` as a string.
+- `facts`: `Dmstr\Webhook\Model\EventFacts` with the four tri-state facts `systemGenerated`, `edit`, `confidential` and `mentionsEndpoint`, each a `Dmstr\Webhook\Model\Fact` (`Yes`, `No`, `Unknown`, default `Unknown`; `Fact::fromBool()` maps true, false and null). Report `Unknown` for what the source does not tell: an unknown fact never triggers its filter. An event kind that cannot mention anyone reports `mentionsEndpoint` as `No`, not `Unknown`, so its events do not pass the "not mentioned" filter.
+- `attributes`: values for the route matcher by name, string, int or bool only, of the kinds the adapter declares in `filterAttributes()`. An attribute an event does not carry matches no route filter.
+
+**Filter attributes.** `filterAttributes()` returns a `Dmstr\Webhook\Model\FilterAttributes` that maps lower snake_case names (at most 64 characters) to a `Dmstr\Webhook\Model\AttributeKind` (`String`, `Integer`, `Boolean`). The declaration is per adapter, not per event, and must be the same on every call; route filters are validated against it.
+
+**No text of the source.** The context carries no text of the source object. The body of a note or comment, and any other free text of the source, must not be exposed through the actor's display name, a reference id or an attribute value: these reach routes, logs and the admin API. The text stays in the stored payload, which a delivery handler receives unchanged.
+
+### Example
 
 ```php
 use Dmstr\Webhook\Adapter\AbstractWebhookParser;
 use Dmstr\Webhook\Adapter\AsWebhookAdapter;
 use Dmstr\Webhook\Adapter\VerificationStrategy;
 use Dmstr\Webhook\Adapter\WebhookRemoteEvent;
+use Dmstr\Webhook\Model\Actor;
+use Dmstr\Webhook\Model\AttributeKind;
+use Dmstr\Webhook\Model\EventContext;
+use Dmstr\Webhook\Model\EventFacts;
+use Dmstr\Webhook\Model\Fact;
+use Dmstr\Webhook\Model\FilterAttributes;
+use Dmstr\Webhook\Model\Reference;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\RemoteEvent\RemoteEvent;
 use Symfony\Component\Webhook\Exception\RejectWebhookException;
@@ -453,7 +762,12 @@ final class AcmeParser extends AbstractWebhookParser
         return VerificationStrategy::HeaderToken;
     }
 
-    protected function doParse(Request $request, #[\SensitiveParameter] string $secret): RemoteEvent
+    public function filterAttributes(): FilterAttributes
+    {
+        return new FilterAttributes(['project_id' => AttributeKind::Integer]);
+    }
+
+    protected function doParse(Request $request, #[\SensitiveParameter] string $secret): ?RemoteEvent
     {
         // Constant-time comparison with the endpoint's decrypted secret.
         $token = $request->headers->get('X-Acme-Token');
@@ -462,15 +776,33 @@ final class AcmeParser extends AbstractWebhookParser
         }
 
         $payload = self::jsonPayload($request);
-        $event = $payload['event'] ?? null;
         $deliveryId = $payload['delivery_id'] ?? null;
+        if ('comment' !== ($payload['event'] ?? null) || !\is_string($deliveryId) || '' === $deliveryId) {
+            return null; // accepted, nothing stored
+        }
 
-        // Name: the CloudEvents type; id: the dedupe key.
-        return new WebhookRemoteEvent(
-            'acme.'.(\is_string($event) ? $event : 'unknown'),
-            \is_string($deliveryId) && '' !== $deliveryId ? $deliveryId : self::bodyHash($request),
-            $payload,
+        $user = \is_array($payload['user'] ?? null) ? $payload['user'] : [];
+        $projectId = $payload['project_id'] ?? null;
+        $body = $payload['comment']['body'] ?? null;
+        $handle = self::endpointHandle($request);
+
+        $context = new EventContext(
+            actor: \is_int($user['id'] ?? null) ? new Actor((string) $user['id'], \is_string($user['name'] ?? null) ? $user['name'] : null) : null,
+            project: \is_int($projectId) ? new Reference(Reference::PROJECT, (string) $projectId) : null,
+            facts: new EventFacts(
+                systemGenerated: Fact::fromBool(\is_bool($payload['system'] ?? null) ? $payload['system'] : null),
+                edit: Fact::fromBool(\is_bool($payload['edited'] ?? null) ? $payload['edited'] : null),
+                // The source does not tell confidentiality: unknown, the filter never fires.
+                mentionsEndpoint: null === $handle || !\is_string($body)
+                    ? Fact::Unknown
+                    : Fact::fromBool(1 === preg_match('/(?<![\w@-])@'.preg_quote($handle, '/').'(?![\w-])/i', $body)),
+            ),
+            // Only declared attributes; never the comment text.
+            attributes: \is_int($projectId) ? ['project_id' => $projectId] : [],
         );
+
+        // Name: the CloudEvents type; id: the complete dedupe key.
+        return new WebhookRemoteEvent('acme.comment', $deliveryId, $payload, null, $context);
     }
 }
 ```
@@ -484,24 +816,44 @@ dmstr_webhook:
 Rules for an adapter:
 
 - Verify before anything else and compare in constant time; never log the secret, the presented credential or the payload.
-- Return a stable dedupe key: the sender's delivery or message id where there is one, otherwise a hash of the body.
-- Do no processing in the parser; the request path ends with storing the event, and source-specific work belongs in a [delivery handler](#hand-off).
+- Return a stable dedupe key: the sender's delivery or message id where there is one, otherwise a hash of the body or of the fields that identify the event.
+- Report an actor by its stable id, unknown facts as `Fact::Unknown`, and no text of the source in the context.
+- Do no processing in the parser; the request path ends with storing and deciding on the event, and source-specific work belongs in a [delivery handler](#delivery-handlers).
 - Add the header that carries the credential to the access-log filter of the reverse proxy and, unless it is one the shipped processor knows, to a redaction processor of the application (see [Log redaction](#log-redaction)).
+
+## Upgrade from 0.1.x
+
+0.2.0 breaks 0.1.x installations; read this before deploying it.
+
+1. **Run the migrations** (`php bin/console doctrine:migrations:migrate`). `Dmstr\Webhook\Migrations\Version20261203182500` adds the column `webhook_endpoint.mode`, sets every existing endpoint to `process` and creates the table `webhook_route`.
+2. **Switch endpoints that feed delivery handlers to `handler`.** After the migration an existing endpoint is in the mode `process` with an empty allowlist and no routes: its deliveries are still answered `202`, but every event is stored `ignored` with a reason (`actor_not_allowed` for the shipped adapters) and none reaches a delivery handler until the endpoint is switched:
+
+   ```bash
+   php bin/console webhook:endpoint:update <slug-or-uuid> --mode=handler
+   ```
+
+   or `PATCH /api/admin/webhook_endpoints/{id}` with `{"mode": "handler"}` (`application/merge-patch+json`). Events stored as `ignored` before the switch are not handed over afterwards.
+3. **Pass the mode wherever endpoints are created.** `mode` has no default: a POST without it answers 422, and `webhook:endpoint:create` needs `--mode=process` or `--mode=handler`. Update scripts, fixtures and tests that create endpoints.
+4. **Adapters that implement `WebhookAdapterInterface` directly** must add `filterAttributes()`; adapters extending `AbstractWebhookParser` inherit `FilterAttributes::none()`.
+5. **Delivery handlers** now set the terminal status of their events with `EventStatusTransition`; without it the events stay `received`. A handler that throws leaves its event `failed`.
+6. **Changed constructors.** Application code that builds these classes itself instead of through the container has to follow the new signatures: `WebhookIntake` takes `EventFilter`, `ActorRateLimiter` and `EventRouter` after `EventStore`; `EndpointRateLimiter` takes a `SlidingWindowLimiter` instead of the storage and lock factory; `DeliveryHandOff` takes `EventStatusTransition` after the handlers; `IntakeOutcome::accepted()` takes the deliveries for the hand-over, the event dispositions and the endpoint's mode; `EventStore::insert()` takes an optional status and reason.
 
 ## Not built yet
 
-- The GitLab adapter (header token `X-Gitlab-Token`) and its payload parsing.
-- Routes and filters: which events start which processing (`webhook:route:manage` is reserved for their admin API), the allowlist of triggering actors and the per-actor rate limit (stored on the endpoint, not applied).
+- Starting the process of a `routed` event (the statuses `started` and `completed`, and the event fields `processInstanceId`, `replyReference` and `error`): the bundle stops at `routed`.
+- A client that answers in the source (e.g. a GitLab note in the thread of a mention); the GitLab adapter only reports the references such a client needs (project, target `iid`, discussion).
 - A detail view of an event with its payload.
 - A retention purge of old events.
-- Starting processes or any other processing of the stored events: no `DeliveryHandlerInterface` implementation ships yet.
+- Re-delivery of events that stayed `received` (a lost hand-over or a missing handler).
 
 ## Tests
 
 The PHPUnit suites live in this repository (configuration `./phpunit.dist.xml`, PHPUnit 12 or 13):
 
-- `unit` (`./tests/Unit`): no kernel, no database; the intake, the adapters, the console twins and the container wiring against stubs and in-memory doubles (`./tests/Support`).
-- `integration` (`./tests/Integration`): boots the test kernel `./tests/Kernel/TestKernel.php`, a minimal host application with the dependency bundles, header-based test authentication (`X-Test-User`, `X-Test-Roles`) with neutral test roles (`./tests/Kernel/TestRoles.php`, `ROLE_WEBHOOK_ADMIN`) and a test permission voter that maps the bundle's permissions to them, a frozen `clock` (`MockClock`) for the Standard Webhooks replay window, and the log channels `webhook` and `request` in a test log file. Kernel variants cover a host without the `clock` service, without a lock factory and without MonologBundle. Tests in the group `database` need PostgreSQL or MySQL 8 from `DATABASE_URL` (PostgreSQL by default in `phpunit.dist.xml`; the database name must end with `_test`, because one test drops every table); `./tests/Kernel/TestDatabase.php` creates the schema once per process by running all registered migrations, the bundle's own ones included, and one test runs them on an empty database to prove their order. The same tests run on both platforms; the few statements that cannot be portable branch on the DBAL platform.
+- `unit` (`./tests/Unit`): no kernel, no database; the intake, the filters, the limiters, the router, the adapters, the console twins and the container wiring against stubs and in-memory doubles (`./tests/Support`).
+- `integration` (`./tests/Integration`): boots the test kernel `./tests/Kernel/TestKernel.php`, a minimal host application with the dependency bundles, header-based test authentication (`X-Test-User`, `X-Test-Roles`) with neutral test roles (`./tests/Kernel/TestRoles.php`, `ROLE_WEBHOOK_ADMIN`) and a test permission voter that maps the bundle's permissions to them, a frozen `clock` (`MockClock`) for the Standard Webhooks replay window, test adapters with an event context, and the log channels `webhook` and `request` in a test log file. Kernel variants cover a host without the `clock` service, without a lock factory and without MonologBundle. Tests in the group `database` need PostgreSQL or MySQL 8 from `DATABASE_URL` (PostgreSQL by default in `phpunit.dist.xml`; the database name must end with `_test`, because one test drops every table); `./tests/Kernel/TestDatabase.php` creates the schema once per process by running all registered migrations, the bundle's own ones included, and one test runs them on an empty database to prove their order. The same tests run on both platforms; the few statements that cannot be portable branch on the DBAL platform.
+
+The intake is covered by a data-driven matrix: each row (`./tests/Support/IntakeCase.php`) is an endpoint configuration, one request and the expected status, reason, route and hand-over in each mode (`./tests/Support/IntakeExpectation.php`). `./tests/Support/IntakeHarness.php` runs a row without kernel and database (the real intake over an in-memory store), the group `database` runs the same rows against the database. The source-neutral rows (`./tests/Support/IntakeMatrix.php`) use the test adapters `./tests/Kernel/ContextTestAdapter.php` (context from the JSON body), `./tests/Kernel/ActorlessTestAdapter.php` (a source without actor and facts) and `./tests/Kernel/FilterAttributesTestAdapter.php` (one declared attribute of each kind). A source adapter with fixtures adds its rows in its own data provider with the same row shape: the GitLab rows (`./tests/Support/GitlabMatrix.php`) are built from the YAML fixtures in `./tests/Fixtures/gitlab/` (one delivery per file with `origin`, `headers` and `body`; `origin` says whether it is a captured GitLab 15.11 delivery with neutral values or derived from one). `./tests/Unit/Fixtures/FixtureAnonymisationTest.php` guards the anonymisation: structural rules on every fixture (only `example.com` hosts, no redaction placeholders, no avatar service, ASCII only), and, when `WEBHOOK_RAW_CAPTURES_DIR` points to a local directory of raw captures (never committed), a check that no value of those captures occurs in any fixture.
 
 ```bash
 composer install
@@ -524,3 +876,5 @@ MIT, see [LICENSE](LICENSE).
 <!-- - revised 2026-11-27 (aligned with the intake code: adapter interface, hand-off, rejection responses, redaction processor, Caddy snippet, webhook:deliver) -->
 <!-- - revised 2026-11-30 (Packagist install, clock, migration order, tests) -->
 <!-- - revised 2026-12-01 (MySQL 8 next to PostgreSQL: database platforms, tests, CI) -->
+<!-- - revised 2026-12-03 (0.2.0: endpoint modes, filters and reasons, rate limit per actor, routes, delivery handlers with status transition, event context for adapters, upgrade from 0.1.x) -->
+<!-- - revised 2026-12-03 (GitLab adapter: section, table row, mention rule, dedupe key, fixtures and guard) -->

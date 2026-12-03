@@ -18,7 +18,8 @@ use Symfony\Component\Console\Style\SymfonyStyle;
  * with the same validation and secret handling as the API (see
  * {@see AbstractEndpointWriteCommand}). Options left out take the entity
  * defaults (source type `passthrough`, active, no allowlists, bundle
- * limits); a secret is required.
+ * limits); a secret and the mode (`--mode=process` or `--mode=handler`)
+ * are required.
  */
 #[AsCommand(name: 'webhook:endpoint:create', description: 'Create a webhook endpoint (console twin of POST /api/admin/webhook_endpoints)')]
 final class EndpointCreateCommand extends AbstractEndpointWriteCommand
@@ -32,8 +33,13 @@ final class EndpointCreateCommand extends AbstractEndpointWriteCommand
             through the admin API before anything is written. The secret is required;
             it is never printed, the output shows <info>********</info> and <info>secretChangedAt</info>.
 
-              <info>%command.full_name% gitlab-main --ask-secret --ip-allowlist=192.0.2.0/24</info>
-              <info>%command.full_name% partner --source-type=standard_webhooks --secret="$WEBHOOK_SECRET" --rate-limit=30</info>
+            The mode is required, there is no default: <info>--mode=process</info> filters the
+            events (allowlist, rate limit per actor, confidentiality and noise) and routes
+            them; <info>--mode=handler</info> hands every new event once to the delivery handlers
+            of the application.
+
+              <info>%command.full_name% gitlab-main --mode=process --ask-secret --ip-allowlist=192.0.2.0/24</info>
+              <info>%command.full_name% partner --mode=handler --source-type=standard_webhooks --secret="$WEBHOOK_SECRET" --rate-limit=30</info>
 
             Secret formats: at least 32 characters from A-Z, a-z, 0-9, "_" and "-", or a
             Standard Webhooks secret ("whsec_" followed by base64).
@@ -56,3 +62,5 @@ final class EndpointCreateCommand extends AbstractEndpointWriteCommand
         return $this->write($endpoint, true, $io);
     }
 }
+
+// - revised 2026-12-03 (required --mode)

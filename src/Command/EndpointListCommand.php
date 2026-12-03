@@ -70,6 +70,7 @@ final class EndpointListCommand extends AbstractEndpointCommand
                 (string) $endpoint->getId(),
                 $endpoint->getSlug(),
                 $endpoint->getSourceType(),
+                $endpoint->getMode() ?? '-',
                 $endpoint->isActive() ? 'yes' : 'no',
                 $endpoint->getSecret() ?? '-',
                 self::formatTime($endpoint->getSecretChangedAt()),
@@ -78,9 +79,11 @@ final class EndpointListCommand extends AbstractEndpointCommand
                 self::formatLimit($endpoint->getBodyCap(), $endpoint->effectiveBodyCap($this->defaultBodyCap)),
             ];
         }
-        $io->table(['ID', 'Slug', 'Source type', 'Active', 'Secret', 'Secret changed', 'IP allowlist', 'Rate limit', 'Body cap'], $rows);
+        $io->table(['ID', 'Slug', 'Source type', 'Mode', 'Active', 'Secret', 'Secret changed', 'IP allowlist', 'Rate limit', 'Body cap'], $rows);
         $io->writeln(\sprintf('%d row(s).', \count($rows)));
 
         return self::SUCCESS;
     }
 }
+
+// - revised 2026-12-03 (mode column)

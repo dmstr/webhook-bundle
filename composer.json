@@ -42,6 +42,7 @@
         "symfony/rate-limiter": "^7.4",
         "symfony/remote-event": "^7.4",
         "symfony/serializer": "^7.4",
+        "symfony/type-info": "^7.4",
         "symfony/uid": "^7.4",
         "symfony/validator": "^7.4",
         "symfony/webhook": "^7.4"

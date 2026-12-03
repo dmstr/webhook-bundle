@@ -18,6 +18,7 @@ use ApiPlatform\Metadata\Patch;
 use ApiPlatform\Metadata\Post;
 use ApiPlatform\OpenApi\Model\Operation as OpenApiOperation;
 use Dmstr\ApiConfiguration\Entity\ApiConfiguration;
+use Dmstr\Webhook\Model\EndpointMode;
 use Dmstr\Webhook\OpenApi\OpenApiTag;
 use Dmstr\Webhook\Security\WebhookPermissions;
 use Dmstr\Webhook\State\WebhookEndpointProcessor;
@@ -30,6 +31,9 @@ use Doctrine\ORM\Mapping as ORM;
 use Gedmo\Mapping\Annotation as Gedmo;
 use Symfony\Bridge\Doctrine\Validator\Constraints\UniqueEntity;
 use Symfony\Component\Serializer\Attribute\Groups;
+use Symfony\Component\TypeInfo\Type\BuiltinType;
+use Symfony\Component\TypeInfo\Type\NullableType;
+use Symfony\Component\TypeInfo\TypeIdentifier;
 use Symfony\Component\Uid\Uuid;
 use Symfony\Component\Validator\Constraints as Assert;
 
@@ -38,6 +42,8 @@ use Symfony\Component\Validator\Constraints as Assert;
  *
  * - slug, sourceType: the URL segment and the adapter that parses and
  *   verifies deliveries (an enabled source of `dmstr_webhook.adapters`).
+ * - mode: `process` or `handler` ({@see EndpointMode}); required when the
+ *   endpoint is created, there is no default.
  * - secret: write-only. Stored encrypted (`secretCiphertext`, never audited)
  *   and read as the mask `********` in every response. On update an omitted
  *   secret or the mask keeps the stored value, a new value replaces it and
@@ -48,7 +54,10 @@ use Symfony\Component\Validator\Constraints as Assert;
  * - actorId, actorHandle: the endpoint's own identity in the source (loop
  *   protection and mention trigger of the adapter).
  * - allowedActorIds, actorRateLimit: the actors that may trigger a run and
- *   their runs per hour; stored here, applied by a later stage.
+ *   their events per hour, applied by the intake in the mode `process`
+ *   ({@see \Dmstr\Webhook\Intake\EventFilter},
+ *   {@see \Dmstr\Webhook\Intake\ActorRateLimiter}); an empty allowlist
+ *   allows nobody.
  * - ipAllowlist: sender addresses and CIDR ranges (IPv4, IPv6); a non-empty
  *   list rejects other senders with 403, an empty list filters nothing.
  * - flowableConnection, replyConnection: connections of
@@ -81,7 +90,7 @@ use Symfony\Component\Validator\Constraints as Assert;
     description: <<<'MD'
         A webhook endpoint receives the deliveries of one source under its own URL `/webhook/<slug>`.
 
-        Each endpoint names its source type (the adapter that verifies and parses a delivery), holds the secret the source authenticates with (write-only, always shown as `********`), an optional allowlist of sender addresses, its limits, and the connections later processing uses. An inactive endpoint answers 404.
+        Each endpoint names its source type (the adapter that verifies and parses a delivery) and its mode (`process` or `handler`, required on create), holds the secret the source authenticates with (write-only, always shown as `********`), an optional allowlist of sender addresses, its limits, and the connections later processing uses. An inactive endpoint answers 404.
 
         Related: every accepted delivery becomes a **WebhookEvent**.
         MD,
@@ -103,10 +112,12 @@ class WebhookEndpoint
 
     /** What every response shows for a stored secret, and what a form sends back to keep it. */
     public const string MASK = '********';
+    private const string MODE_DESCRIPTION = 'Required on create, no default. `process`: the allowlist, the rate limit per actor, the confidentiality and noise filters and the routing decide what happens with an event. `handler`: every new event goes once to the delivery handlers of the application, which set its final status.';
     private const string SECRET_DESCRIPTION = 'Secret the source authenticates with (header token, secret path segment, or Standard Webhooks signing secret). Write-only: every response shows `********`. Omit it or send `********` to keep the stored secret; a new value rotates it; `null` is rejected (422). Format: at least 32 characters from A-Z, a-z, 0-9, `_`, `-`, or `whsec_` plus base64 (Standard Webhooks).';
 
     public const int MAX_SLUG_LENGTH = 100;
     public const int MAX_SOURCE_TYPE_LENGTH = 50;
+    public const int MAX_MODE_LENGTH = 20;
     public const int MAX_ACTOR_LENGTH = 190;
     public const int MAX_REFERENCE_LENGTH = 255;
     public const string SLUG_PATTERN = '/^[a-z0-9]+(?:-[a-z0-9]+)*\z/';
@@ -140,6 +151,31 @@ class WebhookEndpoint
     #[Groups([self::GROUP_READ, self::GROUP_WRITE])]
     #[Gedmo\Versioned]
     private string $sourceType = WebhookBundle::DEFAULT_ADAPTER;
+
+    /**
+     * `process` or `handler` ({@see EndpointMode}). A string rather than the
+     * enum, so an unknown value is a validation error (422) and not a
+     * denormalization error; null only on a new endpoint that has not been
+     * given a mode yet, which validation rejects.
+     *
+     * `nativeType` declares the PHP type `?string` to API Platform: the
+     * column is NOT NULL, so the Doctrine type extractor (asked before
+     * reflection) reports a non-nullable string, and the serializer would
+     * reject `"mode": null` with 400 instead of letting validation answer
+     * 422 at `mode`.
+     */
+    #[ORM\Column(type: Types::STRING, length: self::MAX_MODE_LENGTH)]
+    #[Assert\NotNull(message: 'Choose the mode of the endpoint: process or handler.')]
+    #[Assert\Choice(callback: [EndpointMode::class, 'values'], message: 'The mode must be process or handler.')]
+    #[ApiProperty(
+        description: self::MODE_DESCRIPTION,
+        required: true,
+        nativeType: new NullableType(new BuiltinType(TypeIdentifier::STRING)),
+        schema: ['type' => 'string', 'enum' => [EndpointMode::Process->value, EndpointMode::Handler->value], 'description' => self::MODE_DESCRIPTION],
+    )]
+    #[Groups([self::GROUP_READ, self::GROUP_WRITE])]
+    #[Gedmo\Versioned]
+    private ?string $mode = null;
 
     /**
      * The new plain secret sent through the API or the console, until
@@ -298,6 +334,30 @@ class WebhookEndpoint
         $this->sourceType = $sourceType;
 
         return $this;
+    }
+
+    /** `process`, `handler`, or null on a new endpoint without a mode yet. */
+    public function getMode(): ?string
+    {
+        return $this->mode;
+    }
+
+    /** Stored as sent; the validator rejects null and unknown values. */
+    public function setMode(?string $mode): self
+    {
+        $this->mode = $mode;
+
+        return $this;
+    }
+
+    public function isProcessMode(): bool
+    {
+        return EndpointMode::Process->value === $this->mode;
+    }
+
+    public function isHandlerMode(): bool
+    {
+        return EndpointMode::Handler->value === $this->mode;
     }
 
     /** The mask when a secret is stored or pending, otherwise null; never the secret. */
@@ -545,3 +605,7 @@ class WebhookEndpoint
         return $this->updatedAt;
     }
 }
+
+// - revised 2026-12-03 (mode: process or handler, required on create)
+// - revised 2026-12-03 (mode declared ?string to API Platform: null reaches validation)
+// - revised 2026-12-03 (docblock: allowlist and rate limit per actor applied in the mode process)

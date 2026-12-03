@@ -9,7 +9,9 @@ namespace Dmstr\Webhook\Tests\Integration\Intake;
 use Dmstr\Webhook\Adapter\WebhookAdapterRegistry;
 use Dmstr\Webhook\Controller\WebhookIntakeController;
 use Dmstr\Webhook\Intake\DeliveryHandOff;
+use Dmstr\Webhook\Intake\EventStatusTransition;
 use Dmstr\Webhook\Log\WebhookSecretRedactionProcessor;
+use Dmstr\Webhook\Tests\Support\RecordingDeliveryHandler;
 use Symfony\Bundle\FrameworkBundle\Console\Application;
 use Symfony\Bundle\FrameworkBundle\Test\KernelTestCase;
 use Symfony\Component\Console\Tester\CommandTester;
@@ -20,8 +22,8 @@ use Symfony\Component\Routing\RouterInterface;
 /**
  * Wiring of the intake in the test kernel, without database: the route
  * (POST only, optional secret), the adapter registry with the three
- * sources the test kernel enables, the hand-off listener, the console twin
- * and the redaction processor.
+ * sources the test kernel enables, the hand-off listener, the status
+ * transition service, the console twin and the redaction processor.
  */
 final class IntakeWiringTest extends KernelTestCase
 {
@@ -44,12 +46,12 @@ final class IntakeWiringTest extends KernelTestCase
     {
         $registry = self::getContainer()->get(WebhookAdapterRegistry::class);
 
-        foreach (['passthrough', 'passthrough_path', 'standard_webhooks'] as $source) {
+        foreach (['gitlab', 'passthrough', 'passthrough_path', 'standard_webhooks'] as $source) {
             self::assertTrue($registry->has($source), $source);
             self::assertNotNull($registry->get($source), $source);
         }
-        self::assertFalse($registry->has('gitlab'));
-        self::assertNull($registry->get('gitlab'));
+        self::assertFalse($registry->has('not_enabled'));
+        self::assertNull($registry->get('not_enabled'));
     }
 
     public function testHandOffListensOnTerminate(): void
@@ -61,6 +63,16 @@ final class IntakeWiringTest extends KernelTestCase
         $attributes = new \ReflectionMethod(DeliveryHandOff::class, 'onTerminate')->getAttributes(AsEventListener::class);
         self::assertCount(1, $attributes);
         self::assertSame(KernelEvents::TERMINATE, $attributes[0]->newInstance()->event);
+    }
+
+    public function testStatusTransitionServiceAndHandlerTag(): void
+    {
+        $container = self::getContainer();
+        self::assertInstanceOf(EventStatusTransition::class, $container->get(EventStatusTransition::class));
+        // The test kernel's recording handler is tagged through autoconfiguration.
+        $handlers = iterator_to_array((fn (): iterable => $this->handlers)->call($container->get(DeliveryHandOff::class)), false);
+        self::assertCount(1, $handlers);
+        self::assertInstanceOf(RecordingDeliveryHandler::class, $handlers[0]);
     }
 
     public function testConsoleTwinIsRegistered(): void
@@ -100,3 +112,6 @@ final class IntakeWiringTest extends KernelTestCase
         self::assertTrue(self::getContainer()->has(WebhookSecretRedactionProcessor::class));
     }
 }
+
+// - revised 2026-12-03 (status transition service, delivery handler tag)
+// - revised 2026-12-03 (a source that is never enabled for the disabled-adapter case, gitlab is a shipped adapter now)

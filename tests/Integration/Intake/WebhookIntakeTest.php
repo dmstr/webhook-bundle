@@ -447,7 +447,8 @@ final class WebhookIntakeTest extends ApiTestCase
 
     /**
      * An endpoint created through the admin API; its slug. The source type
-     * is `passthrough` unless $fields names another one.
+     * is `passthrough` and the mode `handler` (every new event goes to the
+     * delivery handlers) unless $fields names others.
      *
      * @param array<string, mixed> $fields
      */
@@ -457,7 +458,7 @@ final class WebhookIntakeTest extends ApiTestCase
         // Resolved before the union: in `$a + $b` the left operand wins, so a
         // default on the left would override the requested source type.
         $sourceType = $fields['sourceType'] ?? 'passthrough';
-        $response = $this->api('POST', self::ENDPOINTS, ['slug' => $slug, 'sourceType' => $sourceType] + $fields);
+        $response = $this->api('POST', self::ENDPOINTS, ['slug' => $slug, 'sourceType' => $sourceType] + $fields + ['mode' => 'handler']);
         self::assertSame(201, $response->getStatusCode(), (string) $response->getContent());
         $created = json_decode((string) $response->getContent(), true, 512, \JSON_THROW_ON_ERROR);
         self::assertSame($sourceType, $created['sourceType'] ?? null, 'The endpoint was created with another source type.');
@@ -613,3 +614,5 @@ final class WebhookIntakeTest extends ApiTestCase
         static::ensureKernelShutdown();
     }
 }
+
+// - revised 2026-12-03 (endpoints in mode handler)

@@ -38,6 +38,7 @@ final class EndpointUpdateCommand extends AbstractEndpointWriteCommand
 
               <info>%command.full_name% gitlab-main --ask-secret</info>
               <info>%command.full_name% gitlab-main --active=false</info>
+              <info>%command.full_name% gitlab-main --mode=handler</info>
               <info>%command.full_name% gitlab-main --ip-allowlist= --rate-limit=default</info>
             HELP);
     }
@@ -70,3 +71,5 @@ final class EndpointUpdateCommand extends AbstractEndpointWriteCommand
         return $this->write($endpoint, false, $io);
     }
 }
+
+// - revised 2026-12-03 (--mode example)

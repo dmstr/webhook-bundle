@@ -6,20 +6,37 @@ declare(strict_types=1);
 
 namespace Dmstr\Webhook\Adapter;
 
+use Dmstr\Webhook\Intake\WebhookIntake;
+use Dmstr\Webhook\Model\FilterAttributes;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\RequestMatcher\MethodRequestMatcher;
 use Symfony\Component\HttpFoundation\RequestMatcherInterface;
 use Symfony\Component\Webhook\Client\AbstractRequestParser;
 
 /**
- * Base of the bundle's adapters: POST only, helpers for the dedupe key and
- * the payload of the remote event.
+ * Base of the bundle's adapters: POST only, no filter attributes, helpers
+ * for the dedupe key, the payload of the remote event and the endpoint
+ * handle.
  */
 abstract class AbstractWebhookParser extends AbstractRequestParser implements WebhookAdapterInterface
 {
+    /** None by default; an adapter with route rule attributes overrides this. */
+    public function filterAttributes(): FilterAttributes
+    {
+        return FilterAttributes::none();
+    }
+
     protected function getRequestMatcher(): RequestMatcherInterface
     {
         return new MethodRequestMatcher('POST');
+    }
+
+    /** The endpoint's own handle as the intake passes it to the adapter; null without one. */
+    protected static function endpointHandle(Request $request): ?string
+    {
+        $handle = $request->attributes->get(WebhookIntake::ENDPOINT_HANDLE_ATTRIBUTE);
+
+        return \is_string($handle) && '' !== $handle ? $handle : null;
     }
 
     /** SHA-256 hex of the raw body: the dedupe key of sources without a message id. */
@@ -45,3 +62,5 @@ abstract class AbstractWebhookParser extends AbstractRequestParser implements We
         return \is_array($decoded) ? $decoded : [];
     }
 }
+
+// - revised 2026-12-03 (default filter attributes, endpoint handle helper)

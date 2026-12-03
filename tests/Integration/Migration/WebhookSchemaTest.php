@@ -26,6 +26,8 @@ use Symfony\Bundle\FrameworkBundle\Test\KernelTestCase;
  * collation on MySQL only, and the ORM mapping (with
  * {@see DedupeKeyCollationListener}) reports no difference for both tables,
  * so the Schema API migrations and the entities agree on either platform.
+ * `webhook_endpoint.mode` is NOT NULL without a default, and `webhook_route`
+ * has its unique name per endpoint.
  *
  * Everything is read through DBAL's schema manager, not through
  * `information_schema`, whose layout differs between the platforms.
@@ -36,6 +38,7 @@ final class WebhookSchemaTest extends KernelTestCase
     private const array MIGRATIONS = [
         'Dmstr\\Webhook\\Migrations\\Version20261127220000',
         'Dmstr\\Webhook\\Migrations\\Version20261201180000',
+        'Dmstr\\Webhook\\Migrations\\Version20261203182500',
     ];
 
     protected function setUp(): void
@@ -62,11 +65,29 @@ final class WebhookSchemaTest extends KernelTestCase
     {
         $schemaManager = $this->connection()->createSchemaManager();
 
-        self::assertTrue($schemaManager->tablesExist(['webhook_endpoint', 'webhook_event']));
+        self::assertTrue($schemaManager->tablesExist(['webhook_endpoint', 'webhook_event', 'webhook_route']));
         $indexes = $schemaManager->listTableIndexes('webhook_event');
         self::assertArrayHasKey('uniq_webhook_event_endpoint_dedupe', $indexes);
         self::assertTrue($indexes['uniq_webhook_event_endpoint_dedupe']->isUnique());
         self::assertSame(['endpoint_id', 'dedupe_key'], $indexes['uniq_webhook_event_endpoint_dedupe']->getColumns());
+    }
+
+    public function testTheModeColumnHasNoDefault(): void
+    {
+        $mode = $this->connection()->createSchemaManager()->introspectTable('webhook_endpoint')->getColumn('mode');
+
+        self::assertTrue($mode->getNotnull());
+        self::assertNull($mode->getDefault());
+        self::assertSame(20, $mode->getLength());
+    }
+
+    public function testTheRouteNameIsUniquePerEndpoint(): void
+    {
+        $indexes = $this->connection()->createSchemaManager()->listTableIndexes('webhook_route');
+
+        self::assertArrayHasKey('uniq_webhook_route_endpoint_name', $indexes);
+        self::assertTrue($indexes['uniq_webhook_route_endpoint_name']->isUnique());
+        self::assertSame(['endpoint_id', 'name'], $indexes['uniq_webhook_route_endpoint_name']->getColumns());
     }
 
     /**
@@ -126,7 +147,7 @@ final class WebhookSchemaTest extends KernelTestCase
         $statements = (new SchemaTool($entityManager))->getUpdateSchemaSql($entityManager->getMetadataFactory()->getAllMetadata());
 
         foreach ($statements as $statement) {
-            self::assertDoesNotMatchRegularExpression('/\bwebhook_(endpoint|event)\b/', $statement);
+            self::assertDoesNotMatchRegularExpression('/\bwebhook_(endpoint|event|route)\b/', $statement);
         }
     }
 
@@ -141,3 +162,4 @@ final class WebhookSchemaTest extends KernelTestCase
 }
 
 // - revised 2026-12-01 (PostgreSQL and MySQL: schema manager instead of information_schema, second migration, payload type, dedupe key collation)
+// - revised 2026-12-03 (endpoint mode column, webhook_route)
