@@ -6,6 +6,7 @@ declare(strict_types=1);
 
 namespace Dmstr\Webhook\Tests\Support;
 
+use Dmstr\Webhook\Adapter\Basecamp4Parser;
 use Dmstr\Webhook\Adapter\GitlabParser;
 use Dmstr\Webhook\Adapter\PassthroughParser;
 use Dmstr\Webhook\Adapter\PassthroughPathParser;
@@ -109,7 +110,7 @@ final class IntakeHarness
     }
 
     /**
-     * The adapters of the harness by source: the bundle's four (`gitlab`
+     * The adapters of the harness by source: the bundle's five (`gitlab`
      * with the fixtures of {@see GitlabFixtures}) and the test adapters
      * `test_context` and `test_actorless`.
      *
@@ -118,6 +119,7 @@ final class IntakeHarness
     public static function adapters(MockClock $clock): array
     {
         return [
+            Basecamp4Parser::SOURCE => static fn (): Basecamp4Parser => new Basecamp4Parser(),
             GitlabParser::SOURCE => static fn (): GitlabParser => new GitlabParser(),
             PassthroughParser::SOURCE => static fn (): PassthroughParser => new PassthroughParser(),
             PassthroughPathParser::SOURCE => static fn (): PassthroughPathParser => new PassthroughPathParser(),
@@ -274,3 +276,4 @@ final class IntakeHarness
 }
 
 // - revised 2026-12-03 (GitLab adapter registered)
+// - revised 2026-12-03 (Basecamp 4 adapter registered)

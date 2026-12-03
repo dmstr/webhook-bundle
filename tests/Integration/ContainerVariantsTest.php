@@ -6,6 +6,7 @@ declare(strict_types=1);
 
 namespace Dmstr\Webhook\Tests\Integration;
 
+use Dmstr\Webhook\Adapter\Basecamp4Parser;
 use Dmstr\Webhook\Adapter\GitlabParser;
 use Dmstr\Webhook\Adapter\StandardWebhooksParser;
 use Dmstr\Webhook\Adapter\WebhookAdapterRegistry;
@@ -31,7 +32,7 @@ use Symfony\Component\Webhook\Exception\RejectWebhookException;
  *   builds and the adapter falls back to the system time;
  * - without a lock factory and without MonologBundle (both suggested only)
  *   the container builds and the intake services are complete, the GitLab
- *   adapter included.
+ *   and Basecamp 4 adapters included.
  */
 final class ContainerVariantsTest extends KernelTestCase
 {
@@ -81,8 +82,9 @@ final class ContainerVariantsTest extends KernelTestCase
         self::assertNull(new \ReflectionProperty(SlidingWindowLimiter::class, 'lockFactory')->getValue(new \ReflectionProperty(EndpointRateLimiter::class, 'limiter')->getValue($container->get(EndpointRateLimiter::class))));
         self::assertInstanceOf(WebhookIntake::class, $container->get(WebhookIntake::class));
         self::assertTrue($container->get(WebhookAdapterRegistry::class)->has('passthrough'));
-        // The GitLab adapter needs none of the optional services.
+        // The GitLab and Basecamp 4 adapters need none of the optional services.
         self::assertInstanceOf(GitlabParser::class, $container->get(WebhookAdapterRegistry::class)->get(GitlabParser::SOURCE));
+        self::assertInstanceOf(Basecamp4Parser::class, $container->get(WebhookAdapterRegistry::class)->get(Basecamp4Parser::SOURCE));
         // Without MonologBundle nothing uses the redaction processor, so the
         // container drops the unused private service.
         self::assertFalse($container->has(WebhookSecretRedactionProcessor::class));
@@ -116,3 +118,4 @@ final class ContainerVariantsTest extends KernelTestCase
 }
 
 // - revised 2026-12-03 (GitLab adapter in the minimal variant)
+// - revised 2026-12-03 (Basecamp 4 adapter in the minimal variant)

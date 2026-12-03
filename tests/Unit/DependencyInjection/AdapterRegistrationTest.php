@@ -6,6 +6,7 @@ declare(strict_types=1);
 
 namespace Dmstr\Webhook\Tests\Unit\DependencyInjection;
 
+use Dmstr\Webhook\Adapter\Basecamp4Parser;
 use Dmstr\Webhook\Adapter\GitlabParser;
 use Dmstr\Webhook\Adapter\PassthroughParser;
 use Dmstr\Webhook\Adapter\PassthroughPathParser;
@@ -29,6 +30,7 @@ use Symfony\Component\DependencyInjection\ContainerBuilder;
 final class AdapterRegistrationTest extends TestCase
 {
     private const array ADAPTERS = [
+        'basecamp4' => Basecamp4Parser::class,
         'gitlab' => GitlabParser::class,
         'passthrough' => PassthroughParser::class,
         'passthrough_path' => PassthroughPathParser::class,
@@ -41,7 +43,10 @@ final class AdapterRegistrationTest extends TestCase
     public static function configurations(): iterable
     {
         yield 'defaults' => [[], ['passthrough']];
-        yield 'all enabled' => [['gitlab' => true, 'passthrough_path' => true, 'standard_webhooks' => true], ['gitlab', 'passthrough', 'passthrough_path', 'standard_webhooks']];
+        yield 'all enabled' => [['basecamp4' => true, 'gitlab' => true, 'passthrough_path' => true, 'standard_webhooks' => true], ['basecamp4', 'gitlab', 'passthrough', 'passthrough_path', 'standard_webhooks']];
+        yield 'basecamp4 enabled' => [['basecamp4' => true], ['basecamp4', 'passthrough']];
+        yield 'basecamp4 switched off' => [['basecamp4' => false, 'gitlab' => true], ['gitlab', 'passthrough']];
+        yield 'only basecamp4' => [['basecamp4' => true, 'passthrough' => false], ['basecamp4']];
         yield 'gitlab enabled' => [['gitlab' => true], ['gitlab', 'passthrough']];
         yield 'gitlab switched off' => [['gitlab' => false, 'standard_webhooks' => true], ['passthrough', 'standard_webhooks']];
         yield 'only gitlab' => [['gitlab' => true, 'passthrough' => false], ['gitlab']];
@@ -94,3 +99,4 @@ final class AdapterRegistrationTest extends TestCase
 }
 
 // - revised 2026-12-03 (GitLab adapter: registered only when enabled)
+// - revised 2026-12-03 (Basecamp 4 adapter: registered only when enabled)

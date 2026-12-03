@@ -46,7 +46,7 @@ final class IntakeWiringTest extends KernelTestCase
     {
         $registry = self::getContainer()->get(WebhookAdapterRegistry::class);
 
-        foreach (['gitlab', 'passthrough', 'passthrough_path', 'standard_webhooks'] as $source) {
+        foreach (['basecamp4', 'gitlab', 'passthrough', 'passthrough_path', 'standard_webhooks'] as $source) {
             self::assertTrue($registry->has($source), $source);
             self::assertNotNull($registry->get($source), $source);
         }
@@ -115,3 +115,4 @@ final class IntakeWiringTest extends KernelTestCase
 
 // - revised 2026-12-03 (status transition service, delivery handler tag)
 // - revised 2026-12-03 (a source that is never enabled for the disabled-adapter case, gitlab is a shipped adapter now)
+// - revised 2026-12-03 (Basecamp 4 adapter in the registry)
