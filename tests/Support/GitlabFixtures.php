@@ -7,13 +7,11 @@ declare(strict_types=1);
 namespace Dmstr\Webhook\Tests\Support;
 
 use Dmstr\Webhook\Adapter\GitlabParser;
-use Dmstr\Webhook\Intake\WebhookIntake;
 use Symfony\Component\HttpFoundation\Request;
-use Symfony\Component\Yaml\Yaml;
 
 /**
  * The anonymised GitLab 15.11 deliveries under `tests/Fixtures/gitlab/`,
- * one YAML file per delivery:
+ * one YAML file per delivery, loaded through a {@see FixtureSet}:
  *
  *     # file generated with AI assistance: …
  *     # GitLab 15.11 delivery, anonymised: <what it is>
@@ -49,8 +47,16 @@ final class GitlabFixtures
     public const int MERGE_REQUEST_IID = 12;
     public const int ISSUE_IID = 3;
 
-    /** @var array<string, array{origin: string, headers: array<string, string>, body: string}> */
-    private static array $loaded = [];
+    /** The free-text fields of a GitLab payload ({@see self::texts()}). */
+    public const array TEXT_KEYS = ['note', 'description', 'title', 'message'];
+
+    private static ?FixtureSet $set = null;
+
+    /** The fixture files of {@see self::DIR}. */
+    public static function set(): FixtureSet
+    {
+        return self::$set ??= new FixtureSet(self::DIR, 'GitLab');
+    }
 
     /**
      * The fixture names (file names without `.yaml`), sorted.
@@ -59,10 +65,7 @@ final class GitlabFixtures
      */
     public static function names(): array
     {
-        $names = array_map(static fn (string $file): string => basename($file, '.yaml'), glob(self::DIR.'/*.yaml') ?: []);
-        sort($names);
-
-        return $names;
+        return self::set()->names();
     }
 
     /**
@@ -70,24 +73,12 @@ final class GitlabFixtures
      */
     public static function load(string $name): array
     {
-        if (!isset(self::$loaded[$name])) {
-            $data = Yaml::parseFile(self::DIR.'/'.$name.'.yaml');
-            if (!\is_array($data) || !\is_string($data['origin'] ?? null) || !\is_array($data['headers'] ?? null) || !\is_string($data['body'] ?? null)) {
-                throw new \UnexpectedValueException(\sprintf('The GitLab fixture "%s" needs the keys origin, headers and body.', $name));
-            }
-            self::$loaded[$name] = [
-                'origin' => $data['origin'],
-                'headers' => array_map(strval(...), $data['headers']),
-                'body' => $data['body'],
-            ];
-        }
-
-        return self::$loaded[$name];
+        return self::set()->load($name);
     }
 
     public static function body(string $name): string
     {
-        return self::load($name)['body'];
+        return self::set()->body($name);
     }
 
     /**
@@ -97,10 +88,7 @@ final class GitlabFixtures
      */
     public static function payload(string $name): array
     {
-        $payload = json_decode(self::body($name), true, 512, \JSON_THROW_ON_ERROR);
-        \assert(\is_array($payload));
-
-        return $payload;
+        return self::set()->payload($name);
     }
 
     /**
@@ -113,7 +101,7 @@ final class GitlabFixtures
      */
     public static function headers(string $name, array $overrides = []): array
     {
-        return array_filter(array_merge(self::load($name)['headers'], $overrides), static fn (?string $value): bool => null !== $value);
+        return self::set()->headers($name, $overrides);
     }
 
     /**
@@ -125,13 +113,7 @@ final class GitlabFixtures
      */
     public static function request(string $name, ?string $handle = self::BOT_HANDLE, array $headers = [], ?string $body = null): Request
     {
-        $request = Request::create('/webhook/gitlab', 'POST', content: $body ?? self::body($name));
-        foreach (self::headers($name, $headers) as $header => $value) {
-            $request->headers->set($header, $value);
-        }
-        $request->attributes->set(WebhookIntake::ENDPOINT_HANDLE_ATTRIBUTE, $handle);
-
-        return $request;
+        return self::set()->request($name, '/webhook/gitlab', $handle, $headers, $body);
     }
 
     /**
@@ -144,14 +126,7 @@ final class GitlabFixtures
      */
     public static function texts(array $payload): array
     {
-        $texts = [];
-        array_walk_recursive($payload, static function (mixed $value, int|string $key) use (&$texts): void {
-            if (\in_array($key, ['note', 'description', 'title', 'message'], true) && \is_string($value) && \strlen(trim($value)) >= 4) {
-                $texts[] = trim($value);
-            }
-        });
-
-        return array_values(array_unique($texts));
+        return FixtureSet::texts($payload, self::TEXT_KEYS);
     }
 
     /** The `X-Gitlab-Event` of a fixture. */
@@ -160,3 +135,5 @@ final class GitlabFixtures
         return self::load($name)['headers'][GitlabParser::EVENT_HEADER];
     }
 }
+
+// - revised 2026-12-03 (loading through the source-neutral FixtureSet)

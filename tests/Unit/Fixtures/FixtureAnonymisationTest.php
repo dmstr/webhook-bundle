@@ -6,6 +6,8 @@ declare(strict_types=1);
 
 namespace Dmstr\Webhook\Tests\Unit\Fixtures;
 
+use Dmstr\Webhook\Tests\Support\Basecamp4Fixtures;
+use Dmstr\Webhook\Tests\Support\FixtureSet;
 use Dmstr\Webhook\Tests\Support\GitlabFixtures;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
@@ -13,113 +15,198 @@ use Symfony\Component\Yaml\Yaml;
 
 /**
  * Guards the anonymisation of the fixtures under `tests/Fixtures/`, which
- * are derived from real deliveries but published with this package.
+ * are derived from real deliveries (or, for Basecamp 4, built from the
+ * source's documentation) and published with this package. Every
+ * source with fixtures is one entry of {@see self::sources()}; every
+ * fixture file belongs to one of them.
  *
  * Layer 1, always on: structural rules every fixture file must meet,
  * without naming any real value (the package is public, so the rules may
- * not contain what they guard against): only neutral hosts in URLs, SSH
- * remotes, e-mail addresses and the `X-Gitlab-Instance` header; no
- * placeholder that a source writes for a redacted value; no avatar
- * service; ASCII only; every fixture says whether it is captured or
- * derived; every token is a fixture token.
+ * not contain what they guard against): only the source's neutral hosts in
+ * URLs, SSH remotes, e-mail addresses and headers such as
+ * `X-Gitlab-Instance`; no placeholder that a source writes for a redacted
+ * value; no avatar service; ASCII only; every fixture says whether it is
+ * captured, documented or derived; the source's headers carry fixture values only
+ * (e.g. every token is a fixture token).
  *
- * Layer 2, local only: with the environment variable
- * {@see self::CAPTURES_ENV} pointing to a directory of raw captures (files
- * `*.txt` with a `=== HEADERS ===` and a `=== BODY ===` section, the body as
- * JSON), every value of those captures (string values, numbers of four or
- * more digits, UUIDs, SHAs, URL hosts and URL path segments, header values)
- * that is not on {@see self::STRUCTURAL} must not occur in any fixture.
- * Without the variable the test is skipped. Run it in the container with
- * the directory mounted read-only, e.g.
+ * Layer 2, local only: with the source's environment variable
+ * (`capturesEnv`, for GitLab `WEBHOOK_RAW_CAPTURES_DIR`) pointing to a
+ * directory of raw captures (files `*.txt` with a `=== HEADERS ===` and a
+ * `=== BODY ===` section, the body as JSON), every value of those captures
+ * (string values, numbers of four or more digits, UUIDs, SHAs, URL hosts
+ * and URL path segments, header values) that is not one of the source's
+ * `structural` values must not occur in any fixture. Without the variable
+ * the test of that source is skipped. Run it in the container with the
+ * directory mounted read-only, e.g.
  * `docker compose run --rm -v <dir>:/captures:ro -e WEBHOOK_RAW_CAPTURES_DIR=/captures …`.
  */
 final class FixtureAnonymisationTest extends TestCase
 {
-    public const string CAPTURES_ENV = 'WEBHOOK_RAW_CAPTURES_DIR';
-
     private const string FIXTURES = __DIR__.'/../../Fixtures';
 
-    /** Hosts a fixture may name; any other host fails. */
-    private const array ALLOWED_HOSTS = ['example.com', 'gitlab.example.com'];
+    /** Shorter values of a capture are not compared at all. */
+    private const int MIN_LENGTH = 4;
 
     /**
-     * Values of the captures that are structural constants of the source
-     * (event names, enum values, product strings, field defaults), not data
-     * of a person, a project or an installation. Shorter values than
-     * {@see self::MIN_LENGTH} are not compared at all.
+     * The sources with fixtures; adding a source means adding one entry:
+     *  - `fixtures`: its {@see FixtureSet},
+     *  - `minFixtures`: the least number of fixture files,
+     *  - `allowedHosts`: the hosts a fixture may name; any other host fails,
+     *  - `headers`: headers every fixture carries with exactly this value,
+     *  - `headerPatterns`: headers every fixture carries matching this
+     *    regular expression,
+     *  - `cleanSample`: a fixture line the structural rules accept,
+     *  - `capturesEnv`: the environment variable of the raw captures
+     *    directory (layer 2),
+     *  - `structural`: values of the captures that are structural constants
+     *    of the source (event names, enum values, product strings, field
+     *    defaults, URL path keywords), not data of a person, a project or
+     *    an installation.
+     *
+     * @return array<string, array{fixtures: FixtureSet, minFixtures: int, allowedHosts: list<string>, headers: array<string, string>, headerPatterns: array<string, string>, cleanSample: string, capturesEnv: string, structural: list<string>}>
      */
-    private const array STRUCTURAL = [
-        'application/json', 'GitLab/15.11.13',
-        'Note Hook', 'Confidential Note Hook', 'Merge Request Hook', 'Tag Push Hook',
-        'note', 'confidential_note', 'merge_request', 'tag_push',
-        'MergeRequest', 'Issue', 'DiscussionNote', 'ProjectLabel',
-        'open', 'opened', 'update', 'approved', 'unknown',
-        'preparing', 'unchecked', 'checking', 'cannot_be_merged', 'broken_status',
-        '0000000000000000000000000000000000000000',
-        // URL path keywords of the source.
-        'avatar', 'merge_requests', 'issues', 'commit',
-    ];
-    private const int MIN_LENGTH = 4;
+    private static function sources(): array
+    {
+        return [
+            'gitlab' => [
+                'fixtures' => GitlabFixtures::set(),
+                'minFixtures' => 19,
+                'allowedHosts' => ['example.com', 'gitlab.example.com'],
+                'headers' => [
+                    'X-Gitlab-Token' => GitlabFixtures::TOKEN,
+                    'X-Gitlab-Instance' => 'https://gitlab.example.com',
+                ],
+                'headerPatterns' => [
+                    'X-Gitlab-Event-UUID' => '/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/',
+                ],
+                'cleanSample' => '"web_url": "https://gitlab.example.com/a/b", "email": "ann@example.com", "note": "@agent-example hi"',
+                'capturesEnv' => 'WEBHOOK_RAW_CAPTURES_DIR',
+                'structural' => [
+                    'application/json', 'GitLab/15.11.13',
+                    'Note Hook', 'Confidential Note Hook', 'Merge Request Hook', 'Tag Push Hook',
+                    'note', 'confidential_note', 'merge_request', 'tag_push',
+                    'MergeRequest', 'Issue', 'DiscussionNote', 'ProjectLabel',
+                    'open', 'opened', 'update', 'approved', 'unknown',
+                    'preparing', 'unchecked', 'checking', 'cannot_be_merged', 'broken_status',
+                    '0000000000000000000000000000000000000000',
+                    // URL path keywords of the source.
+                    'avatar', 'merge_requests', 'issues', 'commit',
+                ],
+            ],
+            // No recorded deliveries: every fixture is documented or derived,
+            // every value invented; layer 2 runs only once captures exist.
+            'basecamp4' => [
+                'fixtures' => Basecamp4Fixtures::set(),
+                'minFixtures' => 17,
+                'allowedHosts' => ['basecamp.example.com', 'example.com'],
+                'headers' => [
+                    'Content-Type' => 'application/json',
+                    'User-Agent' => 'Basecamp3 Webhook',
+                ],
+                'headerPatterns' => [
+                    'X-Request-Id' => '/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/',
+                ],
+                'cleanSample' => '"app_url": "https://basecamp.example.com/4107733/buckets/70200001/messages/62000001", "avatar_url": "https://basecamp.example.com/4107733/people/88000031/avatar", "email_address": "ann@example.com", "content": "<div>Sample <a href=\\"https://example.com/a\\">link</a></div>"',
+                'capturesEnv' => 'WEBHOOK_RAW_CAPTURES_DIR_BASECAMP4',
+                'structural' => [
+                    'application/json', 'Basecamp3 Webhook',
+                    'Message', 'Comment', 'Kanban::Card', 'Kanban::Column', 'Kanban::Step', 'Message::Board',
+                    'Todo', 'Todolist', 'Document', 'Upload', 'Question', 'Schedule::Entry', 'Vault',
+                    'Project', 'User', 'Agent', 'active', 'archived', 'trashed', 'Etc/UTC',
+                    'message_created', 'message_content_updated', 'message_title_updated', 'message_trashed',
+                    'comment_created', 'kanban_card_created', 'kanban_card_moved', 'todo_created', 'todo_completed',
+                    'notified_recipient_ids',
+                    // URL path keywords of the source.
+                    'buckets', 'messages', 'message_boards', 'comments', 'card_tables', 'cards', 'columns',
+                    'recordings', 'subscription', 'people', 'avatar', 'todos', 'todolists', 'webhooks',
+                ],
+            ],
+        ];
+    }
 
     /**
      * @return iterable<string, array{string}>
      */
+    public static function sourceNames(): iterable
+    {
+        foreach (array_keys(self::sources()) as $source) {
+            yield $source => [$source];
+        }
+    }
+
+    /**
+     * Every fixture file of every source, by its path under `tests/Fixtures/`.
+     *
+     * @return iterable<string, array{string, string}>
+     */
     public static function fixtureFiles(): iterable
     {
-        $iterator = new \RecursiveIteratorIterator(new \RecursiveDirectoryIterator(self::FIXTURES, \FilesystemIterator::SKIP_DOTS));
-        $files = [];
-        foreach ($iterator as $file) {
-            if ($file instanceof \SplFileInfo && $file->isFile()) {
-                $files[] = $file->getPathname();
+        $root = (string) realpath(self::FIXTURES);
+        foreach (self::sources() as $source => $definition) {
+            foreach (self::filesUnder($definition['fixtures']->dir) as $file) {
+                yield substr($file, \strlen($root) + 1) => [$source, $file];
             }
         }
-        sort($files);
-        foreach ($files as $file) {
-            yield substr($file, \strlen(self::FIXTURES) + 1) => [$file];
-        }
     }
 
-    public function testThereAreGitlabFixtures(): void
+    public function testEveryFixtureFileBelongsToASource(): void
     {
-        self::assertGreaterThanOrEqual(19, \count(GitlabFixtures::names()));
+        $owned = array_map(static fn (array $row): string => $row[1], iterator_to_array(self::fixtureFiles(), false));
+        sort($owned);
+
+        self::assertSame(self::filesUnder(self::FIXTURES), $owned);
+    }
+
+    #[DataProvider('sourceNames')]
+    public function testThereAreFixtures(string $source): void
+    {
+        $definition = self::sources()[$source];
+        self::assertGreaterThanOrEqual($definition['minFixtures'], \count($definition['fixtures']->names()));
     }
 
     #[DataProvider('fixtureFiles')]
-    public function testLayer1StructuralRules(string $file): void
+    public function testLayer1StructuralRules(string $source, string $file): void
     {
         $content = (string) file_get_contents($file);
-        self::assertSame([], self::structuralViolations($content), basename($file));
+        self::assertSame([], self::structuralViolations($content, self::sources()[$source]['allowedHosts']), basename($file));
     }
 
     #[DataProvider('fixtureFiles')]
-    public function testLayer1GitlabFixtureShape(string $file): void
+    public function testLayer1FixtureShape(string $source, string $file): void
     {
-        if (!str_starts_with(basename(\dirname($file)), 'gitlab') || !str_ends_with($file, '.yaml')) {
-            self::markTestSkipped('Not a GitLab fixture.');
+        if (!str_ends_with($file, '.yaml')) {
+            self::markTestSkipped('Not a YAML fixture.');
         }
+        $definition = self::sources()[$source];
         $content = (string) file_get_contents($file);
         self::assertMatchesRegularExpression('/\A# file generated with AI assistance: Claude Code - \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC\n/', $content);
 
         $data = Yaml::parse($content);
         self::assertIsArray($data);
-        self::assertSame(['origin', 'headers', 'body'], array_keys($data));
-        self::assertMatchesRegularExpression('/^(captured|derived from [a-z0-9-]+ \(.+\))$/', $data['origin']);
-        if (str_starts_with($data['origin'], 'derived from ')) {
-            $source = explode(' ', $data['origin'])[2];
-            self::assertFileExists(\dirname($file).'/'.$source.'.yaml', 'derived from an existing fixture');
+        self::assertSame(FixtureSet::KEYS, array_keys($data));
+        self::assertMatchesRegularExpression(FixtureSet::ORIGIN_PATTERN, $data['origin']);
+        $derivedFrom = FixtureSet::derivedFrom($data['origin']);
+        if (null !== $derivedFrom) {
+            self::assertFileExists(\dirname($file).'/'.$derivedFrom.'.yaml', 'derived from an existing fixture');
         }
-        self::assertSame(GitlabFixtures::TOKEN, $data['headers']['X-Gitlab-Token'] ?? null);
-        self::assertSame('https://gitlab.example.com', $data['headers']['X-Gitlab-Instance'] ?? null);
-        self::assertMatchesRegularExpression('/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/', $data['headers']['X-Gitlab-Event-UUID'] ?? '');
+        foreach ($definition['headers'] as $header => $value) {
+            self::assertSame($value, $data['headers'][$header] ?? null, $header);
+        }
+        foreach ($definition['headerPatterns'] as $header => $pattern) {
+            self::assertMatchesRegularExpression($pattern, $data['headers'][$header] ?? '', $header);
+        }
         self::assertIsArray(json_decode($data['body'], true, 512, \JSON_THROW_ON_ERROR));
     }
 
     /**
      * The structural rules catch what they must: proven on samples that
-     * break each rule once (none of them a real value).
+     * break each rule once (none of them a real value), with the hosts of
+     * each source.
      */
-    public function testLayer1RulesFireOnBrokenSamples(): void
+    #[DataProvider('sourceNames')]
+    public function testLayer1RulesFireOnBrokenSamples(string $source): void
     {
+        $definition = self::sources()[$source];
         $samples = [
             'redaction placeholder' => '"email": "[REDACTED]"',
             'avatar service' => '"avatar_url": "https://www.gravatar.com/avatar/0?s=80"',
@@ -128,29 +215,44 @@ final class FixtureAnonymisationTest extends TestCase
             'other e-mail domain' => '"email": "someone@mail.other-host.test"',
             'other instance' => "X-Gitlab-Instance: 'https://gitlab.other-host.test'",
             'not ASCII' => '"name": "J'."\u{fc}".'rgen"',
+            // Basecamp forms: avatar and app URLs, e-mail address fields, HTML content.
+            'avatar on another host' => '"avatar_url": "https://assets.other-host.test/4107733/people/1/avatar"',
+            'app URL on another host' => '"app_url": "https://app.other-host.test/4107733/buckets/1/messages/2"',
+            'API URL on another host' => '"url": "https://api.other-host.test/4107733/buckets/1/messages/2.json"',
+            'e-mail address field' => '"email_address": "someone@other-host.test"',
+            'link in HTML content' => '"content": "<div><a href=\\"https://www.other-host.test/x\\">x</a></div>"',
+            'e-mail in HTML content' => '"content": "<div>Write to someone@other-host.test</div>"',
+            'not ASCII in HTML content' => '"content": "<div>Caf'."\u{e9}".'</div>"',
         ];
         foreach ($samples as $name => $sample) {
-            self::assertNotSame([], self::structuralViolations($sample), $name);
+            self::assertNotSame([], self::structuralViolations($sample, $definition['allowedHosts']), $name);
         }
-        self::assertSame([], self::structuralViolations('"web_url": "https://gitlab.example.com/a/b", "email": "ann@example.com", "note": "@agent-example hi"'));
+        self::assertSame([], self::structuralViolations($definition['cleanSample'], $definition['allowedHosts']));
     }
 
-    public function testLayer2NoValueOfTheRawCapturesInAnyFixture(): void
+    /**
+     * The captures of one source against the fixtures of every source.
+     */
+    #[DataProvider('sourceNames')]
+    public function testLayer2NoValueOfTheRawCapturesInAnyFixture(string $source): void
     {
-        $directory = getenv(self::CAPTURES_ENV);
+        $definition = self::sources()[$source];
+        $directory = getenv($definition['capturesEnv']);
         if (!\is_string($directory) || '' === $directory) {
-            self::markTestSkipped(\sprintf('Set %s to a directory of raw captures (local only, never committed) to compare the fixtures against them.', self::CAPTURES_ENV));
+            self::markTestSkipped(\sprintf('Set %s to a directory of raw captures (local only, never committed) to compare the fixtures against them.', $definition['capturesEnv']));
         }
         $captures = glob(rtrim($directory, '/').'/*.txt') ?: [];
         self::assertNotSame([], $captures, 'No raw captures (*.txt) in '.$directory);
 
         $values = [];
         foreach ($captures as $capture) {
-            $values += self::captureValues((string) file_get_contents($capture));
+            $values += self::captureValues((string) file_get_contents($capture), $definition['structural']);
         }
+        // By path under tests/Fixtures/: sources may use the same file names.
+        $root = (string) realpath(self::FIXTURES);
         $fixtures = [];
-        foreach (self::fixtureFiles() as [$file]) {
-            $fixtures[basename($file)] = (string) file_get_contents($file);
+        foreach (self::filesUnder(self::FIXTURES) as $file) {
+            $fixtures[substr($file, \strlen($root) + 1)] = (string) file_get_contents($file);
         }
 
         $found = [];
@@ -172,9 +274,30 @@ final class FixtureAnonymisationTest extends TestCase
     }
 
     /**
+     * The files under a directory, recursively, as real paths, sorted.
+     *
+     * @return list<string>
+     */
+    private static function filesUnder(string $directory): array
+    {
+        $iterator = new \RecursiveIteratorIterator(new \RecursiveDirectoryIterator((string) realpath($directory), \FilesystemIterator::SKIP_DOTS));
+        $files = [];
+        foreach ($iterator as $file) {
+            if ($file instanceof \SplFileInfo && $file->isFile()) {
+                $files[] = $file->getPathname();
+            }
+        }
+        sort($files);
+
+        return $files;
+    }
+
+    /**
+     * @param list<string> $allowedHosts
+     *
      * @return list<string> the broken rules
      */
-    private static function structuralViolations(string $content): array
+    private static function structuralViolations(string $content, array $allowedHosts): array
     {
         $violations = [];
         if (str_contains($content, '[REDACTED]')) {
@@ -194,7 +317,7 @@ final class FixtureAnonymisationTest extends TestCase
             $hosts[strtolower($host)] = true;
         }
         foreach (array_keys($hosts) as $host) {
-            if (!\in_array($host, self::ALLOWED_HOSTS, true)) {
+            if (!\in_array($host, $allowedHosts, true)) {
                 $violations[] = 'host not on the allow-list: '.$host;
             }
         }
@@ -205,9 +328,11 @@ final class FixtureAnonymisationTest extends TestCase
     /**
      * Every comparable value of one raw capture.
      *
+     * @param list<string> $structural the source's structural values, not compared
+     *
      * @return array<string, true>
      */
-    private static function captureValues(string $capture): array
+    private static function captureValues(string $capture, array $structural): array
     {
         $headers = '';
         $body = $capture;
@@ -257,7 +382,7 @@ final class FixtureAnonymisationTest extends TestCase
             foreach ($candidates as $candidate) {
                 $candidate = trim($candidate);
                 $candidate = preg_replace('/\.git$/', '', $candidate) ?? $candidate;
-                if (\strlen($candidate) < self::MIN_LENGTH || \in_array($candidate, self::STRUCTURAL, true)) {
+                if (\strlen($candidate) < self::MIN_LENGTH || \in_array($candidate, $structural, true)) {
                     continue;
                 }
                 if (ctype_digit($candidate) && \strlen($candidate) < 4) {
@@ -270,3 +395,6 @@ final class FixtureAnonymisationTest extends TestCase
         return $values;
     }
 }
+
+// - revised 2026-12-03 (sources as entries of one definition per source)
+// - revised 2026-12-03 (Basecamp 4 source: documented fixtures, its headers, hosts and broken samples)

@@ -79,7 +79,7 @@ use function Symfony\Component\DependencyInjection\Loader\Configurator\service;
  *   {@see self::FROZEN_NOW}; the Standard Webhooks adapter takes it for its
  *   replay window, so signatures built with {@see self::frozenNow()} are
  *   independent of the run time.
- * - `dmstr_webhook`: all four adapters enabled ({@see self::ADAPTERS}), so
+ * - `dmstr_webhook`: all five adapters enabled ({@see self::ADAPTERS}), so
  *   the tests reach every verification strategy and the GitLab fixtures
  *   (`tests/Fixtures/gitlab/`) run against the database; the bundle default
  *   (`passthrough` only) is covered without kernel. Also enabled: the
@@ -141,6 +141,7 @@ final class TestKernel extends Kernel implements CompilerPassInterface
 
     /** `dmstr_webhook.adapters` of the test kernel */
     public const array ADAPTERS = [
+        'basecamp4' => true,
         'gitlab' => true,
         'passthrough' => true,
         'passthrough_path' => true,
@@ -472,3 +473,4 @@ final class TestKernel extends Kernel implements CompilerPassInterface
 // - revised 2026-12-03 (test-only adapter with filter attributes for the route rules)
 // - revised 2026-12-03 (test-only adapters test_context and test_actorless for the intake modes)
 // - revised 2026-12-03 (GitLab adapter enabled)
+// - revised 2026-12-03 (Basecamp 4 adapter enabled)

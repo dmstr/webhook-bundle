@@ -6,10 +6,8 @@ declare(strict_types=1);
 
 namespace Dmstr\Webhook\Adapter;
 
-use Dmstr\Webhook\Intake\WebhookIntake;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\RemoteEvent\RemoteEvent;
-use Symfony\Component\Webhook\Exception\RejectWebhookException;
 
 /**
  * Source `passthrough_path` (disabled by default): senders that cannot set
@@ -33,11 +31,10 @@ final class PassthroughPathParser extends AbstractWebhookParser
 
     protected function doParse(Request $request, #[\SensitiveParameter] string $secret): RemoteEvent
     {
-        $presented = $request->attributes->get(WebhookIntake::PATH_SECRET_ATTRIBUTE);
-        if (!\is_string($presented) || '' === $secret || !hash_equals($secret, $presented)) {
-            throw new RejectWebhookException(401, 'Invalid path secret.');
-        }
+        self::verifyPathSecret($request, $secret);
 
         return new WebhookRemoteEvent(self::TYPE, self::bodyHash($request), self::jsonPayload($request));
     }
 }
+
+// - revised 2026-12-03 (path secret check through AbstractWebhookParser::verifyPathSecret())

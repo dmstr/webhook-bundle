@@ -49,7 +49,7 @@ final class WebhookWiringTest extends KernelTestCase
     {
         $container = self::getContainer();
 
-        // The test kernel also enables the GitLab, path and Standard
+        // The test kernel also enables the Basecamp 4, GitLab, path and Standard
         // Webhooks adapters (TestKernel::ADAPTERS), so the intake tests can
         // prove every verification strategy and run the GitLab fixtures,
         // and the test-only adapter with
@@ -57,8 +57,8 @@ final class WebhookWiringTest extends KernelTestCase
         // adapters of the intake mode tests; the bundle default
         // (passthrough only) is WebhookBundleConfigurationTest.
         self::assertSame(TestKernel::ADAPTERS, $container->getParameter('dmstr_webhook.adapters'));
-        self::assertSame(['gitlab' => true, 'passthrough' => true, 'passthrough_path' => true, 'standard_webhooks' => true, 'test_actorless' => true, 'test_context' => true, 'test_filters' => true], $container->getParameter('dmstr_webhook.adapters'));
-        self::assertSame(['gitlab', 'passthrough', 'passthrough_path', 'standard_webhooks', 'test_actorless', 'test_context', 'test_filters'], $container->getParameter('dmstr_webhook.enabled_adapters'));
+        self::assertSame(['basecamp4' => true, 'gitlab' => true, 'passthrough' => true, 'passthrough_path' => true, 'standard_webhooks' => true, 'test_actorless' => true, 'test_context' => true, 'test_filters' => true], $container->getParameter('dmstr_webhook.adapters'));
+        self::assertSame(['basecamp4', 'gitlab', 'passthrough', 'passthrough_path', 'standard_webhooks', 'test_actorless', 'test_context', 'test_filters'], $container->getParameter('dmstr_webhook.enabled_adapters'));
         self::assertSame(WebhookBundle::MAX_BODY_CAP, $container->getParameter('dmstr_webhook.body_cap'));
         self::assertSame(60, $container->getParameter('dmstr_webhook.rate_limit'));
     }
@@ -362,3 +362,4 @@ final class WebhookWiringTest extends KernelTestCase
 // - revised 2026-12-03 (test-only adapters test_context and test_actorless)
 // - revised 2026-12-03 (GitLab adapter enabled in the test kernel)
 // - revised 2026-12-03 (a source that is never enabled for the disabled-adapter case, gitlab is a shipped adapter now)
+// - revised 2026-12-03 (Basecamp 4 adapter enabled in the test kernel)
