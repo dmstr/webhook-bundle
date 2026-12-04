@@ -42,6 +42,9 @@ services:
             - '../src/Intake/AcceptedDelivery.php'
             - '../src/Intake/IntakeOutcome.php'
             - '../src/Intake/RejectionReason.php'
+            # Reply clients on optional libraries (e.g. m4tthumphrey/php-gitlab-api);
+            # registered by WebhookBundle only when their library is installed.
+            - '../src/Reply/'
 
     # Sliding-window counters of the endpoint rate limit, in the cache pool
     # `cache.rate_limiter` of FrameworkBundle (configure a shared adapter such
@@ -81,3 +84,4 @@ services:
 # - revised 2026-12-03 (adapter contract: src/Model/ excluded from discovery)
 # - revised 2026-12-03 (route filters constraint excluded from discovery)
 # - revised 2026-12-03 (GitLab adapter: mention helper excluded from discovery)
+# - revised 2026-12-04 (GitLab reply client: src/Reply/ excluded from discovery)

@@ -1,0 +1,9 @@
+# file generated with AI assistance: Claude Code - 2026-12-04 16:36:53 UTC
+# GitLab 15.11 REST API response, documented: POST .../discussions/:discussion_id/notes, 404 Not Found: unknown discussion (lib/api/discussions.rb, not_found!("Discussion"))
+origin: 'documented (GitLab v15.11.0 REST API documentation and source code, not captured)'
+headers:
+  Content-Type: 'application/json'
+body: |
+  {
+    "message": "404 Discussion Not Found"
+  }

@@ -9,6 +9,7 @@ namespace Dmstr\Webhook\Tests\Unit\Fixtures;
 use Dmstr\Webhook\Tests\Support\Basecamp4Fixtures;
 use Dmstr\Webhook\Tests\Support\FixtureSet;
 use Dmstr\Webhook\Tests\Support\GitlabFixtures;
+use Dmstr\Webhook\Tests\Support\GitlabReplyFixtures;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Symfony\Component\Yaml\Yaml;
@@ -91,6 +92,27 @@ final class FixtureAnonymisationTest extends TestCase
                     '0000000000000000000000000000000000000000',
                     // URL path keywords of the source.
                     'avatar', 'merge_requests', 'issues', 'commit',
+                ],
+            ],
+            // REST API responses of the reply client, built from the GitLab
+            // v15.11.0 documentation and source code: every fixture is
+            // documented, every value invented; layer 2 runs only once
+            // captures exist.
+            'gitlab-reply' => [
+                'fixtures' => GitlabReplyFixtures::set(),
+                'minFixtures' => 8,
+                'allowedHosts' => ['example.com', 'gitlab.example.com'],
+                'headers' => [
+                    'Content-Type' => 'application/json',
+                ],
+                'headerPatterns' => [],
+                'cleanSample' => '"web_url": "https://gitlab.example.com/agent-example", "email": "agent-example@example.com", "body": "Sample reply of the agent."',
+                'capturesEnv' => 'WEBHOOK_RAW_CAPTURES_DIR_GITLAB_REPLY',
+                'structural' => [
+                    'application/json', 'MergeRequest', 'Issue', 'DiscussionNote', 'active',
+                    '404 Discussion Not Found', '400 Bad request - Discussion can not be replied to.',
+                    // URL path keywords of the source.
+                    'avatar', 'uploads', 'system', 'user', 'merge_requests', 'issues', 'discussions', 'notes',
                 ],
             ],
             // No recorded deliveries: every fixture is documented or derived,
@@ -398,3 +420,4 @@ final class FixtureAnonymisationTest extends TestCase
 
 // - revised 2026-12-03 (sources as entries of one definition per source)
 // - revised 2026-12-03 (Basecamp 4 source: documented fixtures, its headers, hosts and broken samples)
+// - revised 2026-12-04 (GitLab reply source: documented REST API responses of the reply client)
