@@ -16,6 +16,7 @@ Symfony bundle for incoming webhooks. Each source gets an endpoint under its own
 - [Routes](#routes)
 - [Delivery handlers](#delivery-handlers)
 - [Adapters](#adapters)
+- [GitLab reply client](#gitlab-reply-client)
 - [Events](#events)
 - [Audit and logging](#audit-and-logging)
 - [Log redaction](#log-redaction)
@@ -40,6 +41,7 @@ Symfony bundle for incoming webhooks. Each source gets an endpoint under its own
 - `gedmo/doctrine-extensions` (endpoints and routes are `Loggable`); changes are audited when the application registers a loggable listener, for example through `dmstr/doctrine-audit-log-bundle`
 - `symfony/security-bundle` for the firewall of the intake and the `is_granted()` checks of the admin API
 - a permission voter that decides the permission strings of the bundle (see [Permissions](#permissions))
+- optional, for the [GitLab reply client](#gitlab-reply-client) only: `m4tthumphrey/php-gitlab-api` (`^12.1.1`), `symfony/http-client` and a PSR-17 implementation such as `nyholm/psr7`; all three are suggestions, not requirements
 
 The bundle requires neither a process engine nor a specific platform bundle; a reference to a process engine is only a connection record, and a route names its process by a definition key.
 
@@ -560,6 +562,58 @@ No text of a delivery (titles, content, `details`, names other than the actor's 
 
 <!-- Source adapters shipped with the bundle that report an event context get a subsection of their own here, after "Standard Webhooks", and a row in the table of shipped adapters above. -->
 
+## GitLab reply client
+
+`Dmstr\Webhook\Reply\Gitlab\GitlabReplyClient` posts answers to GitLab with the reply connection of an endpoint (`replyConnection`), for example the answer of a process to the note that mentioned the bot. It does exactly three things and nothing else:
+
+| Method | GitLab API | Returns |
+| --- | --- | --- |
+| `replyToDiscussion(WebhookEndpoint $endpoint, GitlabNoteable $noteable, int\|string $projectId, int $iid, string $discussionId, string $body)` | `POST /projects/:id/merge_requests/:iid/discussions/:discussion_id/notes` or the same under `issues` | `GitlabNote` |
+| `addNote(WebhookEndpoint $endpoint, GitlabNoteable $noteable, int\|string $projectId, int $iid, string $body)` | `POST /projects/:id/merge_requests/:iid/notes` or the same under `issues` | `GitlabNote` |
+| `currentUser(WebhookEndpoint $endpoint)` | `GET /user` | `GitlabUser` (id, username, name, bot flag) |
+
+`GitlabNoteable` is `MergeRequest` or `Issue`; `$projectId` is the numeric id or the full path of the project. The [GitLab adapter](#gitlab) reports what a reply needs in its event context: the project, the target `iid` and the discussion. `GitlabNote` carries the note id, its type, the author's id and username, the noteable type and `iid` and the creation time, never the body. `currentUser()` tells which GitLab user the token belongs to, e.g. to compare it with the endpoint's `actorId`.
+
+**Packages.** The client is built on `m4tthumphrey/php-gitlab-api` (`^12.1.1`) over `symfony/http-client` (through its `Psr18Client`, which is also the PSR-17 factory the library is given); the library itself requires a PSR-17 implementation such as `nyholm/psr7`. All three are suggestions of the bundle, not requirements; install them in the application to use the client:
+
+```bash
+composer require m4tthumphrey/php-gitlab-api:^12.1.1 symfony/http-client nyholm/psr7
+```
+
+**Registration.** The service `Dmstr\Webhook\Reply\Gitlab\GitlabReplyClient` (private, autowired, inject it by its class) exists only when both hold: the library is installed (the class `Gitlab\Client` exists) and the adapter `gitlab` is enabled (`dmstr_webhook.adapters.gitlab: true`). Otherwise nothing of it is registered and the container builds as without it. A service of the application that should work either way takes `?GitlabReplyClient $replyClient = null`.
+
+**HTTP transport.** The client sends its requests through the service `dmstr_webhook.reply_http_client` (`WebhookBundle::REPLY_HTTP_CLIENT`), which the bundle defines as an alias of FrameworkBundle's `http_client`. Without `http_client` (no `symfony/http-client`, or `framework.http_client.enabled: false`) and without an own definition of `dmstr_webhook.reply_http_client`, the client is removed from the container, which still builds. To replace the transport, for example in an end-to-end test of the application, define the service id yourself; the application's definition wins over the bundle's alias:
+
+```yaml
+# config/services.yaml
+when@test:
+    services:
+        dmstr_webhook.reply_http_client:
+            class: Symfony\Component\HttpClient\MockHttpClient
+            arguments: ['@App\Tests\GitlabResponses']   # a callable that answers each request
+```
+
+**Connection contract.** The endpoint's `replyConnection` is an `ApiConfiguration` of `dmstr/api-configuration-bundle` with the `type` `gitlab` and two config keys: `base_url`, the GitLab root URL as an absolute `http` or `https` URL without a path, query or credentials (`https://gitlab.example.com`, a trailing slash is fine; the library appends `/api/v4/…` to the host, so a path prefix would be dropped), and `token`, the access token of the bot user, stored encrypted and decrypted with `ConfigSecrets::decrypt()` only for the request. This is a contract with the GitLab connection schema of the application: the bundle registers no connection type and no schema of its own, so the application's schema for the type `gitlab` must provide these keys and mark `token` as `writeOnly`.
+
+**Errors.** Every failure is an exception under `Dmstr\Webhook\Reply\Gitlab\Exception\`, all extending `GitlabReplyException`:
+
+| Exception | When |
+| --- | --- |
+| `ReplyConnectionException` | the endpoint has no reply connection, it is not of the type `gitlab`, `base_url` is missing or not an absolute http(s) root URL, or `token` is missing or empty; no request is sent |
+| `DiscussionNotFoundException` | `replyToDiscussion()`: GitLab answered 404 (no such project, target or discussion, or the token cannot see it) |
+| `DiscussionNotRepliableException` | `replyToDiscussion()`: GitLab answered 400 (the discussion takes no replies) |
+| `GitlabRequestFailedException` | every other failure: another HTTP status (`getStatusCode()`), a redirect, a transport error (status null) or a response of an unexpected shape |
+
+No exception of the library or the HTTP client is chained; a message names the operation, the status and at most GitLab's shortened error text, with the token masked if GitLab echoed it.
+
+**No redirects.** Neither the HTTP client (`max_redirects: 0`) nor the library (its redirect plugin is removed) follows a redirect, so a request and its token never go to another host; a 3xx answer fails with `GitlabRequestFailedException`.
+
+**No permission checks.** The client checks no permission and no role. What it may do is bounded by the bot's role in the GitLab project and the scope of its token (`api` for notes); give the bot user only the projects and the role it needs. The caller decides whether an answer is due.
+
+**Logging.** Each request writes one `info` line (success) or one `warning` line (failure) on the channel `webhook` with the operation, the endpoint id, the noteable type, the project, the `iid` and the HTTP status; never the token, the base URL or the note body.
+
+**Not a model tool.** The client is deterministic code for the application's process steps: the application decides what to post where. Do not offer it, or a wrapper that passes model output into its arguments, as a tool to a language model; a model that can choose the project, target and body could post anywhere the bot's token reaches.
+
 ## Events
 
 `/api/admin/webhook_events` (GET collection, GET), permission `webhook:event:read`, read-only, newest first, filters `endpoint`, `status`, `type` and `dedupeKey`.
@@ -896,7 +950,7 @@ Rules for an adapter:
 ## Not built yet
 
 - Starting the process of a `routed` event (the statuses `started` and `completed`, and the event fields `processInstanceId`, `replyReference` and `error`): the bundle stops at `routed`.
-- A client that answers in the source (e.g. a GitLab note in the thread of a mention); the GitLab adapter only reports the references such a client needs (project, target `iid`, discussion).
+- Answering in the source on its own: the bundle ships the [GitLab reply client](#gitlab-reply-client), but nothing in the bundle calls it; the application decides when to answer.
 - A detail view of an event with its payload.
 - A retention purge of old events.
 - Re-delivery of events that stayed `received` (a lost hand-over or a missing handler).
@@ -906,7 +960,7 @@ Rules for an adapter:
 The PHPUnit suites live in this repository (configuration `./phpunit.dist.xml`, PHPUnit 12 or 13):
 
 - `unit` (`./tests/Unit`): no kernel, no database; the intake, the filters, the limiters, the router, the adapters, the console twins and the container wiring against stubs and in-memory doubles (`./tests/Support`).
-- `integration` (`./tests/Integration`): boots the test kernel `./tests/Kernel/TestKernel.php`, a minimal host application with the dependency bundles, header-based test authentication (`X-Test-User`, `X-Test-Roles`) with neutral test roles (`./tests/Kernel/TestRoles.php`, `ROLE_WEBHOOK_ADMIN`) and a test permission voter that maps the bundle's permissions to them, a frozen `clock` (`MockClock`) for the Standard Webhooks replay window, test adapters with an event context, and the log channels `webhook` and `request` in a test log file. Kernel variants cover a host without the `clock` service, without a lock factory and without MonologBundle. Tests in the group `database` need PostgreSQL or MySQL 8 from `DATABASE_URL` (PostgreSQL by default in `phpunit.dist.xml`; the database name must end with `_test`, because one test drops every table); `./tests/Kernel/TestDatabase.php` creates the schema once per process by running all registered migrations, the bundle's own ones included, and one test runs them on an empty database to prove their order. The same tests run on both platforms; the few statements that cannot be portable branch on the DBAL platform.
+- `integration` (`./tests/Integration`): boots the test kernel `./tests/Kernel/TestKernel.php`, a minimal host application with the dependency bundles, header-based test authentication (`X-Test-User`, `X-Test-Roles`) with neutral test roles (`./tests/Kernel/TestRoles.php`, `ROLE_WEBHOOK_ADMIN`) and a test permission voter that maps the bundle's permissions to them, a frozen `clock` (`MockClock`) for the Standard Webhooks replay window, test adapters with an event context, and the log channels `webhook` and `request` in a test log file. Kernel variants cover a host without the `clock` service, without a lock factory, MonologBundle and `http_client`, and the GitLab reply client without its library (simulated by building the bundle with `new OptionalLibraries([Gitlab\Client::class])`), with the adapter `gitlab` disabled, enabled, and with the host's own reply transport. Tests in the group `database` need PostgreSQL or MySQL 8 from `DATABASE_URL` (PostgreSQL by default in `phpunit.dist.xml`; the database name must end with `_test`, because one test drops every table); `./tests/Kernel/TestDatabase.php` creates the schema once per process by running all registered migrations, the bundle's own ones included, and one test runs them on an empty database to prove their order. The same tests run on both platforms; the few statements that cannot be portable branch on the DBAL platform.
 
 The intake is covered by a data-driven matrix: each row (`./tests/Support/IntakeCase.php`) is an endpoint configuration, one request and the expected status, reason, route and hand-over in each mode (`./tests/Support/IntakeExpectation.php`). `./tests/Support/IntakeHarness.php` runs a row without kernel and database (the real intake over an in-memory store), the group `database` runs the same rows against the database. The source-neutral rows (`./tests/Support/IntakeMatrix.php`) use the test adapters `./tests/Kernel/ContextTestAdapter.php` (context from the JSON body), `./tests/Kernel/ActorlessTestAdapter.php` (a source without actor and facts) and `./tests/Kernel/FilterAttributesTestAdapter.php` (one declared attribute of each kind). A source adapter with fixtures adds its rows in its own data provider with the same row shape. Its fixtures are YAML files under `./tests/Fixtures/<source>/`, one delivery per file with `origin`, `headers` and `body`, loaded through `./tests/Support/FixtureSet.php`; `origin` is `captured` (a recorded delivery with neutral values), `documented (<source of the shape>)` (built from the source's documentation, every value invented, for a source without recorded deliveries) or `derived from <fixture> (<what changed>)` (single values of another fixture of the same source changed). `./tests/Support/FixtureMatrix.php` turns fixtures into rows with the source's default endpoint and, for a path secret source, the secret path segment of every request; the traits `./tests/Support/FixtureSequenceTests.php` and `./tests/Support/IntakeHarnessSequences.php` run a source's sequences (several deliveries to one endpoint, then the event rows in order) without database, and `./tests/Integration/Intake/IntakeMatrixDatabaseTestCase.php` runs them against the database. Two sources have fixtures: GitLab (`./tests/Support/GitlabFixtures.php`, `./tests/Support/GitlabMatrix.php`), whose fixtures are captured GitLab 15.11 deliveries with neutral values or derived from them, and Basecamp 4 (`./tests/Support/Basecamp4Fixtures.php`, `./tests/Support/Basecamp4Matrix.php`), whose fixtures are all documented or derived, none captured. `./tests/Unit/Fixtures/FixtureAnonymisationTest.php` guards the anonymisation with one definition per source: structural rules on every fixture (only the source's `example.com` hosts, no redaction placeholders, no avatar service, ASCII only, a valid `origin`, the source's headers with fixture values only), and, when the source's environment variable points to a local directory of raw captures (never committed; `WEBHOOK_RAW_CAPTURES_DIR` for GitLab, `WEBHOOK_RAW_CAPTURES_DIR_BASECAMP4` for Basecamp 4), a check that no value of those captures occurs in any fixture of any source; without the variable that check is skipped. `./tests/Unit/Intake/Basecamp4LogTest.php` runs Basecamp 4 deliveries through the intake with a logger without the redaction processor and fails if a raw log record carries the secret path segment, the request path or any text of the payload; a deliberately leaking test adapter proves that the check detects a leak.
 
@@ -934,3 +988,4 @@ MIT, see [LICENSE](LICENSE).
 <!-- - revised 2026-12-03 (0.2.0: endpoint modes, filters and reasons, rate limit per actor, routes, delivery handlers with status transition, event context for adapters, upgrade from 0.1.x) -->
 <!-- - revised 2026-12-03 (GitLab adapter: section, table row, mention rule, dedupe key, fixtures and guard) -->
 <!-- - revised 2026-12-03 (Basecamp 4 adapter: section, table row, config, verifyPathSecret(), fixture origins, anonymisation per source, log test) -->
+<!-- - revised 2026-12-04 (GitLab reply client: section, optional packages, registration, transport, connection contract, errors; not built yet, tests) -->

@@ -1,0 +1,9 @@
+# file generated with AI assistance: Claude Code - 2026-12-04 16:36:53 UTC
+# GitLab 15.11 REST API response, documented: POST .../discussions/:discussion_id/notes, 400 Bad Request: a note that cannot be replied to (lib/api/discussions.rb, bad_request!)
+origin: 'documented (GitLab v15.11.0 REST API documentation and source code, not captured)'
+headers:
+  Content-Type: 'application/json'
+body: |
+  {
+    "message": "400 Bad request - Discussion can not be replied to."
+  }

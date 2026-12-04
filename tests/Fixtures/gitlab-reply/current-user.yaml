@@ -1,0 +1,46 @@
+# file generated with AI assistance: Claude Code - 2026-12-04 16:36:53 UTC
+# GitLab 15.11 REST API response, documented: GET /user, 200 OK: the user of a project access token, a bot (lib/api/users.rb, lib/api/entities/user_public.rb)
+origin: 'documented (GitLab v15.11.0 REST API documentation and source code, not captured)'
+headers:
+  Content-Type: 'application/json'
+body: |
+  {
+    "id": 900,
+    "username": "agent-example",
+    "name": "Agent Example",
+    "state": "active",
+    "avatar_url": "https://gitlab.example.com/uploads/-/system/user/avatar/900/avatar.png",
+    "web_url": "https://gitlab.example.com/agent-example",
+    "created_at": "2026-11-01T08:00:00.000Z",
+    "bio": "",
+    "location": "",
+    "public_email": null,
+    "skype": "",
+    "linkedin": "",
+    "twitter": "",
+    "website_url": "",
+    "organization": "",
+    "job_title": "",
+    "pronouns": null,
+    "bot": true,
+    "work_information": null,
+    "followers": 0,
+    "following": 0,
+    "is_followed": false,
+    "local_time": null,
+    "last_sign_in_at": null,
+    "confirmed_at": "2026-11-01T08:00:00.000Z",
+    "last_activity_on": "2026-12-04",
+    "email": "agent-example@example.com",
+    "theme_id": 1,
+    "color_scheme_id": 1,
+    "projects_limit": 0,
+    "current_sign_in_at": null,
+    "identities": [],
+    "can_create_group": false,
+    "can_create_project": false,
+    "two_factor_enabled": false,
+    "external": false,
+    "private_profile": false,
+    "commit_email": "agent-example@example.com"
+  }

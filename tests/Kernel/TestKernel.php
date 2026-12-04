@@ -14,12 +14,16 @@ use Dmstr\DoctrineAuditLog\DoctrineAuditLogBundle;
 use Dmstr\DoctrineAuditLog\Entity\LogEntry;
 use Dmstr\OpenApiJsonSchema\OpenApiJsonSchemaBundle;
 use Dmstr\OpenApiJsonSchema\Service\OperationInputSchemaResolver;
+use Dmstr\Webhook\Adapter\GitlabParser;
+use Dmstr\Webhook\DependencyInjection\OptionalLibraries;
+use Dmstr\Webhook\Reply\Gitlab\GitlabReplyClient;
 use Dmstr\Webhook\Tests\Support\RecordingDeliveryHandler;
 use Dmstr\Webhook\WebhookBundle;
 use Doctrine\Bundle\DoctrineBundle\DoctrineBundle;
 use Doctrine\Bundle\MigrationsBundle\DoctrineMigrationsBundle;
 use Doctrine\DBAL\Platforms\PostgreSQLPlatform;
 use Gedmo\Loggable\Entity\MappedSuperclass\AbstractLogEntry;
+use Gitlab\Client as GitlabClient;
 use Psr\Clock\ClockInterface as PsrClockInterface;
 use Symfony\Bundle\FrameworkBundle\FrameworkBundle;
 use Symfony\Bundle\FrameworkBundle\Kernel\MicroKernelTrait;
@@ -31,6 +35,7 @@ use Symfony\Component\DependencyInjection\Compiler\CompilerPassInterface;
 use Symfony\Component\DependencyInjection\ContainerBuilder;
 use Symfony\Component\DependencyInjection\Loader\Configurator\ContainerConfigurator;
 use Symfony\Component\DependencyInjection\Reference;
+use Symfony\Component\HttpClient\MockHttpClient;
 use Symfony\Component\HttpKernel\Kernel;
 use Symfony\Component\Routing\Loader\Configurator\RoutingConfigurator;
 
@@ -112,8 +117,21 @@ use function Symfony\Component\DependencyInjection\Loader\Configurator\service;
  *   check of the bundle is denied;
  * - {@see self::ENV_NO_CLOCK}: the `clock` service and its aliases are
  *   removed, as in a host without symfony/clock;
- * - {@see self::ENV_MINIMAL}: no MonologBundle and no lock factory (both
- *   only suggested by the bundle).
+ * - {@see self::ENV_MINIMAL}: no MonologBundle, no lock factory and no
+ *   `http_client` (all only suggested by the bundle), so the GitLab reply
+ *   client has no transport and is removed;
+ * - {@see self::ENV_NO_GITLAB_LIBRARY}: m4tthumphrey/php-gitlab-api counts as
+ *   not installed (the bundle is built with
+ *   `new OptionalLibraries([Gitlab\Client::class])`), so the GitLab reply
+ *   client is not registered although the adapter `gitlab` is enabled;
+ * - {@see self::ENV_GITLAB_OFF}: the adapter `gitlab` is disabled, so the
+ *   GitLab reply client is not registered;
+ * - {@see self::ENV_REPLY_TRANSPORT}: the host defines the reply transport
+ *   `dmstr_webhook.reply_http_client` itself, as a `MockHttpClient`.
+ *
+ * Where the GitLab reply client is registered, {@see self::process()} makes
+ * it public, as a consumer of the host would keep it, so the tests can fetch
+ * it.
  *
  * Cache and logs live under the system temp directory, one directory per
  * variant, so a test run leaves no files in the repository.
@@ -126,6 +144,9 @@ final class TestKernel extends Kernel implements CompilerPassInterface
     public const string ENV_NO_VOTER = 'test_no_voter';
     public const string ENV_NO_CLOCK = 'test_no_clock';
     public const string ENV_MINIMAL = 'test_minimal';
+    public const string ENV_NO_GITLAB_LIBRARY = 'test_no_gitlab_library';
+    public const string ENV_GITLAB_OFF = 'test_gitlab_off';
+    public const string ENV_REPLY_TRANSPORT = 'test_reply_transport';
 
     public const string API_PREFIX = '/api';
 
@@ -170,7 +191,7 @@ final class TestKernel extends Kernel implements CompilerPassInterface
         if ($this->hasMonolog()) {
             yield new MonologBundle();
         }
-        yield new WebhookBundle();
+        yield new WebhookBundle(new OptionalLibraries(self::ENV_NO_GITLAB_LIBRARY === $this->environment ? [GitlabClient::class] : []));
     }
 
     /**
@@ -241,6 +262,12 @@ final class TestKernel extends Kernel implements CompilerPassInterface
                 ->addMethodCall('setActorProvider', [new Reference(TestActorProvider::class)]);
         }
 
+        // Nothing of the host uses the reply client; public, so the tests can
+        // fetch it instead of the container dropping the unused service.
+        if ($container->hasDefinition(GitlabReplyClient::class)) {
+            $container->getDefinition(GitlabReplyClient::class)->setPublic(true);
+        }
+
         // As in a host without symfony/clock: FrameworkBundle registers no
         // `clock` service then. Runs after the bundle's own passes and
         // before the optional references are resolved.
@@ -293,6 +320,7 @@ final class TestKernel extends Kernel implements CompilerPassInterface
             'webhook' => ['enabled' => false],
             'remote_event' => ['enabled' => false],
             'lock' => self::ENV_MINIMAL === $this->environment ? false : 'flock',
+            'http_client' => ['enabled' => self::ENV_MINIMAL !== $this->environment],
             'cache' => [
                 'app' => 'cache.adapter.array',
                 'pools' => [
@@ -386,7 +414,9 @@ final class TestKernel extends Kernel implements CompilerPassInterface
         ]);
 
         $container->extension('dmstr_webhook', [
-            'adapters' => self::ADAPTERS,
+            'adapters' => self::ENV_GITLAB_OFF === $this->environment
+                ? array_replace(self::ADAPTERS, [GitlabParser::SOURCE => false])
+                : self::ADAPTERS,
         ]);
 
         if ($this->hasMonolog()) {
@@ -431,6 +461,11 @@ final class TestKernel extends Kernel implements CompilerPassInterface
         // `dmstr_webhook.delivery_handler` through autoconfiguration.
         $services->set(RecordingDeliveryHandler::class);
 
+        if (self::ENV_REPLY_TRANSPORT === $this->environment) {
+            // The host's own reply transport, as its end-to-end tests set it.
+            $services->set(WebhookBundle::REPLY_HTTP_CLIENT, MockHttpClient::class);
+        }
+
         if ($this->hasPermissionVoter()) {
             // Autoconfiguration adds the `security.voter` tag; public so that
             // tests can tell the variants apart.
@@ -474,3 +509,4 @@ final class TestKernel extends Kernel implements CompilerPassInterface
 // - revised 2026-12-03 (test-only adapters test_context and test_actorless for the intake modes)
 // - revised 2026-12-03 (GitLab adapter enabled)
 // - revised 2026-12-03 (Basecamp 4 adapter enabled)
+// - revised 2026-12-04 (GitLab reply client: variants without library, with the adapter off, with the host's transport, minimal without http_client)

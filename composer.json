@@ -52,7 +52,9 @@
         "ext-pdo_pgsql": "*",
         "dmstr/doctrine-audit-log-bundle": "^0.4",
         "dmstr/openapi-json-schema-bundle": "^0.5",
+        "m4tthumphrey/php-gitlab-api": "^12.1.1",
         "monolog/monolog": "^3.0",
+        "nyholm/psr7": "^1.8",
         "phpunit/phpunit": "^12.0 || ^13.0",
         "symfony/browser-kit": "^7.4",
         "symfony/clock": "^7.4",
@@ -65,9 +67,11 @@
     },
     "suggest": {
         "dmstr/doctrine-audit-log-bundle": "Provides a Gedmo loggable listener and log entry entity, so every endpoint change (including each secret rotation as a timestamp) is recorded with its actor.",
+        "m4tthumphrey/php-gitlab-api": "Version 12.1.1 or later is needed by `Dmstr\\Webhook\\Reply\\Gitlab\\GitlabReplyClient`, which posts replies and notes on merge requests and issues through the GitLab reply connection of an endpoint; it also needs `symfony/http-client` and a PSR-17 implementation such as `nyholm/psr7`.",
         "monolog/monolog": "Version 3 is needed by `Dmstr\\Webhook\\Log\\WebhookSecretRedactionProcessor`, which masks webhook secrets in every log record where MonologBundle registers it.",
         "symfony/cache": "Provides the cache pool `cache.rate_limiter` of FrameworkBundle, which holds the sliding-window counters of the endpoint rate limit (FrameworkBundle installs it; use a shared adapter such as Redis when several PHP containers serve the intake).",
         "symfony/clock": "Registers the `clock` service of FrameworkBundle, which the Standard Webhooks adapter then uses for its replay window (system time without it); tests freeze it with `MockClock`.",
+        "symfony/http-client": "Provides the HTTP transport of the GitLab reply client (through its `Psr18Client`); tests replace it with `MockHttpClient`.",
         "symfony/lock": "Lets the endpoint rate limiter lock its sliding window, so concurrent deliveries of one endpoint do not overshoot the limit.",
         "symfony/monolog-bundle": "Registers the log channel `webhook` the bundle writes rejected deliveries and failed hand-offs to, and the secret redaction processor.",
         "symfony/security-bundle": "Provides the firewall the intake needs and the `is_granted()` checks of the admin API resources."
@@ -83,6 +87,9 @@
         }
     },
     "config": {
-        "sort-packages": true
+        "sort-packages": true,
+        "allow-plugins": {
+            "php-http/discovery": false
+        }
     }
 }
