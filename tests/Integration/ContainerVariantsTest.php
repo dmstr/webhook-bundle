@@ -14,13 +14,17 @@ use Dmstr\Webhook\Intake\EndpointRateLimiter;
 use Dmstr\Webhook\Intake\SlidingWindowLimiter;
 use Dmstr\Webhook\Intake\WebhookIntake;
 use Dmstr\Webhook\Log\WebhookSecretRedactionProcessor;
+use Dmstr\Webhook\Reply\Gitlab\GitlabReplyClient;
 use Dmstr\Webhook\Tests\Kernel\TestKernel;
 use Dmstr\Webhook\WebhookBundle;
+use Monolog\Logger;
 use Psr\Clock\ClockInterface;
 use Symfony\Bundle\FrameworkBundle\Test\KernelTestCase;
 use Symfony\Component\Clock\MockClock;
+use Symfony\Component\HttpClient\MockHttpClient;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\Webhook\Exception\RejectWebhookException;
+use Symfony\Contracts\HttpClient\HttpClientInterface;
 
 /**
  * The container of a host application with and without the optional
@@ -30,9 +34,13 @@ use Symfony\Component\Webhook\Exception\RejectWebhookException;
  *   its replay window (the test kernel's clock is frozen);
  * - without a `clock` service (a host without symfony/clock) the container
  *   builds and the adapter falls back to the system time;
- * - without a lock factory and without MonologBundle (both suggested only)
- *   the container builds and the intake services are complete, the GitLab
- *   and Basecamp 4 adapters included.
+ * - without a lock factory, without MonologBundle and without `http_client`
+ *   (all suggested only) the container builds and the intake services are
+ *   complete, the GitLab and Basecamp 4 adapters included; the GitLab reply
+ *   client, which has no transport then, is not registered;
+ * - the GitLab reply client is registered only with
+ *   m4tthumphrey/php-gitlab-api installed and the adapter `gitlab` enabled,
+ *   over the application's `http_client` or the host's own reply transport.
  */
 final class ContainerVariantsTest extends KernelTestCase
 {
@@ -88,6 +96,65 @@ final class ContainerVariantsTest extends KernelTestCase
         // Without MonologBundle nothing uses the redaction processor, so the
         // container drops the unused private service.
         self::assertFalse($container->has(WebhookSecretRedactionProcessor::class));
+        // Library and adapter are there, the transport is not.
+        self::assertFalse($container->has('http_client'));
+        self::assertFalse($container->has(GitlabReplyClient::class));
+    }
+
+    public function testTheGitlabReplyClientIsUnknownWithoutTheLibrary(): void
+    {
+        self::bootKernel(['environment' => TestKernel::ENV_NO_GITLAB_LIBRARY]);
+        $container = self::getContainer();
+
+        self::assertContains(GitlabParser::SOURCE, $container->getParameter('dmstr_webhook.enabled_adapters'));
+        self::assertTrue($container->has('http_client'));
+        self::assertFalse($container->has(GitlabReplyClient::class));
+        // The adapter itself needs no library.
+        self::assertInstanceOf(GitlabParser::class, $container->get(WebhookAdapterRegistry::class)->get(GitlabParser::SOURCE));
+    }
+
+    public function testTheGitlabReplyClientIsUnknownWithTheAdapterOff(): void
+    {
+        self::bootKernel(['environment' => TestKernel::ENV_GITLAB_OFF]);
+        $container = self::getContainer();
+
+        self::assertNotContains(GitlabParser::SOURCE, $container->getParameter('dmstr_webhook.enabled_adapters'));
+        self::assertTrue(class_exists(\Gitlab\Client::class));
+        self::assertFalse($container->has(GitlabReplyClient::class));
+        self::assertFalse($container->get(WebhookAdapterRegistry::class)->has(GitlabParser::SOURCE));
+    }
+
+    public function testTheGitlabReplyClientUsesTheApplicationsHttpClient(): void
+    {
+        self::bootKernel();
+        $container = self::getContainer();
+
+        self::assertTrue($container->has(GitlabReplyClient::class));
+        $transport = self::transportOf($container->get(GitlabReplyClient::class));
+        self::assertNotInstanceOf(MockHttpClient::class, $transport);
+        // The log channel `webhook`, like every service of the bundle.
+        $logger = new \ReflectionProperty(GitlabReplyClient::class, 'webhookLogger')->getValue($container->get(GitlabReplyClient::class));
+        self::assertInstanceOf(Logger::class, $logger);
+        self::assertSame(WebhookBundle::LOG_CHANNEL, $logger->getName());
+    }
+
+    public function testTheHostReplacesTheReplyTransport(): void
+    {
+        self::bootKernel(['environment' => TestKernel::ENV_REPLY_TRANSPORT]);
+        $container = self::getContainer();
+
+        self::assertSame('dmstr_webhook.reply_http_client', WebhookBundle::REPLY_HTTP_CLIENT);
+        // The client keeps a copy of the transport without redirects.
+        self::assertInstanceOf(MockHttpClient::class, self::transportOf($container->get(GitlabReplyClient::class)));
+    }
+
+    private static function transportOf(mixed $client): HttpClientInterface
+    {
+        self::assertInstanceOf(GitlabReplyClient::class, $client);
+        $transport = new \ReflectionProperty(GitlabReplyClient::class, 'httpClient')->getValue($client);
+        self::assertInstanceOf(HttpClientInterface::class, $transport);
+
+        return $transport;
     }
 
     private static function standardWebhooks(): StandardWebhooksParser
@@ -119,3 +186,4 @@ final class ContainerVariantsTest extends KernelTestCase
 
 // - revised 2026-12-03 (GitLab adapter in the minimal variant)
 // - revised 2026-12-03 (Basecamp 4 adapter in the minimal variant)
+// - revised 2026-12-04 (GitLab reply client: library absent, adapter off, default and host transport, minimal without http_client)

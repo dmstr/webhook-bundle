@@ -7,14 +7,21 @@ declare(strict_types=1);
 namespace Dmstr\Webhook;
 
 use Dmstr\Webhook\Adapter\AsWebhookAdapter;
+use Dmstr\Webhook\Adapter\GitlabParser;
 use Dmstr\Webhook\DependencyInjection\Compiler\RemoveDisabledAdaptersPass;
+use Dmstr\Webhook\DependencyInjection\Compiler\RemoveReplyClientsWithoutTransportPass;
+use Dmstr\Webhook\DependencyInjection\OptionalLibraries;
 use Dmstr\Webhook\Intake\DeliveryHandlerInterface;
+use Dmstr\Webhook\Reply\Gitlab\GitlabReplyClient;
+use Gitlab\Client as GitlabClient;
 use Symfony\Component\Config\Definition\Configurator\DefinitionConfigurator;
 use Symfony\Component\DependencyInjection\ChildDefinition;
 use Symfony\Component\DependencyInjection\Compiler\PassConfig;
 use Symfony\Component\DependencyInjection\ContainerBuilder;
 use Symfony\Component\DependencyInjection\Loader\Configurator\ContainerConfigurator;
 use Symfony\Component\HttpKernel\Bundle\AbstractBundle;
+
+use function Symfony\Component\DependencyInjection\Loader\Configurator\service;
 
 /**
  * Incoming webhooks: one {@see Entity\WebhookEndpoint} per URL slug and
@@ -45,7 +52,14 @@ use Symfony\Component\HttpKernel\Bundle\AbstractBundle;
  *    {@see DeliveryHandlerInterface}
  *    (tag `dmstr_webhook.delivery_handler`, no implementation shipped);
  *  - a Monolog processor that masks the secret path segment and secret
- *    header values in every log record ({@see Log\WebhookSecretRedactionProcessor}).
+ *    header values in every log record ({@see Log\WebhookSecretRedactionProcessor});
+ *  - the GitLab reply client ({@see GitlabReplyClient}), only when
+ *    m4tthumphrey/php-gitlab-api is installed and the adapter `gitlab` is
+ *    enabled ({@see self::loadsOptionalComponent()}); its HTTP transport is
+ *    the service {@see self::REPLY_HTTP_CLIENT}, by default an alias of
+ *    `http_client`, which a host may define itself (e.g. a `MockHttpClient`
+ *    in its tests). Without a transport the client is removed
+ *    ({@see RemoveReplyClientsWithoutTransportPass}).
  *
  * Configuration (`dmstr_webhook`), published as container parameters:
  *  - `adapters`: map source => enabled flag; `passthrough` is enabled
@@ -69,8 +83,21 @@ final class WebhookBundle extends AbstractBundle
     /** Hard upper bound of every body cap: the request body limit of the reverse proxy. */
     public const int MAX_BODY_CAP = 1048576;
     public const int DEFAULT_RATE_LIMIT = 60;
+    /**
+     * Service id of the HTTP transport of the reply clients: an alias of
+     * FrameworkBundle's `http_client` unless the host defines this id itself.
+     */
+    public const string REPLY_HTTP_CLIENT = 'dmstr_webhook.reply_http_client';
 
     protected string $extensionAlias = 'dmstr_webhook';
+
+    /**
+     * @param OptionalLibraries $optionalLibraries decides which suggested libraries count as installed
+     */
+    public function __construct(
+        private readonly OptionalLibraries $optionalLibraries = new OptionalLibraries(),
+    ) {
+    }
 
     public function configure(DefinitionConfigurator $definition): void
     {
@@ -140,10 +167,11 @@ final class WebhookBundle extends AbstractBundle
     {
         $adapters = $config['adapters'] + [self::DEFAULT_ADAPTER => true];
         ksort($adapters);
+        $enabledAdapters = array_keys(array_filter($adapters));
 
         $container->parameters()
             ->set('dmstr_webhook.adapters', $adapters)
-            ->set('dmstr_webhook.enabled_adapters', array_keys(array_filter($adapters)))
+            ->set('dmstr_webhook.enabled_adapters', $enabledAdapters)
             ->set('dmstr_webhook.body_cap', $config['body_cap'])
             ->set('dmstr_webhook.rate_limit', $config['rate_limit']);
 
@@ -158,6 +186,30 @@ final class WebhookBundle extends AbstractBundle
             ->addTag(self::DELIVERY_HANDLER_TAG);
 
         $container->import(__DIR__.'/../config/services.yaml');
+
+        if ($this->loadsOptionalComponent(GitlabClient::class, GitlabParser::SOURCE, $enabledAdapters)) {
+            $services = $container->services();
+            $services->alias(self::REPLY_HTTP_CLIENT, 'http_client');
+            // Autowired: ConfigSecrets, and the channel `webhook` as
+            // `LoggerInterface $webhookLogger` like every bundle service.
+            $services->set(GitlabReplyClient::class)
+                ->autowire()
+                ->arg('$httpClient', service(self::REPLY_HTTP_CLIENT));
+        }
+    }
+
+    /**
+     * The one decision for components that depend on a suggested library
+     * (excluded from resource discovery in config/services.yaml): they load
+     * only when the library is installed and the adapter of their source is
+     * enabled, so a disabled adapter registers nothing.
+     *
+     * @param class-string $libraryMarkerClass a class of the suggested library
+     * @param list<string> $enabledAdapters
+     */
+    private function loadsOptionalComponent(string $libraryMarkerClass, string $adapter, array $enabledAdapters): bool
+    {
+        return \in_array($adapter, $enabledAdapters, true) && $this->optionalLibraries->installed($libraryMarkerClass);
     }
 
     public function build(ContainerBuilder $container): void
@@ -167,6 +219,9 @@ final class WebhookBundle extends AbstractBundle
         // After the attribute autoconfiguration (priority 100), before the
         // tagged iterators and locators are resolved (optimization passes).
         $container->addCompilerPass(new RemoveDisabledAdaptersPass(), PassConfig::TYPE_BEFORE_OPTIMIZATION, 0);
+        // After the extensions are loaded (FrameworkBundle's `http_client`
+        // included), before references are checked.
+        $container->addCompilerPass(new RemoveReplyClientsWithoutTransportPass(), PassConfig::TYPE_BEFORE_OPTIMIZATION, 0);
     }
 }
 
@@ -174,3 +229,4 @@ final class WebhookBundle extends AbstractBundle
 // - revised 2026-12-01 (no api_platform.mapping.paths prepend, host defaults stay)
 // - revised 2026-12-03 (GitLab adapter in the class doc)
 // - revised 2026-12-03 (Basecamp 4 adapter in the class doc)
+// - revised 2026-12-04 (GitLab reply client: conditional registration, reply transport)
