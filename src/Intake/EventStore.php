@@ -27,15 +27,25 @@ use Symfony\Component\Uid\Uuid;
  * so it is written exactly once.
  *
  * {@see self::transition()}: the only way the bundle changes the status of
- * a stored event, one conditional `UPDATE … WHERE id = ? AND status =
- * 'received'`. It never leaves a status other than `received`, so it is
- * race-free: of two concurrent transitions exactly one changes the row.
+ * a stored event, one conditional `UPDATE … WHERE id = ? AND status = ?`
+ * with the origin status (`received` unless the caller names another one).
+ * It never leaves a terminal status and never moves an event to its origin
+ * or back to `received`, so it is race-free: of two concurrent transitions
+ * from the same origin exactly one changes the row.
  *
  * Both are plain DBAL calls with the id bound as type `uuid` (native UUID on
  * PostgreSQL, BINARY(16) on MySQL), portable to every Doctrine platform.
  */
 final readonly class EventStore
 {
+    /** The statuses an event never leaves: no transition starts from one of them. */
+    private const array TERMINAL_STATUSES = [
+        WebhookEvent::STATUS_IGNORED,
+        WebhookEvent::STATUS_COMPLETED,
+        WebhookEvent::STATUS_FAILED,
+        WebhookEvent::STATUS_HANDLED,
+    ];
+
     public function __construct(private EntityManagerInterface $entityManager)
     {
     }
@@ -78,20 +88,28 @@ final readonly class EventStore
     }
 
     /**
-     * Moves the event from `received` to $status with $reason (and, for
-     * `routed`, the route id) in one conditional update. Nothing happens
-     * when the event does not exist or has left `received` already.
+     * Moves the event from $from (`received` by default) to $status with
+     * $reason (and, for `routed`, the route id) in one conditional update.
+     * Nothing happens when the event does not exist or is not in $from.
      *
      * @param string|null $reason null clears the reason
      * @param string|null $route  the id (RFC 4122) of the matching route; the column is written only when given
+     * @param string      $from   the origin status the event must have; not terminal (`ignored`, `completed`, `failed`, `handled`) and not $status
      *
-     * @return bool whether the row changed
+     * @return bool whether this call changed the row
      */
-    public function transition(Uuid $eventId, string $status, ?string $reason = null, ?string $route = null): bool
+    public function transition(Uuid $eventId, string $status, ?string $reason = null, ?string $route = null, string $from = WebhookEvent::STATUS_RECEIVED): bool
     {
         self::assertStatus($status);
+        self::assertStatus($from);
         if (WebhookEvent::STATUS_RECEIVED === $status) {
             throw new \InvalidArgumentException('An event cannot move to the status "received".');
+        }
+        if ($from === $status) {
+            throw new \InvalidArgumentException(\sprintf('An event cannot move from the status "%s" to itself.', $from));
+        }
+        if (\in_array($from, self::TERMINAL_STATUSES, true)) {
+            throw new \InvalidArgumentException(\sprintf('An event cannot leave the terminal status "%s".', $from));
         }
 
         $data = ['status' => $status, 'reason' => self::clipReason($reason)];
@@ -99,12 +117,13 @@ final readonly class EventStore
             $data['route'] = mb_substr($route, 0, WebhookEvent::MAX_REFERENCE_LENGTH);
         }
 
-        // The status always changes, so the affected rows equal the matched
-        // rows on MySQL too (which counts changed rows by default).
+        // The status always changes ($from !== $status), so the affected rows
+        // equal the matched rows on MySQL too (which counts changed rows by
+        // default).
         $changed = $this->entityManager->getConnection()->update(
             WebhookEvent::TABLE,
             $data,
-            ['id' => $eventId, 'status' => WebhookEvent::STATUS_RECEIVED],
+            ['id' => $eventId, 'status' => $from],
             ['id' => 'uuid'],
         );
 
@@ -131,3 +150,4 @@ final readonly class EventStore
 }
 
 // - revised 2026-12-03 (insert with final status and reason, conditional status transition)
+// - revised 2026-12-05 (origin status of the conditional transition as a parameter)

@@ -25,8 +25,9 @@ use Symfony\Component\Uid\Uuid;
  * each with an optional reason (at most 255 characters, clipped; put no
  * payload or note text in it, it is shown in the admin API). Every call is
  * one conditional `UPDATE … WHERE id = ? AND status = 'received'`
- * ({@see EventStore::transition()}): race-free, it never leaves a terminal
- * status, and the first transition wins. The return value says whether the
+ * ({@see EventStore::transition()} with its default origin `received`; this
+ * class never names another origin): race-free, it never leaves a terminal
+ * status or `routed`, and the first transition wins. The return value says whether the
  * call changed the event; false when the event does not exist or is no
  * longer `received` (e.g. a second transition, or an event the intake
  * already ignored or routed).
