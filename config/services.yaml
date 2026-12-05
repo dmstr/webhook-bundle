@@ -47,8 +47,10 @@ services:
             - '../src/Reply/'
             # Process engine port: value objects, enums, the exception and the
             # guard, and the two implementations, of which WebhookBundle
-            # registers one (FlowableProcessEngine only with FlowableBundle).
+            # registers one (FlowableProcessEngine only with FlowableBundle);
+            # the constants of the shipped answer process.
             - '../src/Process/Flowable/'
+            - '../src/Process/AnswerProcess.php'
             - '../src/Process/MissingProcessEngine.php'
             - '../src/Process/ProcessDeployment.php'
             - '../src/Process/ProcessEngineCall.php'
@@ -97,3 +99,4 @@ services:
 # - revised 2026-12-03 (GitLab adapter: mention helper excluded from discovery)
 # - revised 2026-12-04 (GitLab reply client: src/Reply/ excluded from discovery)
 # - revised 2026-12-05 (process engine port: src/Process/ value objects and implementations excluded from discovery)
+# - revised 2026-12-05 (answer process constants excluded from discovery)

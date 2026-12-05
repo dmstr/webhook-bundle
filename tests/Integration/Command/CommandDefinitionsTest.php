@@ -28,6 +28,7 @@ final class CommandDefinitionsTest extends KernelTestCase
         'webhook:endpoint:update',
         'webhook:event:list',
         'webhook:event:show',
+        'webhook:process:deploy',
         'webhook:route:create',
         'webhook:route:delete',
         'webhook:route:list',
@@ -74,11 +75,11 @@ final class CommandDefinitionsTest extends KernelTestCase
         self::assertSame('env', $command->getDefinition()->getOptionForShortcut('e')->getName());
     }
 
-    public function testEndpointOptionOfTheRouteCommandsIsLongOnly(): void
+    public function testEndpointOptionOfTheRouteAndDeployCommandsIsLongOnly(): void
     {
         $application = new Application(self::bootKernel());
 
-        foreach (['webhook:route:create', 'webhook:route:delete', 'webhook:route:list', 'webhook:route:show', 'webhook:route:update'] as $name) {
+        foreach (['webhook:process:deploy', 'webhook:route:create', 'webhook:route:delete', 'webhook:route:list', 'webhook:route:show', 'webhook:route:update'] as $name) {
             $command = $application->find($name);
             $command->mergeApplicationDefinition();
             self::assertNull($command->getDefinition()->getOption('endpoint')->getShortcut(), $name);
@@ -88,3 +89,4 @@ final class CommandDefinitionsTest extends KernelTestCase
 }
 
 // - revised 2026-12-03 (webhook:route:* console twins)
+// - revised 2026-12-05 (webhook:process:deploy)
