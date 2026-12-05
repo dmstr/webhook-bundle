@@ -9,6 +9,8 @@ namespace Dmstr\Webhook\Intake;
 use Dmstr\Webhook\Adapter\WebhookRemoteEvent;
 use Dmstr\Webhook\Entity\WebhookEndpoint;
 use Dmstr\Webhook\Entity\WebhookEvent;
+use Dmstr\Webhook\Model\EventContext;
+use Dmstr\Webhook\Model\Reference;
 use Doctrine\DBAL\Exception\UniqueConstraintViolationException;
 use Doctrine\DBAL\Types\Types;
 use Doctrine\ORM\EntityManagerInterface;
@@ -24,7 +26,9 @@ use Symfony\Component\Uid\Uuid;
  * EntityManager. The insert runs outside a transaction, so the violation
  * leaves the connection usable. An event the intake decides on before
  * storing it (an ignored one) is inserted with its final status and reason,
- * so it is written exactly once.
+ * so it is written exactly once. The references of the event context
+ * (project, target, note, discussion; kind and id each) go into the same
+ * insert, so they need no second write.
  *
  * {@see self::transition()}: the only way the bundle changes the status of
  * a stored event, one conditional `UPDATE … WHERE id = ? AND status = ?`
@@ -51,13 +55,14 @@ final readonly class EventStore
     }
 
     /**
-     * @param string      $payload the raw request body
-     * @param string      $status  the status of the new row: `received`, unless the intake decided on the event already
-     * @param string|null $reason  why the event has that status (e.g. an {@see \Dmstr\Webhook\Model\IgnoreReason} value)
+     * @param string            $payload the raw request body
+     * @param string            $status  the status of the new row: `received`, unless the intake decided on the event already
+     * @param string|null       $reason  why the event has that status (e.g. an {@see \Dmstr\Webhook\Model\IgnoreReason} value)
+     * @param EventContext|null $context the adapter's context of the event; its references (identifiers only) are stored with the row, null stores none
      *
      * @return Uuid|null the id of the new event row; null for a duplicate
      */
-    public function insert(WebhookEndpoint $endpoint, RemoteEvent $event, string $source, string $payload, string $status = WebhookEvent::STATUS_RECEIVED, ?string $reason = null): ?Uuid
+    public function insert(WebhookEndpoint $endpoint, RemoteEvent $event, string $source, string $payload, string $status = WebhookEvent::STATUS_RECEIVED, ?string $reason = null, ?EventContext $context = null): ?Uuid
     {
         self::assertStatus($status);
         $id = Uuid::v7();
@@ -74,7 +79,7 @@ final readonly class EventStore
                 'dedupe_key' => self::dedupeKey($event->getId()),
                 'payload' => $payload,
                 'received_at' => new \DateTimeImmutable(),
-            ], [
+            ] + self::referenceColumns($context), [
                 'id' => 'uuid',
                 'endpoint_id' => 'uuid',
                 'event_time' => Types::DATETIMETZ_IMMUTABLE,
@@ -136,6 +141,35 @@ final readonly class EventStore
         return \strlen($id) > WebhookEvent::MAX_DEDUPE_KEY_LENGTH ? hash('sha256', $id) : $id;
     }
 
+    /**
+     * The reference columns of a context (`<role>_kind`, `<role>_id` per
+     * role), null for a role without a reference. A reference whose kind or
+     * id does not fit its column is stored as none: a clipped identifier
+     * would name another object.
+     *
+     * @return array<string, string|null>
+     */
+    private static function referenceColumns(?EventContext $context): array
+    {
+        $columns = [];
+        foreach ([
+            'project' => $context?->project,
+            'target' => $context?->target,
+            'note' => $context?->note,
+            'discussion' => $context?->discussion,
+        ] as $role => $reference) {
+            if (!$reference instanceof Reference
+                || mb_strlen($reference->kind) > WebhookEvent::MAX_REFERENCE_KIND_LENGTH
+                || mb_strlen($reference->id) > WebhookEvent::MAX_REFERENCE_LENGTH) {
+                $reference = null;
+            }
+            $columns[$role.'_kind'] = $reference?->kind;
+            $columns[$role.'_id'] = $reference?->id;
+        }
+
+        return $columns;
+    }
+
     private static function clipReason(?string $reason): ?string
     {
         return null === $reason ? null : mb_substr($reason, 0, WebhookEvent::MAX_REASON_LENGTH);
@@ -151,3 +185,4 @@ final readonly class EventStore
 
 // - revised 2026-12-03 (insert with final status and reason, conditional status transition)
 // - revised 2026-12-05 (origin status of the conditional transition as a parameter)
+// - revised 2026-12-05 (references of the event context stored with the insert)

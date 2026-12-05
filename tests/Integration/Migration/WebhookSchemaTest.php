@@ -10,6 +10,7 @@ use Dmstr\Webhook\Doctrine\DedupeKeyCollationListener;
 use Dmstr\Webhook\Tests\Kernel\TestDatabase;
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\Platforms\AbstractMySQLPlatform;
+use Doctrine\DBAL\Types\StringType;
 use Doctrine\DBAL\Types\TextType;
 use Doctrine\Migrations\DependencyFactory;
 use Doctrine\ORM\EntityManagerInterface;
@@ -26,8 +27,9 @@ use Symfony\Bundle\FrameworkBundle\Test\KernelTestCase;
  * collation on MySQL only, and the ORM mapping (with
  * {@see DedupeKeyCollationListener}) reports no difference for both tables,
  * so the Schema API migrations and the entities agree on either platform.
- * `webhook_endpoint.mode` is NOT NULL without a default, and `webhook_route`
- * has its unique name per endpoint.
+ * `webhook_endpoint.mode` is NOT NULL without a default, `webhook_route`
+ * has its unique name per endpoint, and the start claim and reference
+ * columns of `webhook_event` are nullable without a default.
  *
  * Everything is read through DBAL's schema manager, not through
  * `information_schema`, whose layout differs between the platforms.
@@ -39,6 +41,19 @@ final class WebhookSchemaTest extends KernelTestCase
         'Dmstr\\Webhook\\Migrations\\Version20261127220000',
         'Dmstr\\Webhook\\Migrations\\Version20261201180000',
         'Dmstr\\Webhook\\Migrations\\Version20261203182500',
+        'Dmstr\\Webhook\\Migrations\\Version20261205225504',
+    ];
+
+    /** The reference columns of `webhook_event` and their lengths. */
+    private const array REFERENCE_COLUMNS = [
+        'project_kind' => 50,
+        'project_id' => 255,
+        'target_kind' => 50,
+        'target_id' => 255,
+        'note_kind' => 50,
+        'note_id' => 255,
+        'discussion_kind' => 50,
+        'discussion_id' => 255,
     ];
 
     protected function setUp(): void
@@ -88,6 +103,23 @@ final class WebhookSchemaTest extends KernelTestCase
         self::assertArrayHasKey('uniq_webhook_route_endpoint_name', $indexes);
         self::assertTrue($indexes['uniq_webhook_route_endpoint_name']->isUnique());
         self::assertSame(['endpoint_id', 'name'], $indexes['uniq_webhook_route_endpoint_name']->getColumns());
+    }
+
+    public function testTheStartClaimAndReferenceColumnsAreNullable(): void
+    {
+        $table = $this->connection()->createSchemaManager()->introspectTable('webhook_event');
+
+        $claim = $table->getColumn('start_claimed_at');
+        self::assertFalse($claim->getNotnull());
+        self::assertNull($claim->getDefault());
+
+        foreach (self::REFERENCE_COLUMNS as $name => $length) {
+            $column = $table->getColumn($name);
+            self::assertInstanceOf(StringType::class, $column->getType(), $name);
+            self::assertSame($length, $column->getLength(), $name);
+            self::assertFalse($column->getNotnull(), $name);
+            self::assertNull($column->getDefault(), $name);
+        }
     }
 
     /**
@@ -163,3 +195,4 @@ final class WebhookSchemaTest extends KernelTestCase
 
 // - revised 2026-12-01 (PostgreSQL and MySQL: schema manager instead of information_schema, second migration, payload type, dedupe key collation)
 // - revised 2026-12-03 (endpoint mode column, webhook_route)
+// - revised 2026-12-05 (start claim and reference columns of webhook_event)

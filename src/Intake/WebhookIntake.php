@@ -49,6 +49,8 @@ use Symfony\Component\Webhook\Exception\RejectWebhookException;
  *
  *  a. {@see EventFilter::decide()}. A rejected event is inserted directly
  *     as `ignored` with the reason (one write); a duplicate writes nothing.
+ *     Every insert carries the references of the context (project, target,
+ *     note, discussion; identifiers only).
  *  b. Mode `handler`: inserted as `received` (one write) and, when new,
  *     queued for the delivery handlers with its payload unchanged; the
  *     handlers set the terminal status ({@see EventStatusTransition}).
@@ -169,7 +171,7 @@ final readonly class WebhookIntake
         // a. Filter: an ignored event is written once, with its reason.
         $reason = $this->filter->decide($endpoint, $context);
         if (null !== $reason) {
-            $eventId = $this->events->insert($endpoint, $event, $source, $request->getContent(), WebhookEvent::STATUS_IGNORED, $reason->value);
+            $eventId = $this->events->insert($endpoint, $event, $source, $request->getContent(), WebhookEvent::STATUS_IGNORED, $reason->value, $context);
             if (null === $eventId) {
                 return new EventDisposition($type, $dedupeKey);
             }
@@ -177,7 +179,7 @@ final readonly class WebhookIntake
             return $this->decided($request, $endpoint, new EventDisposition($type, $dedupeKey, $eventId, WebhookEvent::STATUS_IGNORED, $reason));
         }
 
-        $eventId = $this->events->insert($endpoint, $event, $source, $request->getContent());
+        $eventId = $this->events->insert($endpoint, $event, $source, $request->getContent(), context: $context);
         if (null === $eventId) {
             return new EventDisposition($type, $dedupeKey);
         }
@@ -310,3 +312,4 @@ final readonly class WebhookIntake
 
 // - revised 2026-12-03 (endpoint handle request attribute for adapters)
 // - revised 2026-12-03 (endpoint modes: filter, insert with final status, rate limit per actor, routing, hand-off only in mode handler)
+// - revised 2026-12-05 (references of the event context passed to the insert)
