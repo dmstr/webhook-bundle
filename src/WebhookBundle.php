@@ -6,12 +6,16 @@ declare(strict_types=1);
 
 namespace Dmstr\Webhook;
 
+use Dmstr\Flowable\FlowableBundle;
 use Dmstr\Webhook\Adapter\AsWebhookAdapter;
 use Dmstr\Webhook\Adapter\GitlabParser;
 use Dmstr\Webhook\DependencyInjection\Compiler\RemoveDisabledAdaptersPass;
 use Dmstr\Webhook\DependencyInjection\Compiler\RemoveReplyClientsWithoutTransportPass;
 use Dmstr\Webhook\DependencyInjection\OptionalLibraries;
 use Dmstr\Webhook\Intake\DeliveryHandlerInterface;
+use Dmstr\Webhook\Process\Flowable\FlowableProcessEngine;
+use Dmstr\Webhook\Process\MissingProcessEngine;
+use Dmstr\Webhook\Process\ProcessEngineInterface;
 use Dmstr\Webhook\Reply\Gitlab\GitlabReplyClient;
 use Gitlab\Client as GitlabClient;
 use Symfony\Component\Config\Definition\Configurator\DefinitionConfigurator;
@@ -59,7 +63,15 @@ use function Symfony\Component\DependencyInjection\Loader\Configurator\service;
  *    the service {@see self::REPLY_HTTP_CLIENT}, by default an alias of
  *    `http_client`, which a host may define itself (e.g. a `MockHttpClient`
  *    in its tests). Without a transport the client is removed
- *    ({@see RemoveReplyClientsWithoutTransportPass}).
+ *    ({@see RemoveReplyClientsWithoutTransportPass});
+ *  - the process engine port {@see ProcessEngineInterface} (autowire the
+ *    interface): {@see FlowableProcessEngine} over dmstr/flowable-bundle when
+ *    FlowableBundle is registered in the kernel
+ *    ({@see self::registersFlowableEngine()}), otherwise
+ *    {@see MissingProcessEngine}, whose every call fails with the reason
+ *    `engine_port_missing`. A hard Composer dependency is no registration:
+ *    FlowableBundle's services need MonologBundle (its channel `flowable`),
+ *    so nothing of it is referenced in a kernel without it.
  *
  * Configuration (`dmstr_webhook`), published as container parameters:
  *  - `adapters`: map source => enabled flag; `passthrough` is enabled
@@ -196,6 +208,27 @@ final class WebhookBundle extends AbstractBundle
                 ->autowire()
                 ->arg('$httpClient', service(self::REPLY_HTTP_CLIENT));
         }
+
+        // The process engine port: one implementation, the alias of the
+        // interface points to it. FlowableProcessEngine takes the
+        // `resolve()` method of FlowableBundle's client locator as a closure
+        // (#[AutowireCallable]).
+        $services = $container->services();
+        $engine = self::registersFlowableEngine($builder) ? FlowableProcessEngine::class : MissingProcessEngine::class;
+        $services->set($engine)->autowire();
+        $services->alias(ProcessEngineInterface::class, $engine);
+    }
+
+    /**
+     * Whether FlowableBundle is registered in the kernel (parameter
+     * `kernel.bundles`): only then are its client locator and the channel
+     * `flowable` it binds there. Installed is not enough.
+     */
+    private static function registersFlowableEngine(ContainerBuilder $builder): bool
+    {
+        $bundles = $builder->hasParameter('kernel.bundles') ? $builder->getParameter('kernel.bundles') : [];
+
+        return \is_array($bundles) && \in_array(FlowableBundle::class, $bundles, true);
     }
 
     /**
@@ -230,3 +263,4 @@ final class WebhookBundle extends AbstractBundle
 // - revised 2026-12-03 (GitLab adapter in the class doc)
 // - revised 2026-12-03 (Basecamp 4 adapter in the class doc)
 // - revised 2026-12-04 (GitLab reply client: conditional registration, reply transport)
+// - revised 2026-12-05 (process engine port: Flowable implementation only with FlowableBundle, missing implementation otherwise)

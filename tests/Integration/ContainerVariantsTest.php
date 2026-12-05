@@ -6,6 +6,7 @@ declare(strict_types=1);
 
 namespace Dmstr\Webhook\Tests\Integration;
 
+use Dmstr\Flowable\FlowableBundle;
 use Dmstr\Webhook\Adapter\Basecamp4Parser;
 use Dmstr\Webhook\Adapter\GitlabParser;
 use Dmstr\Webhook\Adapter\StandardWebhooksParser;
@@ -14,8 +15,12 @@ use Dmstr\Webhook\Intake\EndpointRateLimiter;
 use Dmstr\Webhook\Intake\SlidingWindowLimiter;
 use Dmstr\Webhook\Intake\WebhookIntake;
 use Dmstr\Webhook\Log\WebhookSecretRedactionProcessor;
+use Dmstr\Webhook\Process\Flowable\FlowableProcessEngine;
+use Dmstr\Webhook\Process\MissingProcessEngine;
+use Dmstr\Webhook\Process\ProcessEngineInterface;
 use Dmstr\Webhook\Reply\Gitlab\GitlabReplyClient;
 use Dmstr\Webhook\Tests\Kernel\TestKernel;
+use Dmstr\Webhook\Tests\Support\FakeProcessEngine;
 use Dmstr\Webhook\WebhookBundle;
 use Monolog\Logger;
 use Psr\Clock\ClockInterface;
@@ -37,10 +42,17 @@ use Symfony\Contracts\HttpClient\HttpClientInterface;
  * - without a lock factory, without MonologBundle and without `http_client`
  *   (all suggested only) the container builds and the intake services are
  *   complete, the GitLab and Basecamp 4 adapters included; the GitLab reply
- *   client, which has no transport then, is not registered;
+ *   client, which has no transport then, is not registered; FlowableBundle
+ *   (installed with dmstr/flowable-bundle, a hard requirement) is not
+ *   registered either, so the process engine port is the missing
+ *   implementation;
  * - the GitLab reply client is registered only with
  *   m4tthumphrey/php-gitlab-api installed and the adapter `gitlab` enabled,
- *   over the application's `http_client` or the host's own reply transport.
+ *   over the application's `http_client` or the host's own reply transport;
+ * - the process engine port is the Flowable implementation only with
+ *   FlowableBundle registered, the missing implementation without it although
+ *   dmstr/flowable-bundle is installed, and the host's own engine where the
+ *   host defines one.
  */
 final class ContainerVariantsTest extends KernelTestCase
 {
@@ -99,6 +111,42 @@ final class ContainerVariantsTest extends KernelTestCase
         // Library and adapter are there, the transport is not.
         self::assertFalse($container->has('http_client'));
         self::assertFalse($container->has(GitlabReplyClient::class));
+        // FlowableBundle needs MonologBundle; the port stays injectable.
+        self::assertArrayNotHasKey('FlowableBundle', $kernel->getBundles());
+        self::assertInstanceOf(MissingProcessEngine::class, $container->get(ProcessEngineInterface::class));
+    }
+
+    public function testTheProcessEngineIsMissingWithoutFlowableBundle(): void
+    {
+        $kernel = self::bootKernel();
+
+        self::assertTrue(class_exists(FlowableBundle::class));
+        self::assertArrayNotHasKey('FlowableBundle', $kernel->getBundles());
+        self::assertInstanceOf(MissingProcessEngine::class, self::getContainer()->get(ProcessEngineInterface::class));
+        self::assertFalse(self::getContainer()->has(FlowableProcessEngine::class));
+    }
+
+    public function testTheProcessEngineIsFlowableWithFlowableBundle(): void
+    {
+        $kernel = self::bootKernel(['environment' => TestKernel::ENV_FLOWABLE]);
+        self::assertArrayHasKey('FlowableBundle', $kernel->getBundles());
+        self::assertArrayHasKey('MonologBundle', $kernel->getBundles());
+        $container = self::getContainer();
+
+        $engine = $container->get(ProcessEngineInterface::class);
+        self::assertInstanceOf(FlowableProcessEngine::class, $engine);
+        // The locator's resolve() as a closure; resolving needs a database.
+        self::assertInstanceOf(\Closure::class, new \ReflectionProperty(FlowableProcessEngine::class, 'resolveClient')->getValue($engine));
+    }
+
+    public function testTheHostReplacesTheProcessEngine(): void
+    {
+        $kernel = self::bootKernel(['environment' => TestKernel::ENV_FAKE_ENGINE]);
+        self::assertArrayNotHasKey('FlowableBundle', $kernel->getBundles());
+        $container = self::getContainer();
+
+        self::assertInstanceOf(FakeProcessEngine::class, $container->get(ProcessEngineInterface::class));
+        self::assertSame($container->get(FakeProcessEngine::class), $container->get(ProcessEngineInterface::class));
     }
 
     public function testTheGitlabReplyClientIsUnknownWithoutTheLibrary(): void
@@ -187,3 +235,4 @@ final class ContainerVariantsTest extends KernelTestCase
 // - revised 2026-12-03 (GitLab adapter in the minimal variant)
 // - revised 2026-12-03 (Basecamp 4 adapter in the minimal variant)
 // - revised 2026-12-04 (GitLab reply client: library absent, adapter off, default and host transport, minimal without http_client)
+// - revised 2026-12-05 (process engine port: Flowable with FlowableBundle, missing without it and in the minimal variant, the host's fake)
