@@ -58,6 +58,15 @@ services:
             - '../src/Process/ProcessEngineFailure.php'
             - '../src/Process/ProcessEngineGuard.php'
             - '../src/Process/ProcessInstance.php'
+            # Process start: the message, the failures, the exceptions, the
+            # variables and the outcome; services are the starter, the
+            # message handler and the failure listener.
+            - '../src/Process/Start/StartProcess.php'
+            - '../src/Process/Start/ProcessStartFailure.php'
+            - '../src/Process/Start/ProcessStartFailedException.php'
+            - '../src/Process/Start/UnrecoverableProcessStartException.php'
+            - '../src/Process/Start/ProcessStartVariables.php'
+            - '../src/Process/Start/ProcessStartOutcome.php'
 
     # Sliding-window counters of the endpoint rate limit, in the cache pool
     # `cache.rate_limiter` of FrameworkBundle (configure a shared adapter such
@@ -83,6 +92,12 @@ services:
         arguments:
             $clock: '@?clock'
 
+    # The time of the start claims: the host's `clock` service, as for the
+    # Standard Webhooks parser; without it the system time.
+    Dmstr\Webhook\Process\Start\ProcessStarter:
+        arguments:
+            $clock: '@?clock'
+
     # Announces the permissions this bundle checks to the permission voter of
     # the host application (container tag, plain strings; the application maps
     # them to roles).
@@ -100,3 +115,4 @@ services:
 # - revised 2026-12-04 (GitLab reply client: src/Reply/ excluded from discovery)
 # - revised 2026-12-05 (process engine port: src/Process/ value objects and implementations excluded from discovery)
 # - revised 2026-12-05 (answer process constants excluded from discovery)
+# - revised 2026-12-05 (process start: value objects excluded from discovery, clock of the starter)

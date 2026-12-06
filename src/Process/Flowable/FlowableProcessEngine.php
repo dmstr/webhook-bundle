@@ -41,7 +41,10 @@ use Symfony\Component\HttpKernel\Exception\HttpExceptionInterface;
  *  - engine ({@see FlowableApiException} by its status): 404 →
  *    `definition_not_deployed` for a start (the engine knows no definition of
  *    the key), `engine_error` for the other calls; 422 (the engine answered
- *    400) → `engine_rejected`; 504 → `engine_unreachable`; 502 (any other
+ *    400) → `engine_rejected`, except for a start when the engine lists no
+ *    definition of the key (Flowable answers the start of an undeployed key
+ *    with 400, not 404): `definition_not_deployed`; 504 →
+ *    `engine_unreachable`; 502 (any other
  *    engine status, 401 and 403 included: flowable-bundle tells them apart
  *    only by message text, which is not parsed here) and anything else →
  *    `engine_error`;
@@ -98,14 +101,47 @@ final class FlowableProcessEngine implements ProcessEngineInterface
         $client = $this->client($connection, $call);
 
         return $this->call($call, static function () use ($client, $processDefinitionKey, $businessKey, $variables, $call): string {
-            $instance = $client->startProcessInstance([
-                'processDefinitionKey' => $processDefinitionKey,
-                'businessKey' => $businessKey,
-                'variables' => self::flowableVariables($variables),
-            ]);
+            try {
+                $instance = $client->startProcessInstance([
+                    'processDefinitionKey' => $processDefinitionKey,
+                    'businessKey' => $businessKey,
+                    'variables' => self::flowableVariables($variables),
+                ]);
+            } catch (FlowableApiException $e) {
+                if (422 !== $e->getStatusCode()) {
+                    throw $e;
+                }
+                throw ProcessEngineException::of(self::rejectedStart($client, $processDefinitionKey), $call);
+            }
 
             return self::nonEmptyString($instance['id'] ?? null) ?? throw ProcessEngineException::of(ProcessEngineFailure::EngineError, $call);
         });
+    }
+
+    /**
+     * Why the engine rejected a start (it answered 400, which arrives as
+     * 422). Flowable answers the start of a key without deployed definition
+     * with 400, not 404, so the definitions of the key are listed; the
+     * message text is never parsed. No definition of the key →
+     * `definition_not_deployed`; a definition, an answer of another shape or
+     * a failure of the lookup → `engine_rejected`.
+     */
+    private static function rejectedStart(FlowableClientInterface $client, string $processDefinitionKey): ProcessEngineFailure
+    {
+        try {
+            $envelope = $client->listProcessDefinitions([
+                'key' => $processDefinitionKey,
+                'latest' => 'true',
+                'size' => 1,
+            ]);
+        } catch (\Throwable) {
+            return ProcessEngineFailure::EngineRejected;
+        }
+        if (!\is_array($envelope['data'] ?? null)) {
+            return ProcessEngineFailure::EngineRejected;
+        }
+
+        return null === self::definition($envelope['data'][0] ?? null) ? ProcessEngineFailure::DefinitionNotDeployed : ProcessEngineFailure::EngineRejected;
     }
 
     public function findInstances(?ApiConfiguration $connection, string $processDefinitionKey, string $businessKey): array

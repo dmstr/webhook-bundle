@@ -30,15 +30,26 @@ use Symfony\Component\Uid\Uuid;
  * (project, target, note, discussion; kind and id each) go into the same
  * insert, so they need no second write.
  *
- * {@see self::transition()}: the only way the bundle changes the status of
- * a stored event, one conditional `UPDATE … WHERE id = ? AND status = ?`
+ * {@see self::transition()}: the way the bundle changes the status of a
+ * stored event, one conditional `UPDATE … WHERE id = ? AND status = ?`
  * with the origin status (`received` unless the caller names another one).
  * It never leaves a terminal status and never moves an event to its origin
  * or back to `received`, so it is race-free: of two concurrent transitions
  * from the same origin exactly one changes the row.
  *
- * Both are plain DBAL calls with the id bound as type `uuid` (native UUID on
- * PostgreSQL, BINARY(16) on MySQL), portable to every Doctrine platform.
+ * The process start of a routed event
+ * ({@see \Dmstr\Webhook\Process\Start\ProcessStarter}) reads its columns
+ * ({@see self::startCandidate()}), claims it for one attempt
+ * ({@see self::claimStart()}, a lease in `start_claimed_at`; the status
+ * stays `routed`), releases the claim of a failed attempt
+ * ({@see self::releaseStart()}), records the instance (`routed` →
+ * `started`, {@see self::recordStart()}) or ends it (`routed` → `failed`,
+ * {@see self::failStart()}); each write is one conditional update from
+ * `routed` without instance.
+ *
+ * All are plain DBAL calls with the id bound as type `uuid` (native UUID on
+ * PostgreSQL, BINARY(16) on MySQL) and timestamps computed in PHP and bound
+ * as `datetimetz_immutable`, portable to every Doctrine platform.
  */
 final readonly class EventStore
 {
@@ -49,6 +60,9 @@ final readonly class EventStore
         WebhookEvent::STATUS_FAILED,
         WebhookEvent::STATUS_HANDLED,
     ];
+
+    /** The roles of the reference columns (`<role>_kind`, `<role>_id`). */
+    private const array REFERENCE_ROLES = ['project', 'target', 'note', 'discussion'];
 
     public function __construct(private EntityManagerInterface $entityManager)
     {
@@ -135,6 +149,179 @@ final readonly class EventStore
         return (int) $changed > 0;
     }
 
+    /**
+     * The columns of an event the process start needs, read through DBAL
+     * (no ORM state, never the payload): `endpoint_id` (as a {@see Uuid}),
+     * `status`, `route`, `dedupe_key`, `process_instance_id` and the
+     * reference columns (`<role>_kind`, `<role>_id`); null when the event
+     * does not exist.
+     *
+     * @return array<string, mixed>|null
+     */
+    public function startCandidate(Uuid $eventId): ?array
+    {
+        $connection = $this->entityManager->getConnection();
+        $columns = ['endpoint_id', 'status', 'route', 'dedupe_key', 'process_instance_id'];
+        foreach (self::REFERENCE_ROLES as $role) {
+            $columns[] = $role.'_kind';
+            $columns[] = $role.'_id';
+        }
+
+        $row = $connection->fetchAssociative(
+            'SELECT '.implode(', ', $columns).' FROM '.WebhookEvent::TABLE.' WHERE id = :id',
+            ['id' => $eventId],
+            ['id' => 'uuid'],
+        );
+        if (false === $row) {
+            return null;
+        }
+        $row['endpoint_id'] = $connection->convertToPHPValue($row['endpoint_id'], 'uuid');
+
+        return $row;
+    }
+
+    /**
+     * Claims a routed event without process instance for one start attempt,
+     * in one conditional update:
+     *
+     *     UPDATE webhook_event SET start_claimed_at = :now
+     *     WHERE id = :id AND status = 'routed' AND process_instance_id IS NULL
+     *       AND (start_claimed_at IS NULL OR start_claimed_at < :expired)
+     *
+     * with `:expired` = $now minus $leaseSeconds. The status stays `routed`
+     * until the instance id is recorded ({@see self::recordStart()}), so an
+     * attempt that dies after its claim leaves an event that a later attempt
+     * claims again once the lease expired. Of two concurrent claims exactly
+     * one changes the row.
+     *
+     * Affected rows: MySQL counts changed rows, not matched ones, and the
+     * column has second precision (DATETIME on MySQL, TIMESTAMP(0) on
+     * PostgreSQL; the bound value carries no fraction). A row matches only
+     * while its claim is null or older than $now minus the lease (at least
+     * one second), so the value written ($now) always differs from the
+     * stored one: every match changes the row and counts on both platforms.
+     * A second claim in the same second does not match at all, because the
+     * first one's $now is not older than $now minus the lease.
+     *
+     * The timestamps are written and compared in UTC (a MySQL DATETIME stores
+     * no offset), so workers with different default time zones agree.
+     *
+     * @param int $leaseSeconds how long a claim blocks other attempts; at least 1
+     *
+     * @return bool whether this call claimed the event
+     */
+    public function claimStart(Uuid $eventId, \DateTimeImmutable $now, int $leaseSeconds): bool
+    {
+        if ($leaseSeconds < 1) {
+            throw new \InvalidArgumentException('The lease of a start claim must be at least one second.');
+        }
+        $now = self::utc($now);
+
+        $changed = $this->entityManager->getConnection()->executeStatement(
+            'UPDATE '.WebhookEvent::TABLE.' SET start_claimed_at = :now'
+            .' WHERE id = :id AND status = :routed AND process_instance_id IS NULL'
+            .' AND (start_claimed_at IS NULL OR start_claimed_at < :expired)',
+            [
+                'now' => $now,
+                'id' => $eventId,
+                'routed' => WebhookEvent::STATUS_ROUTED,
+                'expired' => $now->modify(\sprintf('-%d seconds', $leaseSeconds)),
+            ],
+            [
+                'now' => Types::DATETIMETZ_IMMUTABLE,
+                'id' => 'uuid',
+                'expired' => Types::DATETIMETZ_IMMUTABLE,
+            ],
+        );
+
+        return (int) $changed > 0;
+    }
+
+    /**
+     * Gives up the claim of a failed start attempt, so that its retry claims
+     * the event at once instead of after the lease:
+     *
+     *     UPDATE webhook_event SET start_claimed_at = NULL
+     *     WHERE id = :id AND status = 'routed' AND process_instance_id IS NULL
+     *       AND start_claimed_at = :claimedAt
+     *
+     * Only the attempt's own claim ($claimedAt, the $now of its
+     * {@see self::claimStart()}) is released, never a later claim of another
+     * attempt. The value always changes (to null), so the affected rows are
+     * the matched rows on MySQL too.
+     *
+     * @return bool whether this call released the claim
+     */
+    public function releaseStart(Uuid $eventId, \DateTimeImmutable $claimedAt): bool
+    {
+        $changed = $this->entityManager->getConnection()->executeStatement(
+            'UPDATE '.WebhookEvent::TABLE.' SET start_claimed_at = NULL'
+            .' WHERE id = :id AND status = :routed AND process_instance_id IS NULL AND start_claimed_at = :claimedAt',
+            [
+                'id' => $eventId,
+                'routed' => WebhookEvent::STATUS_ROUTED,
+                'claimedAt' => self::utc($claimedAt),
+            ],
+            [
+                'id' => 'uuid',
+                'claimedAt' => Types::DATETIMETZ_IMMUTABLE,
+            ],
+        );
+
+        return (int) $changed > 0;
+    }
+
+    /**
+     * Records the process instance of a routed event: `routed` → `started`
+     * with the instance id and the reason cleared; the route and the claim
+     * stay as they are. One conditional update:
+     *
+     *     UPDATE webhook_event SET status = 'started', process_instance_id = :instance, reason = NULL
+     *     WHERE id = :id AND status = 'routed' AND process_instance_id IS NULL
+     *
+     * The status always changes, so the affected rows are the matched rows
+     * on MySQL too. Nothing happens when the event is no longer routed
+     * without instance (e.g. another attempt recorded its instance first).
+     *
+     * @param string $processInstanceId the id the engine returned, 1 to 255 characters
+     *
+     * @return bool whether this call recorded the instance
+     */
+    public function recordStart(Uuid $eventId, string $processInstanceId): bool
+    {
+        if ('' === $processInstanceId || mb_strlen($processInstanceId) > WebhookEvent::MAX_REFERENCE_LENGTH) {
+            throw new \InvalidArgumentException('A process instance id must have 1 to 255 characters.');
+        }
+
+        $changed = $this->entityManager->getConnection()->executeStatement(
+            'UPDATE '.WebhookEvent::TABLE.' SET status = :started, process_instance_id = :instance, reason = NULL'
+            .' WHERE id = :id AND status = :routed AND process_instance_id IS NULL',
+            [
+                'started' => WebhookEvent::STATUS_STARTED,
+                'instance' => $processInstanceId,
+                'id' => $eventId,
+                'routed' => WebhookEvent::STATUS_ROUTED,
+            ],
+            ['id' => 'uuid'],
+        );
+
+        return (int) $changed > 0;
+    }
+
+    /**
+     * Ends a start that will not be tried again: `routed` → `failed` with
+     * the reason category (a value of
+     * {@see \Dmstr\Webhook\Process\Start\ProcessStartFailure}), one
+     * conditional update from `routed` ({@see self::transition()}). An event
+     * that meanwhile became `started` stays untouched.
+     *
+     * @return bool whether this call changed the event
+     */
+    public function failStart(Uuid $eventId, string $category): bool
+    {
+        return $this->transition($eventId, WebhookEvent::STATUS_FAILED, $category, null, WebhookEvent::STATUS_ROUTED);
+    }
+
     /** The adapter's id, or its SHA-256 hex when it exceeds the column. */
     public static function dedupeKey(string $id): string
     {
@@ -170,6 +357,11 @@ final readonly class EventStore
         return $columns;
     }
 
+    private static function utc(\DateTimeImmutable $time): \DateTimeImmutable
+    {
+        return $time->setTimezone(new \DateTimeZone('UTC'));
+    }
+
     private static function clipReason(?string $reason): ?string
     {
         return null === $reason ? null : mb_substr($reason, 0, WebhookEvent::MAX_REASON_LENGTH);
@@ -186,3 +378,4 @@ final readonly class EventStore
 // - revised 2026-12-03 (insert with final status and reason, conditional status transition)
 // - revised 2026-12-05 (origin status of the conditional transition as a parameter)
 // - revised 2026-12-05 (references of the event context stored with the insert)
+// - revised 2026-12-05 (process start: read, claim, release, record and fail of a routed event)

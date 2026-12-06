@@ -126,7 +126,9 @@ final class FlowableProcessEngineTest extends TestCase
             'other status' => 500,
         ];
         $expected = [
-            ProcessEngineCall::Start->value => [404 => ProcessEngineFailure::DefinitionNotDeployed, 422 => ProcessEngineFailure::EngineRejected, 502 => ProcessEngineFailure::EngineError, 504 => ProcessEngineFailure::EngineUnreachable, 500 => ProcessEngineFailure::EngineError],
+            // A rejected start asks for the definitions of the key; the stub
+            // lists none by default ({@see self::testARejectedStartAsksWhetherTheDefinitionExists()}).
+            ProcessEngineCall::Start->value => [404 => ProcessEngineFailure::DefinitionNotDeployed, 422 => ProcessEngineFailure::DefinitionNotDeployed, 502 => ProcessEngineFailure::EngineError, 504 => ProcessEngineFailure::EngineUnreachable, 500 => ProcessEngineFailure::EngineError],
             ProcessEngineCall::FindInstances->value => [404 => ProcessEngineFailure::EngineError, 422 => ProcessEngineFailure::EngineRejected, 502 => ProcessEngineFailure::EngineError, 504 => ProcessEngineFailure::EngineUnreachable, 500 => ProcessEngineFailure::EngineError],
             ProcessEngineCall::Deploy->value => [404 => ProcessEngineFailure::EngineError, 422 => ProcessEngineFailure::EngineRejected, 502 => ProcessEngineFailure::EngineError, 504 => ProcessEngineFailure::EngineUnreachable, 500 => ProcessEngineFailure::EngineError],
         ];
@@ -215,6 +217,49 @@ final class FlowableProcessEngineTest extends TestCase
         }
         self::assertSame([], $this->resolved);
         self::assertSame([], $this->requests);
+    }
+
+    /**
+     * The answer of the definition lookup after a start the engine rejected
+     * with 400 (422): a value, or a \Throwable the lookup throws.
+     *
+     * @return iterable<string, array{mixed, ProcessEngineFailure}>
+     */
+    public static function definitionLookups(): iterable
+    {
+        yield 'no definition of the key' => [['data' => []], ProcessEngineFailure::DefinitionNotDeployed];
+        yield 'a definition of the key' => [['data' => [['id' => self::KEY.':1:d-1', 'deploymentId' => 'd-1', 'version' => 1]]], ProcessEngineFailure::EngineRejected];
+        yield 'an answer without data' => [['total' => 0], ProcessEngineFailure::EngineRejected];
+        yield 'the lookup is rejected' => [new FlowableApiException(422, 'Flowable said: '.self::ENGINE_TEXT), ProcessEngineFailure::EngineRejected];
+        yield 'the lookup is unreachable' => [new FlowableApiException(504, 'Flowable said: '.self::ENGINE_TEXT), ProcessEngineFailure::EngineRejected];
+        yield 'the lookup fails otherwise' => [new \RuntimeException(self::ENGINE_TEXT), ProcessEngineFailure::EngineRejected];
+    }
+
+    /**
+     * Flowable answers the start of a key without deployed definition with
+     * 400 (422 here), not 404; whether the definition exists decides the
+     * category, never the message text.
+     */
+    #[DataProvider('definitionLookups')]
+    public function testARejectedStartAsksWhetherTheDefinitionExists(mixed $lookup, ProcessEngineFailure $failure): void
+    {
+        $this->answers['startProcessInstance'] = new FlowableApiException(422, 'Flowable said: no deployed process definition found with key '.self::ENGINE_TEXT);
+        $this->answers['listProcessDefinitions'] = $lookup;
+
+        $this->assertFailure(ProcessEngineCall::Start, $failure, fn () => $this->invoke(ProcessEngineCall::Start, self::connection()));
+        self::assertSame(['startProcessInstance', 'listProcessDefinitions'], array_column($this->requests, 0));
+        self::assertSame([['key' => self::KEY, 'latest' => 'true', 'size' => 1]], $this->requests[1][1]);
+    }
+
+    public function testOnlyARejectedStartAsksForTheDefinition(): void
+    {
+        foreach ([404 => ProcessEngineFailure::DefinitionNotDeployed, 502 => ProcessEngineFailure::EngineError, 504 => ProcessEngineFailure::EngineUnreachable] as $status => $failure) {
+            $this->requests = [];
+            $this->answers['startProcessInstance'] = new FlowableApiException($status, 'Flowable said: '.self::ENGINE_TEXT);
+
+            $this->assertFailure(ProcessEngineCall::Start, $failure, fn () => $this->invoke(ProcessEngineCall::Start, self::connection()));
+            self::assertSame(['startProcessInstance'], array_column($this->requests, 0), (string) $status);
+        }
     }
 
     public function testAStartAnswerWithoutInstanceIdIsAnEngineError(): void

@@ -18,16 +18,30 @@ use Dmstr\Webhook\Log\WebhookSecretRedactionProcessor;
 use Dmstr\Webhook\Process\Flowable\FlowableProcessEngine;
 use Dmstr\Webhook\Process\MissingProcessEngine;
 use Dmstr\Webhook\Process\ProcessEngineInterface;
+use Dmstr\Webhook\Process\Start\ProcessStarter;
+use Dmstr\Webhook\Process\Start\ProcessStartFailureListener;
+use Dmstr\Webhook\Process\Start\StartProcess;
+use Dmstr\Webhook\Process\Start\StartProcessHandler;
 use Dmstr\Webhook\Reply\Gitlab\GitlabReplyClient;
 use Dmstr\Webhook\Tests\Kernel\TestKernel;
 use Dmstr\Webhook\Tests\Support\FakeProcessEngine;
+use Dmstr\Webhook\Tests\Support\HostTestMessage;
+use Dmstr\Webhook\Tests\Support\TransportDrain;
 use Dmstr\Webhook\WebhookBundle;
 use Monolog\Logger;
+use PHPUnit\Framework\Attributes\DataProvider;
 use Psr\Clock\ClockInterface;
 use Symfony\Bundle\FrameworkBundle\Test\KernelTestCase;
 use Symfony\Component\Clock\MockClock;
+use Symfony\Component\EventDispatcher\EventDispatcherInterface;
 use Symfony\Component\HttpClient\MockHttpClient;
 use Symfony\Component\HttpFoundation\Request;
+use Symfony\Component\Messenger\Event\WorkerMessageFailedEvent;
+use Symfony\Component\Messenger\MessageBusInterface;
+use Symfony\Component\Messenger\Stamp\HandledStamp;
+use Symfony\Component\Messenger\Stamp\ReceivedStamp;
+use Symfony\Component\Messenger\Transport\InMemory\InMemoryTransport;
+use Symfony\Component\Messenger\Transport\Sync\SyncTransport;
 use Symfony\Component\Webhook\Exception\RejectWebhookException;
 use Symfony\Contracts\HttpClient\HttpClientInterface;
 
@@ -52,7 +66,13 @@ use Symfony\Contracts\HttpClient\HttpClientInterface;
  * - the process engine port is the Flowable implementation only with
  *   FlowableBundle registered, the missing implementation without it although
  *   dmstr/flowable-bundle is installed, and the host's own engine where the
- *   host defines one.
+ *   host defines one;
+ * - the start message of a routed event goes to the transport `webhook`
+ *   and is not handled in the request; a received one is handled by the
+ *   bundle's handler, the failure listener and the starter's log channel
+ *   are wired; where the host defines no transport `webhook`, the bundle's
+ *   default (in memory) takes the start message while the host's routing of
+ *   its own messages holds; in no variant is the transport synchronous.
  */
 final class ContainerVariantsTest extends KernelTestCase
 {
@@ -196,6 +216,100 @@ final class ContainerVariantsTest extends KernelTestCase
         self::assertInstanceOf(MockHttpClient::class, self::transportOf($container->get(GitlabReplyClient::class)));
     }
 
+    public function testTheStartMessageIsSentToTheTransportWebhookAndNotHandled(): void
+    {
+        self::bootKernel();
+        $container = self::getContainer();
+        $transport = self::inMemory($container->get(TestKernel::TRANSPORT_SERVICE));
+
+        $eventId = '0193a5b0-0000-7000-8000-0000000000aa';
+        $envelope = self::bus()->dispatch(new StartProcess($eventId));
+
+        self::assertSame([], $envelope->all(HandledStamp::class), 'not handled in the request');
+        self::assertSame([$eventId], TransportDrain::eventIds($transport->getSent()));
+        self::assertSame([], $transport->getAcknowledged());
+    }
+
+    public function testTheWorkerSideIsWired(): void
+    {
+        self::bootKernel();
+        $container = self::getContainer();
+
+        // A received message is handled: the handler of the bundle runs the
+        // starter, which has nothing to do for an invalid id (no database).
+        $envelope = self::bus()->dispatch(new StartProcess('not-a-uuid'), [new ReceivedStamp(TestKernel::MESSENGER_TRANSPORT)]);
+        $handled = $envelope->all(HandledStamp::class);
+        self::assertCount(1, $handled);
+        self::assertInstanceOf(HandledStamp::class, $handled[0]);
+        self::assertStringStartsWith(StartProcessHandler::class, $handled[0]->getHandlerName());
+
+        // The failure listener, after Messenger's retry listener.
+        $dispatcher = $container->get('event_dispatcher');
+        self::assertInstanceOf(EventDispatcherInterface::class, $dispatcher);
+        $listeners = array_filter($dispatcher->getListeners(WorkerMessageFailedEvent::class), static fn (mixed $listener): bool => \is_array($listener) && $listener[0] instanceof ProcessStartFailureListener);
+        self::assertCount(1, $listeners);
+        self::assertSame(0, $dispatcher->getListenerPriority(WorkerMessageFailedEvent::class, array_values($listeners)[0]));
+
+        // The starter logs on the channel `webhook`.
+        $logger = new \ReflectionProperty(ProcessStarter::class, 'webhookLogger')->getValue($container->get(ProcessStarter::class));
+        self::assertInstanceOf(Logger::class, $logger);
+        self::assertSame(WebhookBundle::LOG_CHANNEL, $logger->getName());
+    }
+
+    public function testTheBundlesDefaultTransportWhereTheHostDefinesNone(): void
+    {
+        self::bootKernel(['environment' => TestKernel::ENV_DEFAULT_TRANSPORT]);
+        $container = self::getContainer();
+        $transport = self::inMemory($container->get(TestKernel::TRANSPORT_SERVICE));
+        $host = self::inMemory($container->get(TestKernel::HOST_TRANSPORT_SERVICE));
+        self::assertNotSame($transport, $host);
+        self::assertSame('in-memory://', WebhookBundle::DEFAULT_TRANSPORT_DSN);
+
+        self::bus()->dispatch(new HostTestMessage());
+        self::bus()->dispatch(new StartProcess('0193a5b0-0000-7000-8000-0000000000bb'));
+
+        // The host's routing of its own message and the bundle's routing
+        // of the start message both hold.
+        self::assertCount(1, $host->getSent());
+        self::assertInstanceOf(HostTestMessage::class, $host->getSent()[0]->getMessage());
+        self::assertSame(['0193a5b0-0000-7000-8000-0000000000bb'], TransportDrain::eventIds($transport->getSent()));
+        self::assertCount(1, $transport->getSent());
+    }
+
+    /** @return iterable<string, array{string}> */
+    public static function variants(): iterable
+    {
+        foreach ([TestKernel::ENV_WITH_VOTER, TestKernel::ENV_NO_CLOCK, TestKernel::ENV_MINIMAL, TestKernel::ENV_FLOWABLE, TestKernel::ENV_FAKE_ENGINE, TestKernel::ENV_DEFAULT_TRANSPORT] as $environment) {
+            yield $environment => [$environment];
+        }
+    }
+
+    #[DataProvider('variants')]
+    public function testTheTransportWebhookIsNeverSynchronous(string $environment): void
+    {
+        self::bootKernel(['environment' => $environment]);
+
+        $transport = self::getContainer()->get(TestKernel::TRANSPORT_SERVICE);
+        self::assertNotInstanceOf(SyncTransport::class, $transport);
+        self::assertInstanceOf(InMemoryTransport::class, $transport);
+        self::assertInstanceOf(ProcessStarter::class, self::getContainer()->get(ProcessStarter::class));
+    }
+
+    private static function bus(): MessageBusInterface
+    {
+        $bus = self::getContainer()->get('messenger.default_bus');
+        self::assertInstanceOf(MessageBusInterface::class, $bus);
+
+        return $bus;
+    }
+
+    private static function inMemory(mixed $transport): InMemoryTransport
+    {
+        self::assertInstanceOf(InMemoryTransport::class, $transport);
+
+        return $transport;
+    }
+
     private static function transportOf(mixed $client): HttpClientInterface
     {
         self::assertInstanceOf(GitlabReplyClient::class, $client);
@@ -236,3 +350,4 @@ final class ContainerVariantsTest extends KernelTestCase
 // - revised 2026-12-03 (Basecamp 4 adapter in the minimal variant)
 // - revised 2026-12-04 (GitLab reply client: library absent, adapter off, default and host transport, minimal without http_client)
 // - revised 2026-12-05 (process engine port: Flowable with FlowableBundle, missing without it and in the minimal variant, the host's fake)
+// - revised 2026-12-06 (process start: routing to the transport webhook, handler and failure listener wired, the bundle's default transport, never synchronous)

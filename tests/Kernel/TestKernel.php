@@ -18,8 +18,10 @@ use Dmstr\OpenApiJsonSchema\Service\OperationInputSchemaResolver;
 use Dmstr\Webhook\Adapter\GitlabParser;
 use Dmstr\Webhook\DependencyInjection\OptionalLibraries;
 use Dmstr\Webhook\Process\ProcessEngineInterface;
+use Dmstr\Webhook\Process\Start\ProcessStarter;
 use Dmstr\Webhook\Reply\Gitlab\GitlabReplyClient;
 use Dmstr\Webhook\Tests\Support\FakeProcessEngine;
+use Dmstr\Webhook\Tests\Support\HostTestMessage;
 use Dmstr\Webhook\Tests\Support\RecordingDeliveryHandler;
 use Dmstr\Webhook\WebhookBundle;
 use Doctrine\Bundle\DoctrineBundle\DoctrineBundle;
@@ -85,7 +87,10 @@ use function Symfony\Component\DependencyInjection\Loader\Configurator\service;
  *   reach its limit; tests use random slugs). Messenger (a hard requirement
  *   of the bundle) with the host's transport {@see self::MESSENGER_TRANSPORT}
  *   in memory ({@see self::MESSENGER_TRANSPORT_DSN}), as a host overrides the
- *   transport; no routing.
+ *   transport, and the bundle's default retry strategy; the routing of the
+ *   start message is the bundle's prepend. Nothing consumes the transport:
+ *   tests read it (public service {@see self::TRANSPORT_SERVICE}) and run its
+ *   messages themselves ({@see \Dmstr\Webhook\Tests\Support\TransportDrain}).
  * - The `clock` service is a {@see MockClock} frozen at
  *   {@see self::FROZEN_NOW}; the Standard Webhooks adapter takes it for its
  *   replay window, so signatures built with {@see self::frozenNow()} are
@@ -143,12 +148,17 @@ use function Symfony\Component\DependencyInjection\Loader\Configurator\service;
  * - {@see self::ENV_FAKE_ENGINE}: the host replaces the process engine port
  *   with the in-memory {@see FakeProcessEngine} (public service
  *   {@see FakeProcessEngine}, the alias {@see ProcessEngineInterface} points
- *   to it), without FlowableBundle.
+ *   to it), without FlowableBundle;
+ * - {@see self::ENV_DEFAULT_TRANSPORT}: the host defines no transport
+ *   {@see self::MESSENGER_TRANSPORT}, so the bundle's default is used, and
+ *   routes a message of its own ({@see HostTestMessage}) to its transport
+ *   {@see self::HOST_TRANSPORT} (in memory, public service
+ *   {@see self::HOST_TRANSPORT_SERVICE}).
  *
  * Where the GitLab reply client is registered, {@see self::process()} makes
  * it public, as a consumer of the host would keep it, so the tests can fetch
  * it; the same for the alias {@see ProcessEngineInterface} of the process
- * engine port.
+ * engine port, the {@see ProcessStarter} and the Messenger transports.
  *
  * Cache and logs live under the system temp directory, one directory per
  * variant, so a test run leaves no files in the repository.
@@ -166,10 +176,17 @@ final class TestKernel extends Kernel implements CompilerPassInterface
     public const string ENV_REPLY_TRANSPORT = 'test_reply_transport';
     public const string ENV_FLOWABLE = 'test_flowable';
     public const string ENV_FAKE_ENGINE = 'test_fake_engine';
+    public const string ENV_DEFAULT_TRANSPORT = 'test_default_transport';
 
     /** The host's Messenger transport of the process start, in memory. */
     public const string MESSENGER_TRANSPORT = 'webhook';
     public const string MESSENGER_TRANSPORT_DSN = 'in-memory://';
+    /** The service id of the transport {@see self::MESSENGER_TRANSPORT} (public in every variant). */
+    public const string TRANSPORT_SERVICE = 'messenger.transport.'.self::MESSENGER_TRANSPORT;
+
+    /** The host's own transport of {@see self::ENV_DEFAULT_TRANSPORT}, for {@see HostTestMessage}. */
+    public const string HOST_TRANSPORT = 'host_async';
+    public const string HOST_TRANSPORT_SERVICE = 'messenger.transport.'.self::HOST_TRANSPORT;
 
     public const string API_PREFIX = '/api';
 
@@ -299,9 +316,15 @@ final class TestKernel extends Kernel implements CompilerPassInterface
         if ($container->hasDefinition(GitlabReplyClient::class)) {
             $container->getDefinition(GitlabReplyClient::class)->setPublic(true);
         }
-        // Nothing of the bundle uses the process engine port yet.
+        // The engine port, the starter (used by the message handler only)
+        // and the transports, so the tests can fetch them.
         if ($container->hasAlias(ProcessEngineInterface::class)) {
             $container->getAlias(ProcessEngineInterface::class)->setPublic(true);
+        }
+        foreach ([ProcessStarter::class, self::TRANSPORT_SERVICE, self::HOST_TRANSPORT_SERVICE] as $id) {
+            if ($container->hasDefinition($id)) {
+                $container->getDefinition($id)->setPublic(true);
+            }
         }
 
         // As in a host without symfony/clock: FrameworkBundle registers no
@@ -357,11 +380,14 @@ final class TestKernel extends Kernel implements CompilerPassInterface
             'remote_event' => ['enabled' => false],
             'lock' => self::ENV_MINIMAL === $this->environment ? false : 'flock',
             'http_client' => ['enabled' => self::ENV_MINIMAL !== $this->environment],
-            'messenger' => [
-                'transports' => [
-                    self::MESSENGER_TRANSPORT => self::MESSENGER_TRANSPORT_DSN,
+            'messenger' => self::ENV_DEFAULT_TRANSPORT === $this->environment
+                ? [
+                    'transports' => [self::HOST_TRANSPORT => self::MESSENGER_TRANSPORT_DSN],
+                    'routing' => [HostTestMessage::class => self::HOST_TRANSPORT],
+                ]
+                : [
+                    'transports' => [self::MESSENGER_TRANSPORT => self::MESSENGER_TRANSPORT_DSN],
                 ],
-            ],
             'cache' => [
                 'app' => 'cache.adapter.array',
                 'pools' => [
@@ -559,3 +585,4 @@ final class TestKernel extends Kernel implements CompilerPassInterface
 // - revised 2026-12-03 (Basecamp 4 adapter enabled)
 // - revised 2026-12-04 (GitLab reply client: variants without library, with the adapter off, with the host's transport, minimal without http_client)
 // - revised 2026-12-05 (process engine port: variants with FlowableBundle and with the fake engine, Messenger with an in-memory transport)
+// - revised 2026-12-05 (process start: variant with the bundle's default transport, public starter and transports)

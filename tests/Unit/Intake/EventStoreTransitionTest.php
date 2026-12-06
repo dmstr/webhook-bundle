@@ -101,6 +101,37 @@ final class EventStoreTransitionTest extends TestCase
         self::assertSame(['insert'], $this->harness->store->writesOf($routed));
     }
 
+    public function testThePublicTransitionLeavesAStartedEventUntouchedAndStillHandlesAReceivedOne(): void
+    {
+        $started = $this->event(WebhookEvent::STATUS_STARTED);
+        $before = $this->harness->row($started);
+
+        self::assertFalse($this->harness->transition->handled($started));
+        self::assertFalse($this->harness->transition->ignored($started->toRfc4122(), 'x'));
+        self::assertFalse($this->harness->transition->failed($started, 'x'));
+        // Giving a start up touches only a routed event.
+        self::assertFalse($this->harness->events->failStart($started, 'engine_error'));
+        self::assertSame($before, $this->harness->row($started));
+        self::assertSame(['insert'], $this->harness->store->writesOf($started));
+
+        // The delivery handlers' path (mode handler) is unchanged.
+        $received = $this->event(WebhookEvent::STATUS_RECEIVED);
+        self::assertTrue($this->harness->transition->handled($received));
+        self::assertSame(WebhookEvent::STATUS_HANDLED, $this->harness->row($received)['status']);
+    }
+
+    public function testGivingAStartUpFailsARoutedEventOnceWithTheCategory(): void
+    {
+        $routed = $this->event(WebhookEvent::STATUS_ROUTED);
+
+        self::assertTrue($this->harness->events->failStart($routed, 'definition_not_deployed'));
+        self::assertFalse($this->harness->events->failStart($routed, 'engine_error'));
+
+        self::assertSame(WebhookEvent::STATUS_FAILED, $this->harness->row($routed)['status']);
+        self::assertSame('definition_not_deployed', $this->harness->row($routed)['reason']);
+        self::assertSame(['insert', 'update'], $this->harness->store->writesOf($routed));
+    }
+
     /**
      * @return iterable<string, array{string, string, string}>
      */
