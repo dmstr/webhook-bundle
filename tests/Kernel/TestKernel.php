@@ -18,6 +18,7 @@ use Dmstr\OpenApiJsonSchema\Service\OperationInputSchemaResolver;
 use Dmstr\Webhook\Adapter\GitlabParser;
 use Dmstr\Webhook\DependencyInjection\OptionalLibraries;
 use Dmstr\Webhook\Process\ProcessEngineInterface;
+use Dmstr\Webhook\Process\Start\ProcessStartCatchUp;
 use Dmstr\Webhook\Process\Start\ProcessStarter;
 use Dmstr\Webhook\Reply\Gitlab\GitlabReplyClient;
 use Dmstr\Webhook\Tests\Support\FakeProcessEngine;
@@ -149,6 +150,10 @@ use function Symfony\Component\DependencyInjection\Loader\Configurator\service;
  *   with the in-memory {@see FakeProcessEngine} (public service
  *   {@see FakeProcessEngine}, the alias {@see ProcessEngineInterface} points
  *   to it), without FlowableBundle;
+ * - {@see self::ENV_CATCH_UP}: as {@see self::ENV_FAKE_ENGINE}, with a
+ *   non-default window of the catch-up of the process start
+ *   (`dmstr_webhook.catch_up`: {@see self::CATCH_UP_MIN_AGE},
+ *   {@see self::CATCH_UP_MAX_AGE});
  * - {@see self::ENV_DEFAULT_TRANSPORT}: the host defines no transport
  *   {@see self::MESSENGER_TRANSPORT}, so the bundle's default is used, and
  *   routes a message of its own ({@see HostTestMessage}) to its transport
@@ -158,7 +163,8 @@ use function Symfony\Component\DependencyInjection\Loader\Configurator\service;
  * Where the GitLab reply client is registered, {@see self::process()} makes
  * it public, as a consumer of the host would keep it, so the tests can fetch
  * it; the same for the alias {@see ProcessEngineInterface} of the process
- * engine port, the {@see ProcessStarter} and the Messenger transports.
+ * engine port, the {@see ProcessStarter}, the {@see ProcessStartCatchUp}
+ * and the Messenger transports.
  *
  * Cache and logs live under the system temp directory, one directory per
  * variant, so a test run leaves no files in the repository.
@@ -177,6 +183,12 @@ final class TestKernel extends Kernel implements CompilerPassInterface
     public const string ENV_FLOWABLE = 'test_flowable';
     public const string ENV_FAKE_ENGINE = 'test_fake_engine';
     public const string ENV_DEFAULT_TRANSPORT = 'test_default_transport';
+    public const string ENV_CATCH_UP = 'test_catch_up';
+
+    /** `dmstr_webhook.catch_up.min_age` of {@see self::ENV_CATCH_UP} (the default is 300). */
+    public const int CATCH_UP_MIN_AGE = 60;
+    /** `dmstr_webhook.catch_up.max_age` of {@see self::ENV_CATCH_UP} (the default is 86400). */
+    public const int CATCH_UP_MAX_AGE = 3600;
 
     /** The host's Messenger transport of the process start, in memory. */
     public const string MESSENGER_TRANSPORT = 'webhook';
@@ -281,6 +293,12 @@ final class TestKernel extends Kernel implements CompilerPassInterface
         return self::ENV_MINIMAL !== $this->environment;
     }
 
+    /** Whether the host replaces the process engine port with the {@see FakeProcessEngine}. */
+    public function hasFakeEngine(): bool
+    {
+        return \in_array($this->environment, [self::ENV_FAKE_ENGINE, self::ENV_CATCH_UP], true);
+    }
+
     /** Whether FlowableBundle is registered (it needs MonologBundle). */
     public function hasFlowable(): bool
     {
@@ -316,12 +334,13 @@ final class TestKernel extends Kernel implements CompilerPassInterface
         if ($container->hasDefinition(GitlabReplyClient::class)) {
             $container->getDefinition(GitlabReplyClient::class)->setPublic(true);
         }
-        // The engine port, the starter (used by the message handler only)
-        // and the transports, so the tests can fetch them.
+        // The engine port, the starter (used by the message handler only),
+        // the catch-up (used by its command only) and the transports, so
+        // the tests can fetch them.
         if ($container->hasAlias(ProcessEngineInterface::class)) {
             $container->getAlias(ProcessEngineInterface::class)->setPublic(true);
         }
-        foreach ([ProcessStarter::class, self::TRANSPORT_SERVICE, self::HOST_TRANSPORT_SERVICE] as $id) {
+        foreach ([ProcessStarter::class, ProcessStartCatchUp::class, self::TRANSPORT_SERVICE, self::HOST_TRANSPORT_SERVICE] as $id) {
             if ($container->hasDefinition($id)) {
                 $container->getDefinition($id)->setPublic(true);
             }
@@ -480,11 +499,15 @@ final class TestKernel extends Kernel implements CompilerPassInterface
             'relation_labels' => ['enabled' => true],
         ]);
 
-        $container->extension('dmstr_webhook', [
+        $webhook = [
             'adapters' => self::ENV_GITLAB_OFF === $this->environment
                 ? array_replace(self::ADAPTERS, [GitlabParser::SOURCE => false])
                 : self::ADAPTERS,
-        ]);
+        ];
+        if (self::ENV_CATCH_UP === $this->environment) {
+            $webhook['catch_up'] = ['min_age' => self::CATCH_UP_MIN_AGE, 'max_age' => self::CATCH_UP_MAX_AGE];
+        }
+        $container->extension('dmstr_webhook', $webhook);
 
         if ($this->hasMonolog()) {
             $container->extension('monolog', [
@@ -533,7 +556,7 @@ final class TestKernel extends Kernel implements CompilerPassInterface
             $services->set(WebhookBundle::REPLY_HTTP_CLIENT, MockHttpClient::class);
         }
 
-        if (self::ENV_FAKE_ENGINE === $this->environment) {
+        if ($this->hasFakeEngine()) {
             // The host's own engine port; its definitions win over the
             // bundle's alias.
             $services->set(FakeProcessEngine::class)->public();
@@ -586,3 +609,4 @@ final class TestKernel extends Kernel implements CompilerPassInterface
 // - revised 2026-12-04 (GitLab reply client: variants without library, with the adapter off, with the host's transport, minimal without http_client)
 // - revised 2026-12-05 (process engine port: variants with FlowableBundle and with the fake engine, Messenger with an in-memory transport)
 // - revised 2026-12-05 (process start: variant with the bundle's default transport, public starter and transports)
+// - revised 2026-12-06 (process start catch-up: variant with a non-default window, public catch-up service)

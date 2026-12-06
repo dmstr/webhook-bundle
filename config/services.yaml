@@ -59,14 +59,16 @@ services:
             - '../src/Process/ProcessEngineGuard.php'
             - '../src/Process/ProcessInstance.php'
             # Process start: the message, the failures, the exceptions, the
-            # variables and the outcome; services are the starter, the
-            # message handler and the failure listener.
+            # variables, the outcome and the result of a catch-up run;
+            # services are the starter, the message handler, the failure
+            # listener and the catch-up.
             - '../src/Process/Start/StartProcess.php'
             - '../src/Process/Start/ProcessStartFailure.php'
             - '../src/Process/Start/ProcessStartFailedException.php'
             - '../src/Process/Start/UnrecoverableProcessStartException.php'
             - '../src/Process/Start/ProcessStartVariables.php'
             - '../src/Process/Start/ProcessStartOutcome.php'
+            - '../src/Process/Start/ProcessStartCatchUpResult.php'
 
     # Sliding-window counters of the endpoint rate limit, in the cache pool
     # `cache.rate_limiter` of FrameworkBundle (configure a shared adapter such
@@ -98,6 +100,15 @@ services:
         arguments:
             $clock: '@?clock'
 
+    # The catch-up of routed events without process instance (public API, the
+    # application schedules it): the clock as for the starter, the window
+    # from the configuration `dmstr_webhook.catch_up`.
+    Dmstr\Webhook\Process\Start\ProcessStartCatchUp:
+        arguments:
+            $clock: '@?clock'
+            $minAgeSeconds: '%dmstr_webhook.catch_up.min_age%'
+            $maxAgeSeconds: '%dmstr_webhook.catch_up.max_age%'
+
     # Announces the permissions this bundle checks to the permission voter of
     # the host application (container tag, plain strings; the application maps
     # them to roles).
@@ -116,3 +127,4 @@ services:
 # - revised 2026-12-05 (process engine port: src/Process/ value objects and implementations excluded from discovery)
 # - revised 2026-12-05 (answer process constants excluded from discovery)
 # - revised 2026-12-05 (process start: value objects excluded from discovery, clock of the starter)
+# - revised 2026-12-06 (process start catch-up: result excluded from discovery, clock and window of the service)

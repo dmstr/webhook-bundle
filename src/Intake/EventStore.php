@@ -45,7 +45,9 @@ use Symfony\Component\Uid\Uuid;
  * ({@see self::releaseStart()}), records the instance (`routed` →
  * `started`, {@see self::recordStart()}) or ends it (`routed` → `failed`,
  * {@see self::failStart()}); each write is one conditional update from
- * `routed` without instance.
+ * `routed` without instance. The catch-up of the process start selects the
+ * routed events without instance that no attempt holds
+ * ({@see self::startCatchUpCandidates()}).
  *
  * All are plain DBAL calls with the id bound as type `uuid` (native UUID on
  * PostgreSQL, BINARY(16) on MySQL) and timestamps computed in PHP and bound
@@ -322,6 +324,85 @@ final readonly class EventStore
         return $this->transition($eventId, WebhookEvent::STATUS_FAILED, $category, null, WebhookEvent::STATUS_ROUTED);
     }
 
+    /**
+     * The routed events without process instance that the catch-up of the
+     * process start may start ({@see \Dmstr\Webhook\Process\Start\ProcessStartCatchUp}),
+     * oldest first, in one SELECT:
+     *
+     *     SELECT id FROM webhook_event
+     *     WHERE status = 'routed' AND process_instance_id IS NULL
+     *       AND received_at <= :youngest AND received_at >= :oldest
+     *       AND (start_claimed_at IS NULL OR start_claimed_at < :expired)
+     *     ORDER BY received_at ASC, id ASC
+     *     LIMIT :limit
+     *
+     * with `:youngest` = $now minus $minAgeSeconds (a younger event is still
+     * the first dispatch's), `:oldest` = $now minus $maxAgeSeconds (an older
+     * event is never started retroactively) and `:expired` = $now minus
+     * $leaseSeconds (an unexpired claim belongs to a running attempt). The
+     * limit goes through the platform (`setMaxResults()`), never dialect SQL.
+     *
+     * Reading claims nothing: the start of each event claims it itself
+     * ({@see self::claimStart()}), so an event selected here and started by
+     * another attempt meanwhile is harmless.
+     *
+     * Time zones: `start_claimed_at` is written and compared in UTC, as in
+     * {@see self::claimStart()}; `received_at` is written by
+     * {@see self::insert()} in PHP's default time zone, so its bounds are
+     * bound in that zone (a MySQL DATETIME stores no offset; PostgreSQL
+     * compares instants either way).
+     *
+     * @param int $minAgeSeconds the minimum age of an event, at least 1
+     * @param int $maxAgeSeconds the age limit of an event, greater than $minAgeSeconds
+     * @param int $leaseSeconds  how long a claim blocks other attempts, at least 1
+     * @param int $limit         the maximum number of events, at least 1
+     *
+     * @return list<Uuid>
+     */
+    public function startCatchUpCandidates(\DateTimeImmutable $now, int $minAgeSeconds, int $maxAgeSeconds, int $leaseSeconds, int $limit): array
+    {
+        if ($minAgeSeconds < 1 || $maxAgeSeconds <= $minAgeSeconds) {
+            throw new \InvalidArgumentException('The minimum age must be at least one second and below the age limit.');
+        }
+        if ($leaseSeconds < 1) {
+            throw new \InvalidArgumentException('The lease of a start claim must be at least one second.');
+        }
+        if ($limit < 1) {
+            throw new \InvalidArgumentException('The limit must be at least one.');
+        }
+        $local = $now->setTimezone(new \DateTimeZone(date_default_timezone_get()));
+        $utc = self::utc($now);
+
+        $connection = $this->entityManager->getConnection();
+        $ids = $connection->createQueryBuilder()
+            ->select('id')
+            ->from(WebhookEvent::TABLE)
+            ->where('status = :routed')
+            ->andWhere('process_instance_id IS NULL')
+            ->andWhere('received_at <= :youngest')
+            ->andWhere('received_at >= :oldest')
+            ->andWhere('(start_claimed_at IS NULL OR start_claimed_at < :expired)')
+            ->orderBy('received_at', 'ASC')
+            ->addOrderBy('id', 'ASC')
+            ->setMaxResults($limit)
+            ->setParameter('routed', WebhookEvent::STATUS_ROUTED)
+            ->setParameter('youngest', $local->modify(\sprintf('-%d seconds', $minAgeSeconds)), Types::DATETIMETZ_IMMUTABLE)
+            ->setParameter('oldest', $local->modify(\sprintf('-%d seconds', $maxAgeSeconds)), Types::DATETIMETZ_IMMUTABLE)
+            ->setParameter('expired', $utc->modify(\sprintf('-%d seconds', $leaseSeconds)), Types::DATETIMETZ_IMMUTABLE)
+            ->executeQuery()
+            ->fetchFirstColumn();
+
+        $candidates = [];
+        foreach ($ids as $id) {
+            $uuid = $connection->convertToPHPValue($id, 'uuid');
+            if ($uuid instanceof Uuid) {
+                $candidates[] = $uuid;
+            }
+        }
+
+        return $candidates;
+    }
+
     /** The adapter's id, or its SHA-256 hex when it exceeds the column. */
     public static function dedupeKey(string $id): string
     {
@@ -379,3 +460,4 @@ final readonly class EventStore
 // - revised 2026-12-05 (origin status of the conditional transition as a parameter)
 // - revised 2026-12-05 (references of the event context stored with the insert)
 // - revised 2026-12-05 (process start: read, claim, release, record and fail of a routed event)
+// - revised 2026-12-06 (process start: selection of the catch-up candidates)

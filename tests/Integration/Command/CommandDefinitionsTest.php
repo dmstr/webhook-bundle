@@ -28,6 +28,7 @@ final class CommandDefinitionsTest extends KernelTestCase
         'webhook:endpoint:update',
         'webhook:event:list',
         'webhook:event:show',
+        'webhook:process:catch-up',
         'webhook:process:deploy',
         'webhook:route:create',
         'webhook:route:delete',
@@ -75,6 +76,18 @@ final class CommandDefinitionsTest extends KernelTestCase
         self::assertSame('env', $command->getDefinition()->getOptionForShortcut('e')->getName());
     }
 
+    public function testTheOptionsOfTheCatchUpCommand(): void
+    {
+        $command = new Application(self::bootKernel())->find('webhook:process:catch-up');
+        $command->mergeApplicationDefinition();
+        $definition = $command->getDefinition();
+
+        self::assertSame('l', $definition->getOption('limit')->getShortcut());
+        self::assertSame('100', $definition->getOption('limit')->getDefault());
+        self::assertFalse($definition->getOption('dry-run')->acceptValue());
+        self::assertNull($definition->getOption('dry-run')->getShortcut());
+    }
+
     public function testEndpointOptionOfTheRouteAndDeployCommandsIsLongOnly(): void
     {
         $application = new Application(self::bootKernel());
@@ -90,3 +103,4 @@ final class CommandDefinitionsTest extends KernelTestCase
 
 // - revised 2026-12-03 (webhook:route:* console twins)
 // - revised 2026-12-05 (webhook:process:deploy)
+// - revised 2026-12-06 (webhook:process:catch-up)

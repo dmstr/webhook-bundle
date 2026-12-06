@@ -16,6 +16,8 @@ use Dmstr\Webhook\Intake\DeliveryHandlerInterface;
 use Dmstr\Webhook\Process\Flowable\FlowableProcessEngine;
 use Dmstr\Webhook\Process\MissingProcessEngine;
 use Dmstr\Webhook\Process\ProcessEngineInterface;
+use Dmstr\Webhook\Process\Start\ProcessStartCatchUp;
+use Dmstr\Webhook\Process\Start\ProcessStarter;
 use Dmstr\Webhook\Process\Start\StartProcess;
 use Dmstr\Webhook\Reply\Gitlab\GitlabReplyClient;
 use Gitlab\Client as GitlabClient;
@@ -101,6 +103,18 @@ use function Symfony\Component\DependencyInjection\Loader\Configurator\service;
  *    Parameter `dmstr_webhook.body_cap`.
  *  - `rate_limit`: default deliveries per minute and endpoint for endpoints
  *    without their own limit. Parameter `dmstr_webhook.rate_limit`.
+ *  - `catch_up.min_age`, `catch_up.max_age`: the window of the catch-up of
+ *    routed events without process instance ({@see ProcessStartCatchUp},
+ *    command `webhook:process:catch-up`), the age since the event was
+ *    received in seconds: at least 300 (5 minutes) and at most 86400 (24
+ *    hours) by default. `max_age` must exceed `min_age` and the lease of a
+ *    start claim ({@see ProcessStarter::LEASE_SECONDS}): a claim blocks the
+ *    catch-up until it expired, so a shorter window would never reach an
+ *    event whose start attempt died. Parameters
+ *    `dmstr_webhook.catch_up.min_age` and `dmstr_webhook.catch_up.max_age`.
+ *    The bundle ships no schedule: the application runs
+ *    {@see ProcessStartCatchUp::run()} itself (e.g. from a Scheduler
+ *    message handler).
  */
 final class WebhookBundle extends AbstractBundle
 {
@@ -159,6 +173,30 @@ final class WebhookBundle extends AbstractBundle
                     ->min(1)
                     ->defaultValue(self::DEFAULT_RATE_LIMIT)
                 ->end()
+                ->arrayNode('catch_up')
+                    ->info('Window of the catch-up of routed events without process instance (ProcessStartCatchUp, command webhook:process:catch-up), in seconds of age since the event was received.')
+                    ->addDefaultsIfNotSet()
+                    ->children()
+                        ->integerNode('min_age')
+                            ->info('Minimum age: a younger event is left to its first dispatch.')
+                            ->min(1)
+                            ->defaultValue(ProcessStartCatchUp::DEFAULT_MIN_AGE)
+                        ->end()
+                        ->integerNode('max_age')
+                            ->info('Age limit: an older event is never started by the catch-up. Greater than min_age and than the lease of a start claim (600 seconds).')
+                            ->min(1)
+                            ->defaultValue(ProcessStartCatchUp::DEFAULT_MAX_AGE)
+                        ->end()
+                    ->end()
+                    ->validate()
+                        ->ifTrue(static fn (array $catchUp): bool => $catchUp['max_age'] <= $catchUp['min_age'])
+                        ->thenInvalid('The age limit max_age must be greater than the minimum age min_age: %s.')
+                    ->end()
+                    ->validate()
+                        ->ifTrue(static fn (array $catchUp): bool => $catchUp['max_age'] <= ProcessStarter::LEASE_SECONDS)
+                        ->thenInvalid('The age limit max_age must be greater than the lease of a start claim ('.ProcessStarter::LEASE_SECONDS.' seconds), or an event whose start attempt died is never caught up: %s.')
+                    ->end()
+                ->end()
             ->end();
     }
 
@@ -209,7 +247,7 @@ final class WebhookBundle extends AbstractBundle
     }
 
     /**
-     * @param array{adapters: array<string, bool>, body_cap: int, rate_limit: int} $config
+     * @param array{adapters: array<string, bool>, body_cap: int, rate_limit: int, catch_up: array{min_age: int, max_age: int}} $config
      */
     public function loadExtension(array $config, ContainerConfigurator $container, ContainerBuilder $builder): void
     {
@@ -221,7 +259,9 @@ final class WebhookBundle extends AbstractBundle
             ->set('dmstr_webhook.adapters', $adapters)
             ->set('dmstr_webhook.enabled_adapters', $enabledAdapters)
             ->set('dmstr_webhook.body_cap', $config['body_cap'])
-            ->set('dmstr_webhook.rate_limit', $config['rate_limit']);
+            ->set('dmstr_webhook.rate_limit', $config['rate_limit'])
+            ->set('dmstr_webhook.catch_up.min_age', $config['catch_up']['min_age'])
+            ->set('dmstr_webhook.catch_up.max_age', $config['catch_up']['max_age']);
 
         $builder->registerAttributeForAutoconfiguration(
             AsWebhookAdapter::class,
@@ -329,3 +369,4 @@ final class WebhookBundle extends AbstractBundle
 // - revised 2026-12-04 (GitLab reply client: conditional registration, reply transport)
 // - revised 2026-12-05 (process engine port: Flowable implementation only with FlowableBundle, missing implementation otherwise)
 // - revised 2026-12-05 (process start: Messenger transport and routing prepended, class doc)
+// - revised 2026-12-06 (process start catch-up: configuration of its window)
