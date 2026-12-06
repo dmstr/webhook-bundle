@@ -4,7 +4,7 @@
 
 All notable changes to this bundle. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/) and come from the Git tags.
 
-## [0.4.0] - Unreleased
+## [0.4.0] - 2026-12-06
 
 Routed events start a process: in the mode `process`, every event that becomes `routed` is started asynchronously as one instance of the route's process definition in Flowable, through a new engine port, and the event ends `started` with the process instance id or `failed` with a reason category. Action is needed on upgrade: a migration, a durable Messenger transport with a worker, FlowableBundle, the deployed process definition and a schedule for the catch-up, and a check of the events that are `routed` already.
 
@@ -207,3 +207,4 @@ Initial public release.
 <!-- - revised 2026-12-03 (0.2.1: Basecamp 4 adapter, verifyPathSecret(), source-neutral test support) -->
 <!-- - revised 2026-12-04 (0.3.0: GitLab reply client, conditional loading, reply transport, suggestions and allow-plugins) -->
 <!-- - revised 2026-12-06 (0.4.0, unreleased: process start of routed events, engine port, answer process, catch-up, upgrade notes with the check query) -->
+<!-- - revised 2026-12-06 (0.4.0: release date) -->
