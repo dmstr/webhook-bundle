@@ -74,10 +74,8 @@
         "symfony/cache": "Provides the cache pool `cache.rate_limiter` of FrameworkBundle, which holds the sliding-window counters of the endpoint rate limit (FrameworkBundle installs it; use a shared adapter such as Redis when several PHP containers serve the intake).",
         "symfony/clock": "Registers the `clock` service of FrameworkBundle, which the Standard Webhooks adapter then uses for its replay window (system time without it); tests freeze it with `MockClock`.",
         "symfony/doctrine-messenger": "Provides the Doctrine transport (`doctrine://`) of Symfony Messenger, e.g. for the transport the process start of routed events runs on.",
-        "symfony/http-client": "Provides the HTTP transport of the GitLab reply client (through its `Psr18Client`); tests replace it with `MockHttpClient`.",
         "symfony/lock": "Lets the endpoint rate limiter lock its sliding window, so concurrent deliveries of one endpoint do not overshoot the limit.",
-        "symfony/monolog-bundle": "Registers the log channel `webhook` the bundle writes rejected deliveries and failed hand-offs to, and the secret redaction processor.",
-        "symfony/security-bundle": "Provides the firewall the intake needs and the `is_granted()` checks of the admin API resources."
+        "symfony/monolog-bundle": "Registers the log channel `webhook` the bundle writes rejected deliveries and failed hand-offs to, and the secret redaction processor."
     },
     "autoload": {
         "psr-4": {

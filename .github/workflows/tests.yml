@@ -17,12 +17,17 @@ jobs:
       matrix:
         php: ["8.5"]
         database: [postgresql, mysql]
+        # Both bounds of the constraint of dmstr/flowable-bundle in
+        # composer.json (>=0.12.1 <0.15), as exact versions: the step "Pin"
+        # installs this version and the step after it fails the job when
+        # another one is installed.
+        flowable_bundle: ["0.12.1", "0.14.0"]
         include:
           - database: postgresql
             database_url: "postgresql://app:app@127.0.0.1:5432/webhook_test?serverVersion=16&charset=utf8"
           - database: mysql
             database_url: "mysql://app:app@127.0.0.1:3306/webhook_test?serverVersion=8.0.40&charset=utf8mb4"
-    name: PHPUnit (PHP ${{ matrix.php }}, ${{ matrix.database }})
+    name: PHPUnit (PHP ${{ matrix.php }}, ${{ matrix.database }}, flowable-bundle ${{ matrix.flowable_bundle }})
 
     # PostgreSQL runs as a service container in every job (services cannot
     # depend on the matrix); the MySQL job starts MySQL itself below, because
@@ -90,6 +95,24 @@ jobs:
 
       - run: composer install --no-interaction --no-progress
 
+      # Without a composer.lock in the repository, the install resolves the
+      # highest allowed versions; this partial update moves only
+      # dmstr/flowable-bundle (and its own dependencies where needed) to the
+      # version of the matrix. For the upper bound it changes nothing.
+      - name: Pin dmstr/flowable-bundle ${{ matrix.flowable_bundle }}
+        run: >-
+          composer update dmstr/flowable-bundle
+          --with "dmstr/flowable-bundle:${{ matrix.flowable_bundle }}"
+          --with-dependencies --no-interaction --no-progress
+
+      - name: Assert dmstr/flowable-bundle ${{ matrix.flowable_bundle }} is installed
+        env:
+          EXPECTED: ${{ matrix.flowable_bundle }}
+        run: |
+          composer show dmstr/flowable-bundle | grep -E '^(name|versions) *:'
+          composer show dmstr/flowable-bundle \
+            | grep -Eq "^versions *: \* ${EXPECTED//./\\.}\$"
+
       - name: Unit tests
         run: vendor/bin/phpunit --testsuite unit
 
@@ -97,3 +120,4 @@ jobs:
         run: vendor/bin/phpunit --testsuite integration
 
 # - revised 2026-12-01 (matrix over PostgreSQL 16 and MySQL 8.0)
+# - revised 2026-12-06 (matrix over both bounds of dmstr/flowable-bundle, 0.12.1 and 0.14.0, with a version assertion)
