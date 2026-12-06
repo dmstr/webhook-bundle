@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- file generated with AI assistance: Claude Code - 2026-12-05 23:27:24 UTC -->
+<definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL"
+             xmlns:flowable="http://flowable.org/bpmn"
+             targetNamespace="https://github.com/dmstr/webhook-bundle">
+    <!--
+        The answer process of a routed webhook event (Dmstr\Webhook\Process\AnswerProcess):
+        start -> answer (external worker, topic webhook-answer) -> answered.
+        A worker that gives up raises the BPMN error WEBHOOK_ANSWER_FAILED;
+        the boundary event on the answer task catches it and leads to
+        errorAnswer (external worker, topic webhook-error-answer) -> failed.
+        The definition reads no process variable: the worker takes what it
+        needs from the stored event, never from text in the process.
+    -->
+    <error id="answerError" name="Answer failed" errorCode="WEBHOOK_ANSWER_FAILED"/>
+    <process id="webhookAnswer" name="Webhook answer" isExecutable="true">
+        <startEvent id="start" name="Event routed"/>
+        <sequenceFlow id="toAnswer" sourceRef="start" targetRef="answer"/>
+        <serviceTask id="answer" name="Answer" flowable:type="external-worker" flowable:topic="webhook-answer"/>
+        <sequenceFlow id="toAnswered" sourceRef="answer" targetRef="answered"/>
+        <endEvent id="answered" name="Answered"/>
+        <boundaryEvent id="answerFailed" name="Answer failed" attachedToRef="answer" cancelActivity="true">
+            <errorEventDefinition errorRef="answerError"/>
+        </boundaryEvent>
+        <sequenceFlow id="toErrorAnswer" sourceRef="answerFailed" targetRef="errorAnswer"/>
+        <serviceTask id="errorAnswer" name="Error answer" flowable:type="external-worker" flowable:topic="webhook-error-answer"/>
+        <sequenceFlow id="toFailed" sourceRef="errorAnswer" targetRef="failed"/>
+        <endEvent id="failed" name="Failed"/>
+    </process>
+</definitions>

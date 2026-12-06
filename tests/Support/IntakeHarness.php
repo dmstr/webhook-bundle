@@ -14,6 +14,7 @@ use Dmstr\Webhook\Adapter\StandardWebhooksParser;
 use Dmstr\Webhook\Adapter\WebhookAdapterInterface;
 use Dmstr\Webhook\Adapter\WebhookAdapterRegistry;
 use Dmstr\Webhook\Entity\WebhookEndpoint;
+use Dmstr\Webhook\Entity\WebhookEvent;
 use Dmstr\Webhook\Intake\ActorRateLimiter;
 use Dmstr\Webhook\Intake\DeliveryHandlerInterface;
 use Dmstr\Webhook\Intake\DeliveryHandOff;
@@ -48,13 +49,16 @@ use Symfony\Component\Uid\Uuid;
  * registry ({@see self::adapters()}), secrets, IP allowlist, endpoint and
  * actor rate limits (in-memory storage), filter, event store, router, the
  * hand-off with one {@see RecordingDeliveryHandler} (plus any given), the
- * status transition service, and the log channel `webhook` as a Monolog
- * {@see TestHandler} behind the redaction processor.
+ * status transition service, the message bus as a {@see RecordingMessageBus}
+ * ({@see self::$bus}: the start messages of routed events, nothing handled),
+ * and the log channel `webhook` as a Monolog {@see TestHandler} behind the
+ * redaction processor.
  *
  * {@see self::deliver()} does what the HTTP path does: the intake, then the
  * hand-off of {@see IntakeOutcome::$accepted} (the controller and
  * `kernel.terminate`). {@see self::check()} runs one {@see IntakeCase} in
- * one mode and asserts status, reason, route, writes, hand-over and the
+ * one mode and asserts status, reason, route, writes, hand-over, the start
+ * message (exactly one for a routed event, none otherwise) and the
  * duplicate of the same request.
  *
  * The caller sets the trusted proxies of {@see Request} if it needs them.
@@ -73,6 +77,7 @@ final class IntakeHarness
     public readonly EventStore $events;
     public readonly EventStatusTransition $transition;
     public readonly ActorRateLimiter $actorRateLimiter;
+    public readonly RecordingMessageBus $bus;
     public readonly WebhookIntake $intake;
     public readonly DeliveryHandOff $handOff;
 
@@ -92,6 +97,7 @@ final class IntakeHarness
         $this->events = new EventStore($this->entityManager);
         $this->transition = new EventStatusTransition($this->events);
         $this->actorRateLimiter = new ActorRateLimiter(new SlidingWindowLimiter(new InMemoryStorage()));
+        $this->bus = new RecordingMessageBus();
         $this->intake = new WebhookIntake(
             $this->entityManager,
             new WebhookAdapterRegistry(new ServiceLocator($adapters + self::adapters($this->clock))),
@@ -102,6 +108,7 @@ final class IntakeHarness
             new EventFilter(),
             $this->actorRateLimiter,
             new EventRouter($this->entityManager, new RouteMatcher()),
+            $this->bus,
             $logger,
             self::BODY_CAP,
             self::RATE_LIMIT,
@@ -216,8 +223,10 @@ final class IntakeHarness
         $expected = $case->expectation($mode);
         $slug = 'case-'.$mode->value.'-'.bin2hex(random_bytes(4));
         [$endpoint, $routes] = $this->endpointFor($case, $mode, $slug);
+        $before = \count($this->bus->startEventIds());
 
         $outcome = $this->deliver($slug, $case->headers, $case->body, $case->pathSecret);
+        $started = \array_slice($this->bus->startEventIds(), $before);
 
         Assert::assertSame($expected->httpStatus, $outcome->statusCode(), $label.': HTTP status');
         if (202 === $expected->httpStatus) {
@@ -228,6 +237,7 @@ final class IntakeHarness
         if (null === $expected->status) {
             Assert::assertSame([], $rows, $label.': no event row');
             Assert::assertSame([], $delivered, $label.': nothing handed over');
+            Assert::assertSame([], $started, $label.': no start message');
 
             return;
         }
@@ -239,6 +249,8 @@ final class IntakeHarness
         Assert::assertSame(null === $expected->route ? null : ($routes[$expected->route] ?? 'unknown route '.$expected->route), $row['route'] ?? null, $label.': route');
         Assert::assertSame($case->body, $row['payload'], $label.': raw payload');
         Assert::assertCount($expected->writes(), $this->store->writesOf((string) $row['id']), $label.': writes');
+        // Exactly one start message for a routed event, with its id only.
+        Assert::assertSame(WebhookEvent::STATUS_ROUTED === $expected->status ? [(string) $row['id']] : [], $started, $label.': start message');
 
         if ($expected->handedOver) {
             Assert::assertCount(1, $delivered, $label.': handed over once');
@@ -248,14 +260,17 @@ final class IntakeHarness
             Assert::assertSame([], $delivered, $label.': nothing handed over');
         }
 
-        // The same request again: a duplicate, nothing written, nothing handed over.
+        // The same request again: a duplicate, nothing written, nothing handed
+        // over, no start message.
         $writes = \count($this->store->writes);
+        $messages = \count($this->bus->messages);
         $again = $this->deliver($slug, $case->headers, $case->body, $case->pathSecret);
         Assert::assertSame(202, $again->statusCode(), $label.': duplicate');
         Assert::assertCount(1, $this->store->rowsOf($endpoint), $label.': duplicate, no second row');
         Assert::assertCount($writes, $this->store->writes, $label.': duplicate, no write');
         Assert::assertCount($expected->handedOver ? 1 : 0, RecordingDeliveryHandler::deliveriesOf($slug), $label.': duplicate, no second hand-over');
         Assert::assertTrue($again->events[0]->isDuplicate(), $label.': duplicate disposition');
+        Assert::assertCount($messages, $this->bus->messages, $label.': duplicate, no start message');
     }
 
     /**
@@ -277,3 +292,4 @@ final class IntakeHarness
 
 // - revised 2026-12-03 (GitLab adapter registered)
 // - revised 2026-12-03 (Basecamp 4 adapter registered)
+// - revised 2026-12-05 (recording message bus, start message per routed event in check())

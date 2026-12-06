@@ -48,7 +48,7 @@ use Symfony\Component\Uid\Uuid;
     ],
     routePrefix: '/admin',
     description: <<<'MD'
-        A webhook event is one accepted delivery to a **WebhookEndpoint**: when it arrived, its CloudEvents source and type, the key it was deduplicated by, and how far its processing got (status, reason, route, process instance, posted answer, error).
+        A webhook event is one accepted delivery to a **WebhookEndpoint**: when it arrived, its CloudEvents source and type, the key it was deduplicated by, how far its processing got (status, reason, route, start claim, process instance, posted answer, error), and the objects in the source it is about (project, target, note, discussion: kind and id each, never their text).
 
         Read-only. The raw payload is not part of the response.
         MD,
@@ -90,6 +90,8 @@ class WebhookEvent
     public const int MAX_DEDUPE_KEY_LENGTH = 255;
     public const int MAX_REASON_LENGTH = 255;
     public const int MAX_REFERENCE_LENGTH = 255;
+    /** Length of a reference kind column (`project_kind`, `target_kind`, `note_kind`, `discussion_kind`). */
+    public const int MAX_REFERENCE_KIND_LENGTH = 50;
 
     #[ORM\Id]
     #[ORM\Column(type: 'uuid')]
@@ -156,6 +158,66 @@ class WebhookEvent
     #[ApiProperty(description: 'Reference of the answer posted to the source.')]
     #[Groups([self::GROUP_LIST])]
     private ?string $replyReference = null;
+
+    /**
+     * The start attempt that claimed the event (mode `process`): when it
+     * claimed it. The event stays `routed` until the process instance id is
+     * written; a claim older than the lease may be taken over. Null while no
+     * attempt claimed the event.
+     */
+    #[ORM\Column(name: 'start_claimed_at', type: Types::DATETIMETZ_IMMUTABLE, nullable: true)]
+    #[ApiProperty(description: 'When a start attempt last claimed the routed event; null while none did.')]
+    #[Groups([self::GROUP_LIST])]
+    private ?\DateTimeImmutable $startClaimedAt = null;
+
+    /*
+     * The references of the event context ({@see \Dmstr\Webhook\Model\EventContext}),
+     * stored generically as kind and id per role, because every source
+     * names its objects in its own words (e.g. `merge_request` on GitLab,
+     * `recording` on Basecamp 4). Written once with the row by the intake;
+     * null for an event without that reference. Identifiers only, never a
+     * text of the source object.
+     */
+
+    #[ORM\Column(name: 'project_kind', type: Types::STRING, length: self::MAX_REFERENCE_KIND_LENGTH, nullable: true)]
+    #[ApiProperty(description: 'Kind of the project reference the source reported, e.g. `project`; null without one.')]
+    #[Groups([self::GROUP_LIST])]
+    private ?string $projectKind = null;
+
+    #[ORM\Column(name: 'project_id', type: Types::STRING, length: self::MAX_REFERENCE_LENGTH, nullable: true)]
+    #[ApiProperty(description: 'Id of the project in the source; null without one.')]
+    #[Groups([self::GROUP_LIST])]
+    private ?string $projectId = null;
+
+    #[ORM\Column(name: 'target_kind', type: Types::STRING, length: self::MAX_REFERENCE_KIND_LENGTH, nullable: true)]
+    #[ApiProperty(description: 'Kind of the object the event is about, e.g. `merge_request`, `issue` or `recording`; null without one.')]
+    #[Groups([self::GROUP_LIST])]
+    private ?string $targetKind = null;
+
+    #[ORM\Column(name: 'target_id', type: Types::STRING, length: self::MAX_REFERENCE_LENGTH, nullable: true)]
+    #[ApiProperty(description: 'Id of the object the event is about, as the source names it (e.g. the `iid` of a GitLab merge request, scoped by the project); null without one.')]
+    #[Groups([self::GROUP_LIST])]
+    private ?string $targetId = null;
+
+    #[ORM\Column(name: 'note_kind', type: Types::STRING, length: self::MAX_REFERENCE_KIND_LENGTH, nullable: true)]
+    #[ApiProperty(description: 'Kind of the triggering note or comment, e.g. `note`; null without one.')]
+    #[Groups([self::GROUP_LIST])]
+    private ?string $noteKind = null;
+
+    #[ORM\Column(name: 'note_id', type: Types::STRING, length: self::MAX_REFERENCE_LENGTH, nullable: true)]
+    #[ApiProperty(description: 'Id of the triggering note or comment in the source; null without one.')]
+    #[Groups([self::GROUP_LIST])]
+    private ?string $noteId = null;
+
+    #[ORM\Column(name: 'discussion_kind', type: Types::STRING, length: self::MAX_REFERENCE_KIND_LENGTH, nullable: true)]
+    #[ApiProperty(description: 'Kind of the thread the note belongs to, e.g. `discussion`; null without one.')]
+    #[Groups([self::GROUP_LIST])]
+    private ?string $discussionKind = null;
+
+    #[ORM\Column(name: 'discussion_id', type: Types::STRING, length: self::MAX_REFERENCE_LENGTH, nullable: true)]
+    #[ApiProperty(description: 'Id of the thread the note belongs to in the source; null without one.')]
+    #[Groups([self::GROUP_LIST])]
+    private ?string $discussionId = null;
 
     #[ORM\Column(type: Types::TEXT, nullable: true)]
     #[ApiProperty(description: 'Error of a failed processing step.')]
@@ -283,6 +345,51 @@ class WebhookEvent
         return $this;
     }
 
+    public function getStartClaimedAt(): ?\DateTimeImmutable
+    {
+        return $this->startClaimedAt;
+    }
+
+    public function getProjectKind(): ?string
+    {
+        return $this->projectKind;
+    }
+
+    public function getProjectId(): ?string
+    {
+        return $this->projectId;
+    }
+
+    public function getTargetKind(): ?string
+    {
+        return $this->targetKind;
+    }
+
+    public function getTargetId(): ?string
+    {
+        return $this->targetId;
+    }
+
+    public function getNoteKind(): ?string
+    {
+        return $this->noteKind;
+    }
+
+    public function getNoteId(): ?string
+    {
+        return $this->noteId;
+    }
+
+    public function getDiscussionKind(): ?string
+    {
+        return $this->discussionKind;
+    }
+
+    public function getDiscussionId(): ?string
+    {
+        return $this->discussionId;
+    }
+
     public function getError(): ?string
     {
         return $this->error;
@@ -308,3 +415,4 @@ class WebhookEvent
 }
 
 // - revised 2026-12-03 (status handled, route holds the id of the matching route)
+// - revised 2026-12-05 (target reference of the event context and start claim timestamp)

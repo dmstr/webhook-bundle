@@ -45,6 +45,30 @@ services:
             # Reply clients on optional libraries (e.g. m4tthumphrey/php-gitlab-api);
             # registered by WebhookBundle only when their library is installed.
             - '../src/Reply/'
+            # Process engine port: value objects, enums, the exception and the
+            # guard, and the two implementations, of which WebhookBundle
+            # registers one (FlowableProcessEngine only with FlowableBundle);
+            # the constants of the shipped answer process.
+            - '../src/Process/Flowable/'
+            - '../src/Process/AnswerProcess.php'
+            - '../src/Process/MissingProcessEngine.php'
+            - '../src/Process/ProcessDeployment.php'
+            - '../src/Process/ProcessEngineCall.php'
+            - '../src/Process/ProcessEngineException.php'
+            - '../src/Process/ProcessEngineFailure.php'
+            - '../src/Process/ProcessEngineGuard.php'
+            - '../src/Process/ProcessInstance.php'
+            # Process start: the message, the failures, the exceptions, the
+            # variables, the outcome and the result of a catch-up run;
+            # services are the starter, the message handler, the failure
+            # listener and the catch-up.
+            - '../src/Process/Start/StartProcess.php'
+            - '../src/Process/Start/ProcessStartFailure.php'
+            - '../src/Process/Start/ProcessStartFailedException.php'
+            - '../src/Process/Start/UnrecoverableProcessStartException.php'
+            - '../src/Process/Start/ProcessStartVariables.php'
+            - '../src/Process/Start/ProcessStartOutcome.php'
+            - '../src/Process/Start/ProcessStartCatchUpResult.php'
 
     # Sliding-window counters of the endpoint rate limit, in the cache pool
     # `cache.rate_limiter` of FrameworkBundle (configure a shared adapter such
@@ -70,6 +94,21 @@ services:
         arguments:
             $clock: '@?clock'
 
+    # The time of the start claims: the host's `clock` service, as for the
+    # Standard Webhooks parser; without it the system time.
+    Dmstr\Webhook\Process\Start\ProcessStarter:
+        arguments:
+            $clock: '@?clock'
+
+    # The catch-up of routed events without process instance (public API, the
+    # application schedules it): the clock as for the starter, the window
+    # from the configuration `dmstr_webhook.catch_up`.
+    Dmstr\Webhook\Process\Start\ProcessStartCatchUp:
+        arguments:
+            $clock: '@?clock'
+            $minAgeSeconds: '%dmstr_webhook.catch_up.min_age%'
+            $maxAgeSeconds: '%dmstr_webhook.catch_up.max_age%'
+
     # Announces the permissions this bundle checks to the permission voter of
     # the host application (container tag, plain strings; the application maps
     # them to roles).
@@ -85,3 +124,7 @@ services:
 # - revised 2026-12-03 (route filters constraint excluded from discovery)
 # - revised 2026-12-03 (GitLab adapter: mention helper excluded from discovery)
 # - revised 2026-12-04 (GitLab reply client: src/Reply/ excluded from discovery)
+# - revised 2026-12-05 (process engine port: src/Process/ value objects and implementations excluded from discovery)
+# - revised 2026-12-05 (answer process constants excluded from discovery)
+# - revised 2026-12-05 (process start: value objects excluded from discovery, clock of the starter)
+# - revised 2026-12-06 (process start catch-up: result excluded from discovery, clock and window of the service)

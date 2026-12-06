@@ -31,6 +31,7 @@ use Dmstr\Webhook\Routing\EventRouter;
 use Dmstr\Webhook\Routing\RouteMatcher;
 use Dmstr\Webhook\Tests\Support\InMemoryWebhookStore;
 use Dmstr\Webhook\Tests\Support\RecordingDeliveryHandler;
+use Dmstr\Webhook\Tests\Support\RecordingMessageBus;
 use Monolog\Formatter\LineFormatter;
 use Monolog\Formatter\NormalizerFormatter;
 use Monolog\Handler\TestHandler;
@@ -345,6 +346,7 @@ final class Basecamp4LogTest extends TestCase
             new EventFilter(),
             new ActorRateLimiter(new SlidingWindowLimiter(new InMemoryStorage())),
             new EventRouter($entityManager, new RouteMatcher()),
+            new RecordingMessageBus(),
             $this->logger,
             1048576,
             60,

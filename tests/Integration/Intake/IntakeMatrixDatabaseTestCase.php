@@ -10,11 +10,14 @@ use ApiPlatform\Symfony\Bundle\Test\ApiTestCase;
 use ApiPlatform\Symfony\Bundle\Test\Client;
 use Dmstr\Webhook\Model\EndpointMode;
 use Dmstr\Webhook\Tests\Kernel\TestDatabase;
+use Dmstr\Webhook\Tests\Kernel\TestKernel;
 use Dmstr\Webhook\Tests\Support\IntakeCase;
 use Dmstr\Webhook\Tests\Support\IntakeHarness;
 use Dmstr\Webhook\Tests\Support\RecordingDeliveryHandler;
+use Dmstr\Webhook\Tests\Support\TransportDrain;
 use Doctrine\DBAL\Connection;
 use Symfony\Component\HttpFoundation\Response;
+use Symfony\Component\Messenger\Transport\InMemory\InMemoryTransport;
 
 /**
  * Base of the intake matrix tests against the database (CI only; a
@@ -77,9 +80,11 @@ abstract class IntakeMatrixDatabaseTestCase extends ApiTestCase
         self::assertSame($expected->httpStatus, $response->getStatusCode(), $label.': '.$response->getContent());
         $rows = $this->eventRows($slug);
         $delivered = RecordingDeliveryHandler::deliveriesOf($slug);
+        $queued = $this->queuedStarts();
         if (null === $expected->status) {
             self::assertSame([], $rows, $label.': no event row');
             self::assertSame([], $delivered, $label.': nothing handed over');
+            self::assertSame([], $queued, $label.': no start message');
 
             return;
         }
@@ -90,6 +95,9 @@ abstract class IntakeMatrixDatabaseTestCase extends ApiTestCase
         self::assertSame($expected->reason, $row['reason'], $label.': reason');
         self::assertSame(null === $expected->route ? null : ($routes[$expected->route] ?? 'unknown route '.$expected->route), $row['route'], $label.': route');
         self::assertSame($case->body, $row['payload'], $label.': raw payload');
+        // One start message on the transport `webhook` for a routed event,
+        // none otherwise; nothing consumes it here.
+        self::assertSame('routed' === $expected->status ? [TestDatabase::uuid($this->dbal(), $row['id'])] : [], $queued, $label.': start message');
 
         if ($expected->handedOver) {
             self::assertCount(1, $delivered, $label.': handed over once');
@@ -103,6 +111,21 @@ abstract class IntakeMatrixDatabaseTestCase extends ApiTestCase
         self::assertSame(202, $again->getStatusCode(), $label.': duplicate');
         self::assertSame([$row], $this->eventRows($slug), $label.': duplicate, row unchanged');
         self::assertCount($expected->handedOver ? 1 : 0, RecordingDeliveryHandler::deliveriesOf($slug), $label.': duplicate, no second hand-over');
+    }
+
+    /**
+     * The event ids of the start messages the last request sent to the
+     * transport `webhook` (in memory; the test client resets it before the
+     * next request).
+     *
+     * @return list<string>
+     */
+    protected function queuedStarts(): array
+    {
+        $transport = $this->client->getContainer()->get(TestKernel::TRANSPORT_SERVICE);
+        self::assertInstanceOf(InMemoryTransport::class, $transport);
+
+        return TransportDrain::eventIds($transport->getSent());
     }
 
     /**
@@ -241,3 +264,4 @@ abstract class IntakeMatrixDatabaseTestCase extends ApiTestCase
 }
 
 // - revised 2026-12-03 (steps of the shared sequence runner FixtureSequenceTests)
+// - revised 2026-12-05 (one start message on the transport per routed event)

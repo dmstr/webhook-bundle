@@ -9,6 +9,7 @@ namespace Dmstr\Webhook\Tests\Integration\Intake;
 use Dmstr\Webhook\Entity\WebhookEvent;
 use Dmstr\Webhook\Intake\DeliveryHandOff;
 use Dmstr\Webhook\Intake\EventStatusTransition;
+use Dmstr\Webhook\Intake\EventStore;
 use Dmstr\Webhook\Model\EndpointMode;
 use Dmstr\Webhook\Model\IgnoreReason;
 use Dmstr\Webhook\Tests\Kernel\ContextTestAdapter;
@@ -21,14 +22,16 @@ use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Group;
 use Symfony\Bundle\FrameworkBundle\Console\Application;
 use Symfony\Component\Console\Tester\CommandTester;
+use Symfony\Component\Uid\Uuid;
 
 /**
  * The endpoint modes in the intake against the database (CI only, on
  * PostgreSQL and MySQL): every row of {@see IntakeMatrix} in both modes,
  * the rate limit per actor, the terminal status set by a delivery handler
  * and by {@see EventStatusTransition} (conditional UPDATE with the id bound
- * as `uuid`), a throwing handler, and `webhook:deliver` for a `process`
- * endpoint. The same without database: {@see \Dmstr\Webhook\Tests\Unit\Intake\IntakeMatrixUnitTest}
+ * as `uuid`), a transition from `routed` through
+ * {@see EventStore::transition()}, a throwing handler, and `webhook:deliver`
+ * for a `process` endpoint. The same without database: {@see \Dmstr\Webhook\Tests\Unit\Intake\IntakeMatrixUnitTest}
  * and {@see \Dmstr\Webhook\Tests\Unit\Intake\IntakeModesUnitTest}.
  */
 #[Group('database')]
@@ -130,6 +133,39 @@ final class IntakeMatrixDatabaseTest extends IntakeMatrixDatabaseTestCase
         self::assertSame(WebhookEvent::STATUS_HANDLED, $row['status']);
         self::assertSame(str_repeat('ä', 255), $row['reason']);
         self::assertNull($row['route']);
+    }
+
+    public function testATransitionFromRoutedChangesOnlyARoutedEvent(): void
+    {
+        [$process, $routes] = $this->endpointFor($this->processCase(), EndpointMode::Process);
+        [$handler] = $this->endpointFor($this->processCase(), EndpointMode::Handler);
+        self::assertSame(202, $this->deliver($process, IntakeCase::headers(), IntakeMatrix::note())->getStatusCode());
+        self::assertSame(202, $this->deliver($handler, IntakeCase::headers(), IntakeMatrix::note())->getStatusCode());
+        $routedRows = $this->eventRows($process);
+        $receivedRows = $this->eventRows($handler);
+        self::assertSame(WebhookEvent::STATUS_ROUTED, $routedRows[0]['status']);
+        self::assertSame(WebhookEvent::STATUS_RECEIVED, $receivedRows[0]['status']);
+        $routed = Uuid::fromString(TestDatabase::uuid($this->dbal(), $routedRows[0]['id']));
+        $received = Uuid::fromString(TestDatabase::uuid($this->dbal(), $receivedRows[0]['id']));
+
+        // The public service never leaves `routed`.
+        self::assertFalse($this->transition()->failed($routed, 'x'));
+        self::assertSame($routedRows, $this->eventRows($process));
+
+        $store = $this->client->getContainer()->get(EventStore::class);
+        self::assertInstanceOf(EventStore::class, $store);
+        // A transition from `routed` leaves a `received` event untouched.
+        self::assertFalse($store->transition($received, WebhookEvent::STATUS_FAILED, 'x', from: WebhookEvent::STATUS_ROUTED));
+        self::assertSame($receivedRows, $this->eventRows($handler));
+
+        // It moves a `routed` event once; the route stays.
+        self::assertTrue($store->transition($routed, WebhookEvent::STATUS_FAILED, str_repeat('ä', 300), from: WebhookEvent::STATUS_ROUTED));
+        self::assertFalse($store->transition($routed, WebhookEvent::STATUS_STARTED, from: WebhookEvent::STATUS_ROUTED));
+
+        $row = $this->eventRows($process)[0];
+        self::assertSame(WebhookEvent::STATUS_FAILED, $row['status']);
+        self::assertSame(str_repeat('ä', 255), $row['reason']);
+        self::assertSame($routes['all'], $row['route']);
     }
 
     public function testWebhookDeliverHandsOverNothingForAProcessEndpoint(): void

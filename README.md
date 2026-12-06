@@ -2,7 +2,7 @@
 
 # dmstr/webhook-bundle
 
-Symfony bundle for incoming webhooks. Each source gets an endpoint under its own URL `/webhook/{slug}` with an encrypted, write-only secret, an optional sender IP allowlist and its own limits. The intake verifies a delivery, stores each event exactly once per endpoint and dedupe key, and answers immediately. What happens to a stored event depends on the endpoint's mode: in the mode `process` the bundle filters it, applies a rate limit per actor and routes it to a process; in the mode `handler` it hands it to the application's delivery handlers after the response. Endpoints, routes and the accepted deliveries (events) are managed through an audited admin API for API Platform and through console twins. Events carry CloudEvents-aligned fields, and source adapters implement `Dmstr\Webhook\Adapter\WebhookAdapterInterface`, an extension of the `RequestParserInterface` of `symfony/webhook`.
+Symfony bundle for incoming webhooks. Each source gets an endpoint under its own URL `/webhook/{slug}` with an encrypted, write-only secret, an optional sender IP allowlist and its own limits. The intake verifies a delivery, stores each event exactly once per endpoint and dedupe key, and answers immediately. What happens to a stored event depends on the endpoint's mode: in the mode `process` the bundle filters it, applies a rate limit per actor, routes it to a process and starts that process asynchronously in a process engine (Flowable through `dmstr/flowable-bundle`); in the mode `handler` it hands it to the application's delivery handlers after the response. Endpoints, routes and the accepted deliveries (events) are managed through an audited admin API for API Platform and through console twins. Events carry CloudEvents-aligned fields, and source adapters implement `Dmstr\Webhook\Adapter\WebhookAdapterInterface`, an extension of the `RequestParserInterface` of `symfony/webhook`.
 
 - [Requirements](#requirements)
 - [Installation and wiring](#installation-and-wiring)
@@ -14,6 +14,7 @@ Symfony bundle for incoming webhooks. Each source gets an endpoint under its own
 - [Filters and reasons](#filters-and-reasons)
 - [Rate limit per actor](#rate-limit-per-actor)
 - [Routes](#routes)
+- [Process start](#process-start)
 - [Delivery handlers](#delivery-handlers)
 - [Adapters](#adapters)
 - [GitLab reply client](#gitlab-reply-client)
@@ -23,6 +24,7 @@ Symfony bundle for incoming webhooks. Each source gets an endpoint under its own
 - [Trusted proxies](#trusted-proxies)
 - [Console commands](#console-commands)
 - [Writing an own adapter](#writing-an-own-adapter)
+- [Upgrade from 0.3.x](#upgrade-from-03x)
 - [Upgrade from 0.1.x](#upgrade-from-01x)
 - [Not built yet](#not-built-yet)
 - [Tests](#tests)
@@ -35,15 +37,17 @@ Symfony bundle for incoming webhooks. Each source gets an endpoint under its own
 - `symfony/rate-limiter` (sliding windows per endpoint and per endpoint and actor) with the cache pool `cache.rate_limiter` of FrameworkBundle (`symfony/cache`, which FrameworkBundle installs); `symfony/lock` (recommended) keeps concurrent deliveries of one endpoint from overshooting the limits
 - `psr/clock`; with `symfony/clock` (optional) FrameworkBundle registers the service `clock`, which the Standard Webhooks adapter then uses for its replay window (system time without it)
 - `symfony/console` for the console commands
+- `symfony/messenger` 7.4 for the asynchronous [process start](#process-start), with a durable transport `webhook` and a worker of the application (e.g. a Doctrine transport through `symfony/doctrine-messenger`, suggested)
+- `dmstr/flowable-bundle` `>=0.12.1 <0.15` (tested with 0.12.1 and 0.14.0) for the Flowable implementation of the process engine port; installed with the bundle, but it only takes effect when `Dmstr\Flowable\FlowableBundle` is registered in the kernel (see [Messenger transport and FlowableBundle](#messenger-transport-and-flowablebundle)). It also brings `symfony/http-client` and `symfony/security-bundle`
 - `monolog/monolog` 3 with `symfony/monolog-bundle` (recommended) for the log channel `webhook` and the secret redaction processor
 - `dmstr/api-platform-utils-bundle` for the encryption of the secret (`Dmstr\ApiPlatformUtils\Service\CredentialEncryption`, key `CREDENTIALS_ENCRYPTION_KEY`)
 - `dmstr/api-configuration-bundle` for the connections an endpoint references (`flowableConnection`, `replyConnection`)
 - `gedmo/doctrine-extensions` (endpoints and routes are `Loggable`); changes are audited when the application registers a loggable listener, for example through `dmstr/doctrine-audit-log-bundle`
-- `symfony/security-bundle` for the firewall of the intake and the `is_granted()` checks of the admin API
+- `symfony/security-bundle` (installed with `dmstr/flowable-bundle`) for the firewall of the intake and the `is_granted()` checks of the admin API
 - a permission voter that decides the permission strings of the bundle (see [Permissions](#permissions))
-- optional, for the [GitLab reply client](#gitlab-reply-client) only: `m4tthumphrey/php-gitlab-api` (`^12.1.1`), `symfony/http-client` and a PSR-17 implementation such as `nyholm/psr7`; all three are suggestions, not requirements
+- optional, for the [GitLab reply client](#gitlab-reply-client) only: `m4tthumphrey/php-gitlab-api` (`^12.1.1`) and a PSR-17 implementation such as `nyholm/psr7`, both suggestions, not requirements, and `symfony/http-client` (installed with `dmstr/flowable-bundle`)
 
-The bundle requires neither a process engine nor a specific platform bundle; a reference to a process engine is only a connection record, and a route names its process by a definition key.
+The process engine is reached only through the bundle's engine port `Dmstr\Webhook\Process\ProcessEngineInterface` (see [Engine port](#engine-port)); the shipped implementation needs FlowableBundle registered, and an application may supply another implementation. A Flowable engine is addressed through a connection record (`flowableConnection` of an endpoint), and a route names its process by a definition key.
 
 ## Installation and wiring
 
@@ -88,6 +92,8 @@ The migration `Dmstr\Webhook\Migrations\Version20261201180000` sets the collatio
 
 The migration `Dmstr\Webhook\Migrations\Version20261203182500` adds the column `webhook_endpoint.mode` (every existing endpoint gets `process`, see [Upgrade from 0.1.x](#upgrade-from-01x)) and creates the table `webhook_route`.
 
+The migration `Dmstr\Webhook\Migrations\Version20261205225504` adds nine nullable columns to `webhook_event` without writing a row: `start_claimed_at` (the claim of a start attempt, see [Process start](#process-start)) and the references of the event context, kind and id per role (`project_kind`, `project_id`, `target_kind`, `target_id`, `note_kind`, `note_id`, `discussion_kind`, `discussion_id`). Existing events keep empty references; mind the events that are `routed` already, see [Upgrade from 0.3.x](#upgrade-from-03x).
+
 ### Intake route
 
 Import the routes of the bundle, which define the intake `POST /webhook/{slug}/{secret}` (route name `dmstr_webhook_intake`, `secret` optional):
@@ -112,6 +118,39 @@ framework:
 ```
 
 The admin resources come with the API Platform routes of the application (`/api/admin/webhook_endpoints`, `/api/admin/webhook_routes` and `/api/admin/webhook_events` when API Platform is mounted at `/api`).
+
+### Messenger transport and FlowableBundle
+
+The [process start](#process-start) of routed events runs on the Messenger transport `webhook` (`WebhookBundle::TRANSPORT`), never in the webhook request. The bundle prepends `framework.messenger` with the routing of its message `Dmstr\Webhook\Process\Start\StartProcess` to `webhook`, and defines the transport itself only when the application does not, with the DSN `in-memory://` (`WebhookBundle::DEFAULT_TRANSPORT_DSN`). That default keeps the messages in the memory of the process that dispatched them, so the container builds without a transport package, but nothing is started by a worker: every routed event then waits for the [catch-up](#catch-up). The application therefore has three things to do:
+
+1. Define the transport `webhook` with a durable DSN and a retry strategy. Never use `sync://`: the start would then run inside the webhook request. A Doctrine transport needs `symfony/doctrine-messenger` (suggested, not required):
+
+   ```yaml
+   # config/packages/messenger.yaml
+   framework:
+       messenger:
+           transports:
+               webhook:
+                   dsn: 'doctrine://default?queue_name=webhook'
+                   retry_strategy:
+                       max_retries: 5
+                       delay: 60000
+                       multiplier: 2
+   ```
+
+   The application's configuration wins over the prepended one: it may also route `StartProcess` to another transport, and its routing of other messages keeps the bundle's routing of `StartProcess`.
+2. Consume the transport with a worker, e.g. `php bin/console messenger:consume webhook` next to the application's other transports.
+3. Register FlowableBundle, which is installed with the bundle but not registered by it:
+
+   ```php
+   // config/bundles.php
+   return [
+       // ...
+       Dmstr\Flowable\FlowableBundle::class => ['all' => true],
+   ];
+   ```
+
+   FlowableBundle binds the log channel `flowable` and therefore needs MonologBundle; see the README of `dmstr/flowable-bundle` for its other requirements, its own API resources and its permissions. Only when it is registered (the parameter `kernel.bundles` names it) is the engine port the Flowable implementation; without it every start fails with `engine_port_missing` and every event that reaches the start ends `failed`.
 
 ### Firewall and access control
 
@@ -162,6 +201,9 @@ dmstr_webhook:
         standard_webhooks: false # off by default
     body_cap: 1048576            # default request body cap in bytes
     rate_limit: 60               # default deliveries per minute and endpoint
+    catch_up:
+        min_age: 300             # seconds; younger routed events are left to their first dispatch
+        max_age: 86400           # seconds; older routed events are never started by the catch-up
 ```
 
 | Key | Type | Default | Meaning |
@@ -169,8 +211,10 @@ dmstr_webhook:
 | `adapters` | map of source name to bool | `{passthrough: true}` | Enabled flag per source adapter. `passthrough` is enabled unless set to `false`; every other source is disabled unless set to `true`. A disabled adapter registers no service, and an endpoint's `sourceType` must name an enabled source (422 otherwise). |
 | `body_cap` | int, 1 to 1048576 | `1048576` (1 MiB) | Request body cap for endpoints without their own `bodyCap`. 1 MiB is also the hard upper bound, because the reverse proxy caps every webhook body at 1 MiB (see [Log redaction](#log-redaction)). |
 | `rate_limit` | int, at least 1 | `60` | Deliveries per minute (sliding window) for endpoints without their own `rateLimit`. |
+| `catch_up.min_age` | int, at least 1 | `300` (5 minutes) | Minimum age, since it was received, of an event the [catch-up](#catch-up) starts; a younger event is left to its first dispatch. |
+| `catch_up.max_age` | int, greater than `min_age` and than 600 | `86400` (24 hours) | Age limit of an event the catch-up starts; an older event is never started by it. It must exceed the claim lease of 600 seconds (`ProcessStarter::LEASE_SECONDS`), or an event whose start attempt died would leave the window before its claim expires; the container build fails otherwise. |
 
-The values are also published as container parameters: `dmstr_webhook.adapters` (the full map), `dmstr_webhook.enabled_adapters` (list of enabled source names), `dmstr_webhook.body_cap` and `dmstr_webhook.rate_limit`. The rate limit per actor has no bundle default to configure; it is the endpoint field `actorRateLimit` (default 20).
+The values are also published as container parameters: `dmstr_webhook.adapters` (the full map), `dmstr_webhook.enabled_adapters` (list of enabled source names), `dmstr_webhook.body_cap`, `dmstr_webhook.rate_limit`, `dmstr_webhook.catch_up.min_age` and `dmstr_webhook.catch_up.max_age`. The rate limit per actor has no bundle default to configure; it is the endpoint field `actorRateLimit` (default 20).
 
 ## Endpoints
 
@@ -190,7 +234,7 @@ The values are also published as container parameters: `dmstr_webhook.adapters` 
 | `allowedActorIds` | list of strings | `[]` | actor ids in the source that may trigger processing, applied in the mode `process`; an empty list allows nobody, see [Filters and reasons](#filters-and-reasons) |
 | `actorRateLimit` | int, 1 to 10000 | `20` | events per actor and hour, applied in the mode `process`, see [Rate limit per actor](#rate-limit-per-actor) |
 | `ipAllowlist` | list of strings | `[]` | sender addresses and CIDR ranges, IPv4 or IPv6 (`192.0.2.10`, `192.0.2.0/24`, `2001:db8::/32`); a non-empty list rejects other senders with 403, an empty list filters nothing |
-| `flowableConnection` | IRI or null | null | the connection (`dmstr/api-configuration-bundle`) later processing runs on |
+| `flowableConnection` | IRI or null | null | the connection (`dmstr/api-configuration-bundle`, `type` `flowable`, active) the [process start](#process-start) and `webhook:process:deploy` use; an endpoint in the mode `process` without one cannot start a process (`connection_missing`) |
 | `replyConnection` | IRI or null | null | the connection answers are posted with |
 | `classifierAgent` | string or null | null | id or IRI of an optional classifier agent; a plain string, no association |
 | `bodyCap` | int or null | null | request body cap in bytes, 1 to 1048576; null takes `dmstr_webhook.body_cap` |
@@ -221,6 +265,7 @@ Both modes share the checks of the [intake](#intake) (404, 403, 413, 429, 401) a
 3. The [rate limit per actor](#rate-limit-per-actor) counts the event. Over the budget, the event becomes `ignored` with `actor_rate_limited`.
 4. The [routes](#routes) of the endpoint are matched. The first matching route makes the event `routed` with the route's id in `route`; without a match it becomes `ignored` with `no_route`.
 5. Steps 3 and 4 end in one conditional update, so an event is written at most twice. Nothing of this mode reaches a delivery handler.
+6. An event that became `routed` is queued for its [process start](#process-start): one message with the event id on the transport `webhook`. The request makes no call to the process engine; a worker starts the route's process and sets the event to `started` or `failed`.
 
 **Mode `handler`**: the application decides.
 
@@ -266,7 +311,7 @@ Step 5 also rejects a `secret` path segment on an endpoint whose adapter does no
 
 Every rejection answers its status code with the JSON body `{"status":"rejected","reason":"<reason>"}`, where `<reason>` is `unknown_endpoint` (404), `ip_not_allowed` (403), `body_too_large` (413), `rate_limited` (429) or `verification_failed` (401).
 
-A verified delivery is answered `202 Accepted` with `{"status":"accepted"}`, whatever happens to its events: stored, duplicate, ignored by a filter or routed. Each event is stored once per (endpoint, dedupe key); a duplicate gets the same answer and stores nothing. This also holds for two identical deliveries arriving at the same time (unique index on `endpoint_id` and `dedupe_key`; a unique violation counts as a duplicate). An adapter that returns no event (null) gets the same answer too, so the response never tells a sender anything about earlier deliveries or about the filters. What happens to each event after the verification depends on the [endpoint mode](#endpoint-modes); the request path does the lookup, the verification, the filters, the rate limit per actor and the routing, with at most two writes per event (see [Events](#events)) and no other I/O. New events of an endpoint in the mode `handler` are passed to the [delivery handlers](#delivery-handlers) after the response.
+A verified delivery is answered `202 Accepted` with `{"status":"accepted"}`, whatever happens to its events: stored, duplicate, ignored by a filter or routed. Each event is stored once per (endpoint, dedupe key); a duplicate gets the same answer and stores nothing. This also holds for two identical deliveries arriving at the same time (unique index on `endpoint_id` and `dedupe_key`; a unique violation counts as a duplicate). An adapter that returns no event (null) gets the same answer too, so the response never tells a sender anything about earlier deliveries or about the filters. What happens to each event after the verification depends on the [endpoint mode](#endpoint-modes); the request path does the lookup, the verification, the filters, the rate limit per actor and the routing, with at most two writes per event (see [Events](#events)) and, for an event that became `routed`, the dispatch of one message for its [process start](#process-start); no other I/O, and no call to the process engine. New events of an endpoint in the mode `handler` are passed to the [delivery handlers](#delivery-handlers) after the response.
 
 **Rate limit before verification.** The endpoint's limit is consumed after the IP allowlist and the body cap but before the verification, so a party that knows the slug and passes the IP allowlist can use up the budget with unverified requests and delay genuine deliveries with 429 (some senders disable a hook after repeated 4xx answers). This is a decided trade-off of the fixed check order. The mitigation is the IP allowlist, because the requests it rejects never reach the limiter: set it wherever the source publishes its sender addresses. The [rate limit per actor](#rate-limit-per-actor) is a second, separate limit that never rejects a delivery.
 
@@ -317,8 +362,8 @@ A route is a routing rule of an endpoint in the mode `process` (`Dmstr\Webhook\E
 | `name` | string | required | at most 100 characters, unique per endpoint |
 | `eventType` | string or null | null | the event type (CloudEvents `type` as the adapter reports it) the route matches exactly; null or empty matches any type |
 | `filters` | map of attribute name to string, integer or boolean | `{}` | every entry must equal the event's attribute of that name; an empty map adds no condition; at most 50 entries; only attributes the endpoint's adapter declares, see below |
-| `processDefinitionKey` | string | required | key of the process definition to start, at most 255 characters |
-| `variables` | map of name to string, integer or boolean | `{}` | process variables passed with a matching event; names of letters, digits and underscores, not starting with a digit, at most 64 characters; at most 50 entries |
+| `processDefinitionKey` | string | required | key of the process definition to start, at most 255 characters; the definition must be deployed on the endpoint's Flowable connection (the shipped one is `webhookAnswer`, see [Answer process](#answer-process)) |
+| `variables` | map of name to string, integer or boolean | `{}` | process variables of the instance a matching event starts (a variable named like one the bundle sets itself is dropped, see [Process variables](#process-variables)); names of letters, digits and underscores, not starting with a digit, at most 64 characters; at most 50 entries |
 | `agent` | string or null | null | optional agent the process uses, as id or IRI |
 | `priority` | int, -1000000 to 1000000 | `0` | lower is tried first |
 | `active` | bool | `true` | an inactive route never matches |
@@ -332,7 +377,7 @@ A route is a routing rule of an endpoint in the mode `process` (`Dmstr\Webhook\E
 
 **Validation against the adapter.** Each adapter declares the attributes a route may filter on, by name and kind (`string`, `integer` or `boolean`; see [Writing an own adapter](#writing-an-own-adapter)). Creating or changing a route checks every filter against the declaration of the endpoint's adapter: a filter on an undeclared attribute, or with a value of another kind, is rejected with 422 at `filters[<name>]`, and the message lists the declared names. Filters on an endpoint whose source type is not an enabled adapter are rejected at `filters`. The GitLab adapter declares `project_id`, `project_path`, `noteable_type`, `target_iid` and `action` (see [GitLab](#gitlab)), the Basecamp 4 adapter `kind`, `project_id` and `recording_type` (see [Basecamp 4](#basecamp-4)); the other shipped adapters declare no attributes, so their routes can only use `eventType`.
 
-**Result on the event.** A matching route sets the event to `routed` and stores the route's id (a UUID string, no foreign key) in the event's `route`; the id stays when the route is renamed or deleted. Without a match the event is `ignored` with `no_route`. Starting the process of a `routed` event is not part of the bundle yet (see [Not built yet](#not-built-yet)).
+**Result on the event.** A matching route sets the event to `routed` and stores the route's id (a UUID string, no foreign key) in the event's `route`; the id stays when the route is renamed or deleted. Without a match the event is `ignored` with `no_route`. A `routed` event then goes to its [process start](#process-start), which reads the route again by this id: a route deleted in between ends the event `failed` with `route_missing`, and a changed route starts with its current definition key, agent and variables.
 
 Example:
 
@@ -344,6 +389,151 @@ curl --request POST "https://app.example.com/api/admin/webhook_routes" \
 ```
 
 The console twins are listed under [Console commands](#console-commands).
+
+## Process start
+
+In the mode `process`, every event that becomes `routed` starts one instance of its route's process definition in the process engine, asynchronously and at most once per event (`Dmstr\Webhook\Process\Start\`). Before you use it, wire the transport, the worker and FlowableBundle (see [Messenger transport and FlowableBundle](#messenger-transport-and-flowablebundle)), deploy the process definition (`webhook:process:deploy`, see [Process commands](#process-commands)) and schedule the [catch-up](#catch-up).
+
+1. **Dispatch in the request.** After the conditional update to `routed` succeeded, the intake dispatches one `StartProcess` message on the transport `webhook`. The message carries only the event id: no payload, no note text, no endpoint data, so neither a transport nor its failure records hold anything of the source. The request makes no call to the process engine. A dispatch that fails (e.g. the transport is down) does not fail the delivery: the event stays `routed`, one `warning` line goes to the channel `webhook` (slug, event id, delivery id and the exception class, never its message), and the catch-up starts the event later.
+2. **Read.** `StartProcessHandler` runs `ProcessStarter::start()` in the worker. It reads the event's columns (never the payload); an event that does not exist, is not `routed` or has a process instance ends here as "nothing to do", which makes late and duplicate messages harmless.
+3. **Claim.** One conditional update sets `start_claimed_at` while the event is `routed`, has no process instance and no unexpired claim. The claim is a lease of 600 seconds (`ProcessStarter::LEASE_SECONDS`); an attempt that does not get it ends here (`claim_lost`). The status stays `routed`.
+4. **Endpoint and route.** The endpoint and the route the intake matched are loaded again: a deleted route fails with `route_missing`, an endpoint that left the mode `process` with `endpoint_not_process`.
+5. **Second check.** The engine is asked for the instances of the route's `processDefinitionKey` whose business key is the event's dedupe key, running and finished, with their variables. An instance whose variable `webhookEndpointId` is this endpoint is the instance of an earlier attempt that died after the engine started it: it is recorded, nothing is started (`found_existing`). Instances of other endpoints with the same business key (the same note delivered to two endpoints) do not count.
+6. **Start.** Otherwise the latest definition of the key is started on the endpoint's `flowableConnection`, with the dedupe key as business key and the [process variables](#process-variables).
+7. **Record.** One conditional update sets the event from `routed` to `started` with the instance id in `processInstanceId` and clears `reason`; `route` and the claim stay. If the event changed meanwhile (no longer `routed` without instance), nothing is recorded (`not_recorded`).
+
+A failure in steps 4 to 7 releases the attempt's own claim, so a retry can claim the event at once, and throws `ProcessStartFailedException` with the [reason category](#reason-categories) only. Messenger retries it with the transport's retry strategy, unless the category cannot change on a retry: then it is an `UnrecoverableProcessStartException`, which Messenger does not retry. When Messenger gives the message up (after the last retry, or at once for an unrecoverable category), `ProcessStartFailureListener` sets the event from `routed` to `failed` with the category as `reason`; an event that became `started` meanwhile stays untouched. Neither the exception nor anything Messenger stores about it (the message, `ErrorDetailsStamp` in a failure transport, log records) carries text of the engine, the transport, a secret or the payload.
+
+**Guarantees.**
+
+- One message per event: the intake dispatches only when its own update to `routed` changed the row, and a duplicate delivery writes and dispatches nothing.
+- One instance per event and endpoint: concurrent attempts (a message delivered twice, a retry and the catch-up) are serialised by the claim; an attempt that died between the engine's start and the record is covered by the second check once its claim expired. This holds as far as the engine lists the instance of the first attempt by business key; the Flowable implementation asks both the runtime and the history.
+- The status stays `routed` until the instance id is written: no new status exists, and a crashed attempt leaves an event the next attempt or the catch-up can claim once the lease expired.
+- Failures travel as categories only, see [Reason categories](#reason-categories).
+
+**Log lines** on the channel `webhook` (event id, endpoint slug, instance id, category, exception class; never the payload, a note text, a secret or engine text): `info` for a started or found instance, `debug` for nothing to do and a lost claim, `warning` for a failed attempt and an instance that could not be recorded, `error` when an event is set to `failed`.
+
+### Process variables
+
+A started instance gets these variables (`Dmstr\Webhook\Process\Start\ProcessStartVariables`) and nothing else:
+
+| Variable | Value |
+| --- | --- |
+| `webhookEventId` | the event id (RFC 4122) |
+| `webhookEndpointId` | the endpoint id (RFC 4122); two endpoints that receive the same note share the business key, and this variable tells their instances apart |
+| `webhookProjectKind`, `webhookProjectId` | the project reference of the event, when it has one |
+| `webhookTargetKind`, `webhookTargetId` | the target reference (e.g. `merge_request` and its `iid`), when it has one |
+| `webhookNoteKind`, `webhookNoteId` | the note reference, when it has one |
+| `webhookDiscussionKind`, `webhookDiscussionId` | the discussion reference, when it has one |
+| `webhookAgent` | the route's `agent`, when it has one |
+| the route's `variables` | the static values of the matched route, except those named like a variable above (the bundle's own values win, also where the event has no value for them) |
+
+The references are the ones stored with the event (see [Events](#events)), set only as a pair of kind and id. Values are scalars only; the Flowable implementation sends them as `string`, `integer` (32 bits), `long`, `double` or `boolean`.
+
+**The note text and the payload never become variables.** Neither does a title, a description or any other text of the source: the variables are identifiers and values an administrator configured. A worker that needs the text reads it from the stored event by `webhookEventId`.
+
+### Reason categories
+
+Every failure of a start is one of these categories, stored as the `reason` of an event that ends `failed`. They are public API (`Dmstr\Webhook\Process\ProcessEngineFailure` and the constants of `Dmstr\Webhook\Process\Start\ProcessStartFailure`) and never contain text of the engine, the transport, a secret or a payload.
+
+| Category | Meaning | Retried |
+| --- | --- | --- |
+| `connection_missing` | the endpoint has no Flowable connection (none set, or deleted) | no |
+| `connection_wrong_type` | the connection is not of the type the engine needs (`flowable`) | no |
+| `connection_inactive` | the connection is switched off | no |
+| `connection_invalid` | no client can be built from the connection (e.g. no `base_url` or `auth_type`) | no |
+| `secret_unreadable` | a stored secret of the connection cannot be decrypted (changed or missing credential key) | no |
+| `engine_port_missing` | no engine implementation is registered (FlowableBundle not registered in the kernel) | no |
+| `definition_not_deployed` | the engine knows no process definition of the route's key | no |
+| `engine_rejected` | the engine refused the request as invalid (Flowable answered 400) | no |
+| `engine_error` | any other answer of the engine, a rejected login of the connection's credentials (401, 403) and an answer of an unexpected shape included | yes |
+| `engine_unreachable` | no answer (connection refused, timeout) | yes |
+| `route_missing` | the route the intake matched no longer exists | no |
+| `endpoint_not_process` | the endpoint is no longer in the mode `process` | no |
+| `start_failed` | anything else (e.g. the database) | yes |
+
+"Retried" means: in the worker by the transport's retry strategy, and by the catch-up in its next run while the event is in its window. A category that is not retried ends the event `failed` at once (`ProcessStartFailure::UNRECOVERABLE`), without using up the retries; fix the cause (connection, deployment, route) for the events that follow, because a `failed` event is not started again. A retried category ends the event `failed` after the last retry of its message.
+
+### Engine port
+
+`Dmstr\Webhook\Process\ProcessEngineInterface` is the only way the bundle talks to a process engine. It has three calls, each addressed by a connection (an `ApiConfiguration`, null for none):
+
+- `deploy($connection, $resourceName, $content, $processDefinitionKey): ProcessDeployment`: deploys one BPMN resource, unless the latest definition of the key was deployed with the same resource name and content (then nothing is deployed and `deployed` is false), so deploying unchanged content twice creates no new definition version.
+- `start($connection, $processDefinitionKey, $businessKey, $variables): string`: starts the latest definition of the key and returns the instance id; scalar variables only (`\InvalidArgumentException` otherwise).
+- `findInstances($connection, $processDefinitionKey, $businessKey): list<ProcessInstance>`: the running and finished instances with exactly this business key, each with its variables.
+
+Every failure is a `ProcessEngineException` with a `ProcessEngineFailure` (`reason`) and the `ProcessEngineCall` (`call`) only: the original exception is never attached and its message never copied, because Messenger serialises the whole exception chain of a failed message.
+
+The bundle registers one implementation and aliases the interface to it: `Dmstr\Webhook\Process\Flowable\FlowableProcessEngine` when FlowableBundle is registered in the kernel, `Dmstr\Webhook\Process\MissingProcessEngine` otherwise. The Flowable implementation checks the connection first (present, type `flowable`, active; `ProcessEngineGuard::connection()`), resolves the Flowable client of `dmstr/flowable-bundle` with the full UUID of the connection, and maps the client's failures to categories by HTTP status, never by message text. To supply another engine, implement the interface (check the connection with `ProcessEngineGuard::connection()` and the variables with `ProcessEngineGuard::variables()`, throw only `ProcessEngineException`) and point the alias to it; the application's definition wins over the bundle's:
+
+```yaml
+# config/services.yaml
+services:
+    Dmstr\Webhook\Process\ProcessEngineInterface: '@App\Process\OwnProcessEngine'
+```
+
+### Answer process
+
+The bundle ships the BPMN of an answer process, `./config/bpmn/webhook-answer.bpmn20.xml`, with its public names in `Dmstr\Webhook\Process\AnswerProcess`:
+
+| Constant | Value | Meaning |
+| --- | --- | --- |
+| `PROCESS_DEFINITION_KEY` | `webhookAnswer` | the key a route names in `processDefinitionKey` |
+| `RESOURCE_NAME` | `webhook-answer.bpmn20.xml` | the file name, also the resource and deployment name in the engine |
+| `ANSWER_TOPIC` | `webhook-answer` | topic of the answer task, an external worker task |
+| `ERROR_ANSWER_TOPIC` | `webhook-error-answer` | topic of the error-answer task, an external worker task |
+| `ERROR_CODE` | `WEBHOOK_ANSWER_FAILED` | the BPMN error a worker of the answer topic raises when it gives up |
+
+The flow: start, the answer task (topic `webhook-answer`), end `Answered`. An error boundary event on the answer task catches `WEBHOOK_ANSWER_FAILED` and leads to the error-answer task (topic `webhook-error-answer`), end `Failed`. The definition reads no process variable. `AnswerProcess::resourcePath()` and `resourceContent()` give the file and its XML.
+
+No worker for these topics ships in this release: a started instance waits at the answer task until a worker of the application completes it (e.g. an external worker of `dmstr/flowable-bundle`), and the event stays `started`.
+
+### Catch-up
+
+`Dmstr\Webhook\Process\Start\ProcessStartCatchUp` is the safety net for a `StartProcess` message that was never dispatched, got lost (e.g. the default in-memory transport) or whose handler died mid-start. It selects the events that are `routed` without process instance, were received at least `catch_up.min_age` and at most `catch_up.max_age` ago (see [Configuration reference](#configuration-reference); 5 minutes and 24 hours by default) and have an empty or expired claim, oldest first, at most 100 per run by default, and runs each through `ProcessStarter::start()` directly, not through the transport. The minimum age leaves a fresh event to its first dispatch; the age limit keeps old events from a retroactive start: an event that leaves the window still `routed` is never touched by the catch-up again. An unrecoverable category sets the event to `failed` at once; a retryable one leaves it `routed` for the next run. One failing event never stops the others.
+
+- `run(?int $limit = null): ProcessStartCatchUpResult` starts the selection and returns the counts per outcome (`started`, `foundExisting`, `nothingToDo`, `claimLost`, `notRecorded`), the failures per category (`failed`, events set to `failed`; `retrying`, events left `routed`), the result per event and `hasFailures()`. It throws only when the selection itself fails.
+- `candidates(?int $limit = null): list<Uuid>` lists what a run would start, without claiming or starting anything.
+- The command `webhook:process:catch-up` runs it by hand (see [Process commands](#process-commands)).
+
+The bundle ships no schedule. Run the catch-up regularly from the application, e.g. every five minutes with a Symfony Scheduler message and its handler:
+
+```php
+use Dmstr\Webhook\Process\Start\ProcessStartCatchUp;
+use Symfony\Component\Messenger\Attribute\AsMessageHandler;
+use Symfony\Component\Scheduler\Attribute\AsSchedule;
+use Symfony\Component\Scheduler\RecurringMessage;
+use Symfony\Component\Scheduler\Schedule;
+use Symfony\Component\Scheduler\ScheduleProviderInterface;
+
+final class CatchUpWebhookProcessStarts
+{
+}
+
+#[AsMessageHandler]
+final readonly class CatchUpWebhookProcessStartsHandler
+{
+    public function __construct(private ProcessStartCatchUp $catchUp)
+    {
+    }
+
+    public function __invoke(CatchUpWebhookProcessStarts $message): void
+    {
+        $this->catchUp->run();
+    }
+}
+
+#[AsSchedule('webhook')]
+final class WebhookSchedule implements ScheduleProviderInterface
+{
+    public function getSchedule(): Schedule
+    {
+        return new Schedule()->add(RecurringMessage::every('5 minutes', new CatchUpWebhookProcessStarts()));
+    }
+}
+```
+
+Consume the schedule with a worker (`php bin/console messenger:consume scheduler_webhook`). A cron entry with `php bin/console webhook:process:catch-up` does the same.
 
 ## Delivery handlers
 
@@ -626,13 +816,21 @@ No exception of the library or the HTTP client is chained; a message names the o
 | `type` | CloudEvents `type`, as the adapter names it (e.g. `webhook.passthrough`, see [Adapters](#adapters)) |
 | `time` | CloudEvents `time`: when the event happened according to the source (a `WebhookRemoteEvent` of the adapter), null if the source does not say |
 | `status` | see below |
-| `reason` | why the event has its status: an [ignore reason](#filters-and-reasons), `handler_exception: <exception class>`, or the reason a delivery handler gave |
+| `reason` | why the event has its status: an [ignore reason](#filters-and-reasons), a [reason category](#reason-categories) of a failed process start, `handler_exception: <exception class>`, or the reason a delivery handler gave |
 | `dedupeKey` | the idempotency key, unique per endpoint: the id of the adapter's event, or its SHA-256 hex when it is longer than 255 characters |
 | `route` | the id of the route that matched (`routed`); no foreign key, kept when the route is renamed or deleted |
-| `processInstanceId`, `replyReference`, `error` | reserved for later processing |
+| `processInstanceId` | the id of the process instance the [process start](#process-start) started or found (`started`) |
+| `startClaimedAt` | when a start attempt last claimed the routed event; null while none did |
+| `projectKind`, `projectId` | the project reference of the event context, e.g. `project` and its id; null without one |
+| `targetKind`, `targetId` | the object the event is about, e.g. `merge_request`, `issue` or `recording` and its id in the source; null without one |
+| `noteKind`, `noteId` | the triggering note or comment; null without one |
+| `discussionKind`, `discussionId` | the thread the note belongs to; null without one |
+| `replyReference`, `error` | reserved for later processing |
 | `receivedAt` | when the delivery was accepted |
 
 The raw payload is stored but is in no serialization group: neither the list nor the item response contains it, and neither do the console commands.
+
+The references are written once, with the insert by the intake, from the event context of the adapter (see [Event context](#event-context)): identifiers only, never a text of the source object, and only where kind and id fit their columns (50 and 255 characters). Events stored before 0.4.0 have none.
 
 ### Statuses and life cycle
 
@@ -642,8 +840,9 @@ The raw payload is stored but is in no serialization group: neither the list nor
 | `ignored` | passed over, with a reason | the intake (filters, rate limit per actor, no route) or a delivery handler |
 | `routed` | a route matched; `route` holds its id | the intake, mode `process` |
 | `handled` | a delivery handler of the application processed the event | the application, mode `handler` |
-| `failed` | processing failed, with a reason | a delivery handler, or the bundle when a handler throws |
-| `started`, `completed` | reserved for the processing of routed events, which is not built yet | nothing in the bundle sets them |
+| `started` | a process instance runs (or ran) for the routed event; `processInstanceId` holds its id | the [process start](#process-start), mode `process` |
+| `failed` | processing failed, with a reason | a delivery handler, the bundle when a handler throws, or the process start with a [reason category](#reason-categories) |
+| `completed` | reserved for the end of the process of a routed event | nothing in the bundle sets it |
 
 Life cycle per mode and the number of writes to `webhook_event` per event:
 
@@ -653,10 +852,10 @@ Life cycle per mode and the number of writes to `webhook_event` per event:
 | duplicate (either mode) | the earlier event is unchanged | 0 |
 | filtered by reasons 1 to 6 (in the mode `handler` only `own_actor`) | `ignored` with the reason | 1 (insert with the final status) |
 | mode `process`, over the rate limit per actor or no matching route | `received`, then `ignored` with `actor_rate_limited` or `no_route` | 2 (insert, one conditional update) |
-| mode `process`, matching route | `received`, then `routed` with the route id | 2 (insert, one conditional update) |
+| mode `process`, matching route | `received`, then `routed` with the route id | 2 (insert, one conditional update); the process start in the worker then writes the claim and `started` or `failed`, each one conditional update |
 | mode `handler`, new event | `received`, then `handled`, `ignored` or `failed` by the application | 1 (insert); the terminal status is one more conditional update by the application, or by the bundle when a handler throws |
 
-Nothing in the bundle moves a `routed` event further, and `EventStatusTransition` only leaves `received`.
+Only the process start moves a `routed` event further, to `started` or `failed`; `EventStatusTransition` only leaves `received`.
 
 ## Audit and logging
 
@@ -665,6 +864,7 @@ Nothing in the bundle moves a `routed` event further, and `EventStatusTransition
 - **Rejected deliveries** are not stored. Each writes exactly one `warning` line on the log channel `webhook` with `slug`, `ip`, `reason` and `delivery_id` (the sender's delivery id from the first of the headers `webhook-id`, `X-Gitlab-Event-UUID` and `X-Request-Id` that is set), never the secret or the payload. Reasons: `unknown_endpoint`, `ip_not_allowed`, `body_too_large`, `rate_limited`, `verification_failed`, the same as in the response body.
 - **Decisions of the intake**: every event the intake sets to `ignored` or `routed` writes one `info` line on the channel `webhook` with `slug`, `event_id`, `type`, `status`, `reason`, `route` and `delivery_id`, never the payload.
 - **Failed hand-overs** write one `error` line on the channel `webhook` per failing handler (see [Delivery handlers](#delivery-handlers)).
+- **Process starts** write their lines on the channel `webhook` with event id, slug, instance id and category, never engine text: a dispatch that failed in the request (`warning`), each attempt in the worker or the catch-up (`info` started or found, `debug` nothing to do, `warning` failed), an event set to `failed` (`error`) and the summary of a catch-up run (`info`, `debug` when it selected nothing); see [Process start](#process-start).
 
 The bundle registers the channel when MonologBundle is installed. In production, give it its own handler: a `fingers_crossed` main handler drops info and warning lines unless an error follows, so the rejection and decision lines would be lost.
 
@@ -754,8 +954,10 @@ Console twins of the admin API, with the same validation and the same secret sem
 | `webhook:event:list [--endpoint=<endpoint>] [--status=<status>] [--type=<type>] [--dedupe-key=<key>] [--limit=50]` | `GET /api/admin/webhook_events` |
 | `webhook:event:show <id>` | `GET /api/admin/webhook_events/{id}` |
 | `webhook:deliver <slug> <file> [--header="Name: Value"]... [--secret=<path secret>] [--ip=<address>]` | `POST /webhook/{slug}[/{secret}]` |
+| `webhook:process:deploy [--endpoint=<endpoint>]` | no API twin; deploys the [answer process](#answer-process) |
+| `webhook:process:catch-up [--limit=100] [--dry-run]` | no API twin; runs the [catch-up](#catch-up) |
 
-`<endpoint>` is a slug or a full UUID. The `webhook:*` options have no shortcuts that collide with the global options of the console application (`-h`, `-q`, `-v`, `-V`, `-n`, `-e`): `--endpoint` is long-only everywhere, because `-e` is `--env`; the remaining shortcuts are `-l` for `--limit` of the list commands and `-f` for `--force` of `webhook:endpoint:delete` and `webhook:route:delete`.
+`<endpoint>` is a slug or a full UUID. The `webhook:*` options have no shortcuts that collide with the global options of the console application (`-h`, `-q`, `-v`, `-V`, `-n`, `-e`): `--endpoint` is long-only everywhere, because `-e` is `--env`; the remaining shortcuts are `-l` for `--limit` of the list commands and of `webhook:process:catch-up`, and `-f` for `--force` of `webhook:endpoint:delete` and `webhook:route:delete`.
 
 ### Endpoint commands
 
@@ -802,7 +1004,7 @@ php bin/console webhook:route:delete mention --endpoint=acme --force
 - `--header="Name: Value"` sets one request header and is repeatable; `X-Forwarded-*` and `Forwarded` headers given this way are dropped, so the sender address never comes from a header.
 - `--secret` is the secret path segment (path strategy only), `--ip` the sender address checked against the IP allowlist (default `127.0.0.1`).
 - Per event it prints `event <id> <type> <status>` with ` reason=<reason>` for an ignored event or ` route=<route id>` for a routed one, or `duplicate <type> (stored before, nothing written)`.
-- For an endpoint in the mode `handler` it ends with `Handed over to the delivery handlers: <n> event(s).`; for the mode `process` with `Endpoint mode "process": nothing is handed over to the delivery handlers.`
+- For an endpoint in the mode `handler` it ends with `Handed over to the delivery handlers: <n> event(s).`; for the mode `process` with `Endpoint mode "process": nothing is handed over to the delivery handlers.` A routed event is queued for its [process start](#process-start) on the transport `webhook`, as by the HTTP route.
 - Exit code `0` when the delivery is accepted (also a duplicate or an ignored event), `1` when it is rejected (404, 403, 413, 429, 401), `2` for invalid input (unreadable file, an `--ip` that is no IPv4 or IPv6 address, a `--header` without `Name: Value`).
 
 ```bash
@@ -811,6 +1013,43 @@ echo '{"build": 42}' | php bin/console webhook:deliver ci-builds - --header="X-W
 ```
 
 Like `--secret=<value>`, a `--header` value with a token lands in the shell history and the process list; use it for tests and diagnosis.
+
+### Process commands
+
+`webhook:process:deploy` deploys the [answer process](#answer-process) through the [engine port](#engine-port) to Flowable connections, each connection once. Without options, the targets are the distinct `flowableConnection`s of the active endpoints in the mode `process`; such endpoints without a connection are named in a warning and skipped. With `--endpoint=<slug or UUID>`, the target is the connection of that one endpoint, whatever its mode; without a connection that target fails with `connection_missing`. It is idempotent: where the latest definition of `webhookAnswer` already has the same content, the result is `unchanged` and no new definition version is created, so it can run in every deployment.
+
+```console
+$ php bin/console webhook:process:deploy
+Process definition webhookAnswer (webhook-answer.bpmn20.xml):
+ ---------------------------------------------------------- ------------- ---------- ------------ ------------------------- ---------
+  Connection                                                 Endpoints     Result     Deployment   Definition                Version
+ ---------------------------------------------------------- ------------- ---------- ------------ ------------------------- ---------
+  flowable-main (0193a5c4-7e2b-7c1d-9f3e-2a4b6c8d0e1f)       acme, docs    deployed   12501        webhookAnswer:1:12504     1
+ ---------------------------------------------------------- ------------- ---------- ------------ ------------------------- ---------
+
+ [OK] 1 target(s): 1 deployed, 0 unchanged, 0 failed.
+```
+
+- One row per connection with the endpoints that use it and the result `deployed`, `unchanged` or `failed: <reason category>`; a failed target does not stop the others. The output names only the category, never text of the engine or a secret.
+- Exit code `0` when every target was deployed or unchanged, and when there is no target at all (a note says so, so a deployment pipeline of an installation without process endpoints does not fail); `1` when a target failed, the endpoint of `--endpoint` does not exist or the BPMN resource cannot be read.
+
+`webhook:process:catch-up` runs the [catch-up](#catch-up) once: it starts the routed events without process instance in the configured window whose claim is empty or expired, oldest first, through the starter and not through the transport. `--limit` (`-l`, default 100) caps the number of events; `--dry-run` lists the events a run would start and claims and starts nothing.
+
+```console
+$ php bin/console webhook:process:catch-up
+Routed events without process instance, received 300 to 86400 seconds ago:
+ -------------------------------------- -----------------------------
+  Event                                  Result
+ -------------------------------------- -----------------------------
+  0193a5c4-8a10-7d2e-b1c3-5f6a7b8c9d01   started
+  0193a5c4-9b21-7e3f-a2d4-6e7f8a9b0c12   retrying: engine_unreachable
+ -------------------------------------- -----------------------------
+
+ [WARNING] 2 event(s): 1 started, 0 found existing, 0 nothing to do, 0 claim lost, 0 not recorded, 0 failed, 1 left for the next run.
+```
+
+- The result per event is a start outcome (`started`, `found_existing`, `nothing_to_do`, `claim_lost`, `not_recorded`), `failed: <category>` when the event was set to `failed`, or `retrying: <category>` when it stays `routed` for the next run.
+- Exit code `0` when no event was set to `failed`, also when some stay `routed` after a retryable failure (a warning names the count; a schedule should not alarm on every run while the engine is down) and when there is nothing to catch up; `1` when an event was set to `failed` (an operator has to fix its connection, route or definition; the event is not selected again, so a schedule alarms once per event) or `--limit` is not a positive integer.
 
 ## Writing an own adapter
 
@@ -930,6 +1169,29 @@ Rules for an adapter:
 - Do no processing in the parser; the request path ends with storing and deciding on the event, and source-specific work belongs in a [delivery handler](#delivery-handlers).
 - Add the header that carries the credential to the access-log filter of the reverse proxy and, unless it is one the shipped processor knows, to a redaction processor of the application (see [Log redaction](#log-redaction)).
 
+## Upgrade from 0.3.x
+
+0.4.0 starts the process of routed events; read the upgrade notes of 0.4.0 in [CHANGELOG.md](./CHANGELOG.md) before deploying it. In short:
+
+1. **Run the migrations.** `Dmstr\Webhook\Migrations\Version20261205225504` adds the claim and reference columns to `webhook_event`.
+2. **Define the transport `webhook`** with a durable DSN and consume it with a worker, and **register FlowableBundle** (see [Messenger transport and FlowableBundle](#messenger-transport-and-flowablebundle)).
+3. **Deploy the process definition** with `webhook:process:deploy`, give every endpoint in the mode `process` a Flowable connection, and make the routes name a deployed key in `processDefinitionKey`.
+4. **Schedule the catch-up** (see [Catch-up](#catch-up)).
+5. **Check the events that are `routed` already.** 0.3.x stopped at `routed`. The catch-up starts such events received within `catch_up.max_age` (24 hours by default) before its run, or sets them `failed` where a start cannot work (e.g. `route_missing`, `connection_missing`, `definition_not_deployed`); older ones stay `routed` untouched. List both groups before upgrading, with the cutoff set to the time of the first catch-up run minus `catch_up.max_age`, in UTC:
+
+   ```sql
+   SELECT dedupe_key, type, route, received_at,
+          CASE WHEN received_at >= '2026-12-06 08:00:00'
+               THEN 'started by the catch-up'
+               ELSE 'left untouched' END AS on_upgrade
+   FROM webhook_event
+   WHERE status = 'routed' AND process_instance_id IS NULL
+   ORDER BY received_at;
+   ```
+
+   After the upgrade, `webhook:process:catch-up --dry-run` lists what the next run would start. To avoid the retroactive start, schedule the catch-up only once those events are older than `catch_up.max_age`, or keep `catch_up.max_age` low (at least 601 seconds, above the claim lease) until they are.
+6. **Changed constructors.** Application code that builds `WebhookIntake` itself has to pass a `MessageBusInterface` after `EventRouter`.
+
 ## Upgrade from 0.1.x
 
 0.2.0 breaks 0.1.x installations; read this before deploying it.
@@ -949,7 +1211,9 @@ Rules for an adapter:
 
 ## Not built yet
 
-- Starting the process of a `routed` event (the statuses `started` and `completed`, and the event fields `processInstanceId`, `replyReference` and `error`): the bundle stops at `routed`.
+- A worker of the [answer process](#answer-process) (topics `webhook-answer` and `webhook-error-answer`): a started instance waits at the answer task until the application completes it.
+- The end of a started process on the event: the status `completed` and the event fields `replyReference` and `error` are not set by the bundle; an event stays `started`.
+- A way to start a `failed` event again, or to resolve a `routed` event without a start.
 - Answering in the source on its own: the bundle ships the [GitLab reply client](#gitlab-reply-client), but nothing in the bundle calls it; the application decides when to answer.
 - A detail view of an event with its payload.
 - A retention purge of old events.
@@ -960,7 +1224,7 @@ Rules for an adapter:
 The PHPUnit suites live in this repository (configuration `./phpunit.dist.xml`, PHPUnit 12 or 13):
 
 - `unit` (`./tests/Unit`): no kernel, no database; the intake, the filters, the limiters, the router, the adapters, the console twins and the container wiring against stubs and in-memory doubles (`./tests/Support`).
-- `integration` (`./tests/Integration`): boots the test kernel `./tests/Kernel/TestKernel.php`, a minimal host application with the dependency bundles, header-based test authentication (`X-Test-User`, `X-Test-Roles`) with neutral test roles (`./tests/Kernel/TestRoles.php`, `ROLE_WEBHOOK_ADMIN`) and a test permission voter that maps the bundle's permissions to them, a frozen `clock` (`MockClock`) for the Standard Webhooks replay window, test adapters with an event context, and the log channels `webhook` and `request` in a test log file. Kernel variants cover a host without the `clock` service, without a lock factory, MonologBundle and `http_client`, and the GitLab reply client without its library (simulated by building the bundle with `new OptionalLibraries([Gitlab\Client::class])`), with the adapter `gitlab` disabled, enabled, and with the host's own reply transport. Tests in the group `database` need PostgreSQL or MySQL 8 from `DATABASE_URL` (PostgreSQL by default in `phpunit.dist.xml`; the database name must end with `_test`, because one test drops every table); `./tests/Kernel/TestDatabase.php` creates the schema once per process by running all registered migrations, the bundle's own ones included, and one test runs them on an empty database to prove their order. The same tests run on both platforms; the few statements that cannot be portable branch on the DBAL platform.
+- `integration` (`./tests/Integration`): boots the test kernel `./tests/Kernel/TestKernel.php`, a minimal host application with the dependency bundles, header-based test authentication (`X-Test-User`, `X-Test-Roles`) with neutral test roles (`./tests/Kernel/TestRoles.php`, `ROLE_WEBHOOK_ADMIN`) and a test permission voter that maps the bundle's permissions to them, a frozen `clock` (`MockClock`) for the Standard Webhooks replay window, test adapters with an event context, and the log channels `webhook` and `request` in a test log file. Kernel variants cover a host without the `clock` service, without a lock factory, MonologBundle and `http_client`, and the GitLab reply client without its library (simulated by building the bundle with `new OptionalLibraries([Gitlab\Client::class])`), with the adapter `gitlab` disabled, enabled, and with the host's own reply transport; for the process start, a host with FlowableBundle registered (the Flowable engine port), the in-memory engine `./tests/Support/FakeProcessEngine.php` as the host's engine, the bundle's default transport, and a catch-up window other than the default. The test kernel's transport `webhook` is in memory; `./tests/Support/TransportDrain.php` runs its messages through a real Messenger worker with the retry and failure listeners, and `./tests/Support/RecordingMessageBus.php` records the dispatches of the intake without kernel. Tests in the group `database` need PostgreSQL or MySQL 8 from `DATABASE_URL` (PostgreSQL by default in `phpunit.dist.xml`; the database name must end with `_test`, because one test drops every table); `./tests/Kernel/TestDatabase.php` creates the schema once per process by running all registered migrations, the bundle's own ones included, and one test runs them on an empty database to prove their order. The same tests run on both platforms; the few statements that cannot be portable branch on the DBAL platform.
 
 The intake is covered by a data-driven matrix: each row (`./tests/Support/IntakeCase.php`) is an endpoint configuration, one request and the expected status, reason, route and hand-over in each mode (`./tests/Support/IntakeExpectation.php`). `./tests/Support/IntakeHarness.php` runs a row without kernel and database (the real intake over an in-memory store), the group `database` runs the same rows against the database. The source-neutral rows (`./tests/Support/IntakeMatrix.php`) use the test adapters `./tests/Kernel/ContextTestAdapter.php` (context from the JSON body), `./tests/Kernel/ActorlessTestAdapter.php` (a source without actor and facts) and `./tests/Kernel/FilterAttributesTestAdapter.php` (one declared attribute of each kind). A source adapter with fixtures adds its rows in its own data provider with the same row shape. Its fixtures are YAML files under `./tests/Fixtures/<source>/`, one delivery per file with `origin`, `headers` and `body`, loaded through `./tests/Support/FixtureSet.php`; `origin` is `captured` (a recorded delivery with neutral values), `documented (<source of the shape>)` (built from the source's documentation, every value invented, for a source without recorded deliveries) or `derived from <fixture> (<what changed>)` (single values of another fixture of the same source changed). `./tests/Support/FixtureMatrix.php` turns fixtures into rows with the source's default endpoint and, for a path secret source, the secret path segment of every request; the traits `./tests/Support/FixtureSequenceTests.php` and `./tests/Support/IntakeHarnessSequences.php` run a source's sequences (several deliveries to one endpoint, then the event rows in order) without database, and `./tests/Integration/Intake/IntakeMatrixDatabaseTestCase.php` runs them against the database. Two sources have fixtures: GitLab (`./tests/Support/GitlabFixtures.php`, `./tests/Support/GitlabMatrix.php`), whose fixtures are captured GitLab 15.11 deliveries with neutral values or derived from them, and Basecamp 4 (`./tests/Support/Basecamp4Fixtures.php`, `./tests/Support/Basecamp4Matrix.php`), whose fixtures are all documented or derived, none captured. `./tests/Unit/Fixtures/FixtureAnonymisationTest.php` guards the anonymisation with one definition per source: structural rules on every fixture (only the source's `example.com` hosts, no redaction placeholders, no avatar service, ASCII only, a valid `origin`, the source's headers with fixture values only), and, when the source's environment variable points to a local directory of raw captures (never committed; `WEBHOOK_RAW_CAPTURES_DIR` for GitLab, `WEBHOOK_RAW_CAPTURES_DIR_BASECAMP4` for Basecamp 4), a check that no value of those captures occurs in any fixture of any source; without the variable that check is skipped. `./tests/Unit/Intake/Basecamp4LogTest.php` runs Basecamp 4 deliveries through the intake with a logger without the redaction processor and fails if a raw log record carries the secret path segment, the request path or any text of the payload; a deliberately leaking test adapter proves that the check detects a leak.
 
@@ -975,7 +1239,7 @@ DATABASE_URL='postgresql://app:app@127.0.0.1:5432/webhook_test?serverVersion=16&
 DATABASE_URL='mysql://app:app@127.0.0.1:3306/webhook_test?serverVersion=8.0.40&charset=utf8mb4' vendor/bin/phpunit
 ```
 
-`composer install` needs both `pdo_pgsql` and `pdo_mysql` (development requirements). CI is the GitHub Action `./.github/workflows/tests.yml` (PHP 8.5 with `pdo_pgsql` and `pdo_mysql`), a matrix of two jobs that run both suites including the group `database`: one against the service container `postgres:16`, one against `mysql:8.0` with the character set and collation above.
+`composer install` needs both `pdo_pgsql` and `pdo_mysql` (development requirements). CI is the GitHub Action `./.github/workflows/tests.yml` (PHP 8.5 with `pdo_pgsql` and `pdo_mysql`), a matrix of four jobs that run both suites including the group `database`: against the service container `postgres:16` and against `mysql:8.0` with the character set and collation above, each with both bounds of `dmstr/flowable-bundle`, 0.12.1 and 0.14.0. Without a `composer.lock` in the repository the install resolves the highest allowed versions; a partial `composer update dmstr/flowable-bundle --with dmstr/flowable-bundle:<version>` then pins the version of the job, and the job fails when `composer show` reports another one.
 
 ## License
 
@@ -989,3 +1253,4 @@ MIT, see [LICENSE](LICENSE).
 <!-- - revised 2026-12-03 (GitLab adapter: section, table row, mention rule, dedupe key, fixtures and guard) -->
 <!-- - revised 2026-12-03 (Basecamp 4 adapter: section, table row, config, verifyPathSecret(), fixture origins, anonymisation per source, log test) -->
 <!-- - revised 2026-12-04 (GitLab reply client: section, optional packages, registration, transport, connection contract, errors; not built yet, tests) -->
+<!-- - revised 2026-12-06 (0.4.0: process start of routed events, transport and FlowableBundle wiring, process variables, reason categories, engine port, answer process, catch-up, process commands, event references, upgrade from 0.3.x, CI matrix over the flowable-bundle bounds) -->

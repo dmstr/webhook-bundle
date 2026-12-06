@@ -14,13 +14,16 @@ use Dmstr\Webhook\Entity\WebhookEndpoint;
 use Dmstr\Webhook\Entity\WebhookEvent;
 use Dmstr\Webhook\Model\EventDisposition;
 use Dmstr\Webhook\Model\IgnoreReason;
+use Dmstr\Webhook\Process\Start\StartProcess;
 use Dmstr\Webhook\Routing\EventRouter;
 use Dmstr\Webhook\Secret\WebhookEndpointSecrets;
 use Doctrine\ORM\EntityManagerInterface;
 use Psr\Log\LoggerInterface;
 use Symfony\Component\DependencyInjection\Attribute\Autowire;
 use Symfony\Component\HttpFoundation\Request;
+use Symfony\Component\Messenger\MessageBusInterface;
 use Symfony\Component\RemoteEvent\RemoteEvent;
+use Symfony\Component\Uid\Uuid;
 use Symfony\Component\Webhook\Exception\RejectWebhookException;
 
 /**
@@ -49,6 +52,8 @@ use Symfony\Component\Webhook\Exception\RejectWebhookException;
  *
  *  a. {@see EventFilter::decide()}. A rejected event is inserted directly
  *     as `ignored` with the reason (one write); a duplicate writes nothing.
+ *     Every insert carries the references of the context (project, target,
+ *     note, discussion; identifiers only).
  *  b. Mode `handler`: inserted as `received` (one write) and, when new,
  *     queued for the delivery handlers with its payload unchanged; the
  *     handlers set the terminal status ({@see EventStatusTransition}).
@@ -58,13 +63,23 @@ use Symfony\Component\Webhook\Exception\RejectWebhookException;
  *     {@see EventRouter::route()}: `routed` with the route id, or `ignored`
  *     (`no_route`, the budget is used). One conditional update after the
  *     insert ({@see EventStore::transition()}), so at most two writes.
+ *     An event that became `routed` is queued for its process start: one
+ *     {@see StartProcess} message (the event id only) on the message bus,
+ *     routed to the transport {@see \Dmstr\Webhook\WebhookBundle::TRANSPORT},
+ *     which is never synchronous; the process engine is never called here.
  *     Nothing of this mode reaches a delivery handler.
  *
  * Each `ignored` or `routed` decision writes one `info` line on the channel
  * `webhook` (slug, event id, type, status, reason, route, delivery id;
  * never the payload). The request path does the lookup, the verification,
- * the filter, the limiter and the routing, and at most two writes per
- * event; no other I/O.
+ * the filter, the limiter and the routing, at most two writes per event and,
+ * for a routed event, the dispatch of one message; no other I/O.
+ *
+ * A dispatch that fails (e.g. the transport is down) does not fail the
+ * delivery: the event stays `routed` without process instance, where the
+ * catch-up of routed events picks it up later, and one `warning` line on
+ * the channel `webhook` names slug, event id, delivery id and the class of
+ * the failure (never its message, which may name the transport's DSN).
  */
 final readonly class WebhookIntake
 {
@@ -86,6 +101,9 @@ final readonly class WebhookIntake
     /** The `info` line of an event the intake ignored or routed. */
     public const string DECISION_MESSAGE = 'Webhook event {status}.';
 
+    /** The `warning` line of a routed event whose start message could not be dispatched. */
+    public const string START_NOT_QUEUED_MESSAGE = 'Webhook event routed, its process start not queued.';
+
     private const int MAX_LOGGED_LENGTH = 255;
 
     public function __construct(
@@ -98,6 +116,7 @@ final readonly class WebhookIntake
         private EventFilter $filter,
         private ActorRateLimiter $actorRateLimiter,
         private EventRouter $router,
+        private MessageBusInterface $bus,
         private LoggerInterface $webhookLogger,
         #[Autowire(param: 'dmstr_webhook.body_cap')]
         private int $defaultBodyCap,
@@ -169,7 +188,7 @@ final readonly class WebhookIntake
         // a. Filter: an ignored event is written once, with its reason.
         $reason = $this->filter->decide($endpoint, $context);
         if (null !== $reason) {
-            $eventId = $this->events->insert($endpoint, $event, $source, $request->getContent(), WebhookEvent::STATUS_IGNORED, $reason->value);
+            $eventId = $this->events->insert($endpoint, $event, $source, $request->getContent(), WebhookEvent::STATUS_IGNORED, $reason->value, $context);
             if (null === $eventId) {
                 return new EventDisposition($type, $dedupeKey);
             }
@@ -177,7 +196,7 @@ final readonly class WebhookIntake
             return $this->decided($request, $endpoint, new EventDisposition($type, $dedupeKey, $eventId, WebhookEvent::STATUS_IGNORED, $reason));
         }
 
-        $eventId = $this->events->insert($endpoint, $event, $source, $request->getContent());
+        $eventId = $this->events->insert($endpoint, $event, $source, $request->getContent(), context: $context);
         if (null === $eventId) {
             return new EventDisposition($type, $dedupeKey);
         }
@@ -207,9 +226,33 @@ final readonly class WebhookIntake
         }
 
         $routeId = $route?->getId()->toRfc4122();
-        $this->events->transition($eventId, WebhookEvent::STATUS_ROUTED, null, $routeId);
+        $routed = $this->events->transition($eventId, WebhookEvent::STATUS_ROUTED, null, $routeId);
 
-        return $this->decided($request, $endpoint, new EventDisposition($type, $dedupeKey, $eventId, WebhookEvent::STATUS_ROUTED, route: $routeId));
+        $disposition = $this->decided($request, $endpoint, new EventDisposition($type, $dedupeKey, $eventId, WebhookEvent::STATUS_ROUTED, route: $routeId));
+        if ($routed) {
+            $this->queueStart($request, $endpoint, $eventId);
+        }
+
+        return $disposition;
+    }
+
+    /**
+     * Dispatches the {@see StartProcess} message of an event that became
+     * `routed`. A failed dispatch leaves the event `routed` for the catch-up
+     * and writes one `warning` line; the delivery is accepted all the same.
+     */
+    private function queueStart(Request $request, WebhookEndpoint $endpoint, Uuid $eventId): void
+    {
+        try {
+            $this->bus->dispatch(new StartProcess($eventId->toRfc4122()));
+        } catch (\Throwable $e) {
+            $this->webhookLogger->warning(self::START_NOT_QUEUED_MESSAGE, [
+                'slug' => $endpoint->getSlug(),
+                'event_id' => $eventId->toRfc4122(),
+                'delivery_id' => self::deliveryId($request),
+                'exception_class' => get_debug_type($e),
+            ]);
+        }
     }
 
     /** The `info` line of an ignored or routed event; never the payload. */
@@ -310,3 +353,5 @@ final readonly class WebhookIntake
 
 // - revised 2026-12-03 (endpoint handle request attribute for adapters)
 // - revised 2026-12-03 (endpoint modes: filter, insert with final status, rate limit per actor, routing, hand-off only in mode handler)
+// - revised 2026-12-05 (references of the event context passed to the insert)
+// - revised 2026-12-05 (process start: one StartProcess message per routed event, a failed dispatch only logged)
