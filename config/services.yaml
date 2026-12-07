@@ -45,6 +45,9 @@ services:
             # Reply clients on optional libraries (e.g. m4tthumphrey/php-gitlab-api);
             # registered by WebhookBundle only when their library is installed.
             - '../src/Reply/'
+            # Answer ports (agent, reply) and their implementations; optional,
+            # registered explicitly by WebhookBundle.
+            - '../src/Answer/'
             # Process engine port: value objects, enums, the exception and the
             # guard, and the two implementations, of which WebhookBundle
             # registers one (FlowableProcessEngine only with FlowableBundle);
@@ -128,3 +131,4 @@ services:
 # - revised 2026-12-05 (answer process constants excluded from discovery)
 # - revised 2026-12-05 (process start: value objects excluded from discovery, clock of the starter)
 # - revised 2026-12-06 (process start catch-up: result excluded from discovery, clock and window of the service)
+# - revised 2026-12-07 (answer ports: src/Answer/ excluded from discovery)
