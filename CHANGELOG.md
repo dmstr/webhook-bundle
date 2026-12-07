@@ -4,7 +4,7 @@
 
 All notable changes to this bundle. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/) and come from the Git tags.
 
-## [0.5.0] - Unreleased
+## [0.5.0] - 2026-12-07
 
 Started events can be answered: the optional answer worker serves the two external worker tasks of the shipped answer process, runs the route's agent on the note that triggered the event, posts the sanitized answer to GitLab and ends the event `completed` with the reference of the posted note, or posts a short error answer and ends it `failed` with a reason category. It is registered only where an agent and a reply port exist; without them nothing changes. Action is needed on upgrade: a migration, and, to answer, an agent, the tool map, the worker process and a check of the instances that already wait at the answer task. No public API breaks; an application that serves the answer topics with a handler of its own has to remove it before the bundle's handlers are registered (see Upgrade notes).
 
@@ -255,3 +255,4 @@ Initial public release.
 <!-- - revised 2026-12-06 (0.4.0, unreleased: process start of routed events, engine port, answer process, catch-up, upgrade notes with the check query) -->
 <!-- - revised 2026-12-06 (0.4.0: release date) -->
 <!-- - revised 2026-12-07 (answer worker, 0.5.0) -->
+<!-- - revised 2026-12-07 (0.5.0: release date) -->
