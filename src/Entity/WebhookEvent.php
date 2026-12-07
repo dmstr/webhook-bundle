@@ -32,6 +32,11 @@ use Symfony\Component\Uid\Uuid;
  * through DBAL (see the column constants) and treats a unique violation as a
  * duplicate.
  *
+ * The answer of a started event (mode `process`) is claimed per attempt
+ * through `answerClaimedAt` (a lease, the status stays `started`) and
+ * counted in `answerAttempts`; it ends with `replyReference` (`completed`)
+ * or a reason category (`failed`).
+ *
  * The raw payload is in no serialization group: neither the list nor the
  * item response contains it. Events are not audited, they are the trail
  * themselves. Read-only; all operations require `webhook:event:read`.
@@ -48,7 +53,7 @@ use Symfony\Component\Uid\Uuid;
     ],
     routePrefix: '/admin',
     description: <<<'MD'
-        A webhook event is one accepted delivery to a **WebhookEndpoint**: when it arrived, its CloudEvents source and type, the key it was deduplicated by, how far its processing got (status, reason, route, start claim, process instance, posted answer, error), and the objects in the source it is about (project, target, note, discussion: kind and id each, never their text).
+        A webhook event is one accepted delivery to a **WebhookEndpoint**: when it arrived, its CloudEvents source and type, the key it was deduplicated by, how far its processing got (status, reason, route, start claim, process instance, answer claim and attempts, posted answer, error), and the objects in the source it is about (project, target, note, discussion: kind and id each, never their text).
 
         Read-only. The raw payload is not part of the response.
         MD,
@@ -169,6 +174,23 @@ class WebhookEvent
     #[ApiProperty(description: 'When a start attempt last claimed the routed event; null while none did.')]
     #[Groups([self::GROUP_LIST])]
     private ?\DateTimeImmutable $startClaimedAt = null;
+
+    /**
+     * The answer attempt that claimed the started event (mode `process`):
+     * when it claimed it. The event stays `started` until the answer is
+     * recorded or the answer path gives up; a claim older than the lease may
+     * be taken over. Null while no attempt holds the event.
+     */
+    #[ORM\Column(name: 'answer_claimed_at', type: Types::DATETIMETZ_IMMUTABLE, nullable: true)]
+    #[ApiProperty(description: 'When an answer attempt last claimed the started event; null while none holds it.')]
+    #[Groups([self::GROUP_LIST])]
+    private ?\DateTimeImmutable $answerClaimedAt = null;
+
+    /** How many answer attempts claimed the event; each claim counts one. */
+    #[ORM\Column(name: 'answer_attempts', type: Types::INTEGER, options: ['default' => 0])]
+    #[ApiProperty(description: 'How many answer attempts claimed the started event; 0 while none did.')]
+    #[Groups([self::GROUP_LIST])]
+    private int $answerAttempts = 0;
 
     /*
      * The references of the event context ({@see \Dmstr\Webhook\Model\EventContext}),
@@ -350,6 +372,16 @@ class WebhookEvent
         return $this->startClaimedAt;
     }
 
+    public function getAnswerClaimedAt(): ?\DateTimeImmutable
+    {
+        return $this->answerClaimedAt;
+    }
+
+    public function getAnswerAttempts(): int
+    {
+        return $this->answerAttempts;
+    }
+
     public function getProjectKind(): ?string
     {
         return $this->projectKind;
@@ -416,3 +448,4 @@ class WebhookEvent
 
 // - revised 2026-12-03 (status handled, route holds the id of the matching route)
 // - revised 2026-12-05 (target reference of the event context and start claim timestamp)
+// - revised 2026-12-07 (answer claim timestamp and answer attempt counter)

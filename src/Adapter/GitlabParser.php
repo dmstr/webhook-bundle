@@ -66,9 +66,13 @@ use Symfony\Component\Webhook\Exception\RejectWebhookException;
  *
  * Event time: `object_attributes.updated_at` of a note or merge request;
  * none for a tag push.
+ *
+ * Text of the triggering note ({@see TriggeringNoteTextInterface}): the
+ * raw `object_attributes.note` of a stored payload with `object_kind`
+ * `note`, unmodified.
  */
 #[AsWebhookAdapter(self::SOURCE)]
-final class GitlabParser extends AbstractWebhookParser
+final class GitlabParser extends AbstractWebhookParser implements TriggeringNoteTextInterface
 {
     public const string SOURCE = 'gitlab';
     public const string TOKEN_HEADER = 'X-Gitlab-Token';
@@ -133,6 +137,23 @@ final class GitlabParser extends AbstractWebhookParser
             [self::HOOK_TAG_PUSH, 'tag_push'] => self::tagPush($request, $payload),
             default => null,
         };
+    }
+
+    public function triggeringNoteText(string $payload): ?string
+    {
+        try {
+            $decoded = json_decode($payload, true, 512, \JSON_THROW_ON_ERROR);
+        } catch (\JsonException) {
+            return null;
+        }
+        if (!\is_array($decoded) || 'note' !== ($decoded['object_kind'] ?? null)) {
+            return null;
+        }
+
+        $text = self::map($decoded, 'object_attributes')['note'] ?? null;
+
+        // Whitespace-only counts as no text, Unicode spaces included (JSON is valid UTF-8).
+        return \is_string($text) && 1 === preg_match('/[^\s\p{Z}\x{200B}\x{FEFF}]/u', $text) ? $text : null;
     }
 
     /**
@@ -339,3 +360,5 @@ final class GitlabParser extends AbstractWebhookParser
         return \is_string($value) && '' !== $value ? mb_substr($value, 0, WebhookEvent::MAX_DEDUPE_KEY_LENGTH) : null;
     }
 }
+
+// - revised 2026-12-07 (capability TriggeringNoteTextInterface)

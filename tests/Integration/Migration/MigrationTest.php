@@ -33,6 +33,8 @@ use Symfony\Component\Uid\Uuid;
  * down() removes the column and `webhook_route` again.
  * `Version20261205225504` runs on a table with an event: the event keeps
  * its row with the new columns null, and down() removes the columns again.
+ * `Version20261207120000` runs on a table with an event: the event gets no
+ * answer claim and the attempt counter 0, and down() removes both columns.
  * Each migration run boots a new kernel: Doctrine Migrations freezes a
  * migration instance after it ran once.
  */
@@ -56,12 +58,14 @@ final class MigrationTest extends KernelTestCase
         'discussion_kind',
         'discussion_id',
     ];
+    private const string ANSWER_COLUMNS_MIGRATION = 'Dmstr\\Webhook\\Migrations\\Version20261207120000';
 
     private const array MIGRATIONS = [
         'Dmstr\\Webhook\\Migrations\\Version20261127220000',
         'Dmstr\\Webhook\\Migrations\\Version20261201180000',
         'Dmstr\\Webhook\\Migrations\\Version20261203182500',
         'Dmstr\\Webhook\\Migrations\\Version20261205225504',
+        'Dmstr\\Webhook\\Migrations\\Version20261207120000',
     ];
 
     public function testMigrationsRunOnAnEmptyDatabaseInBundleOrder(): void
@@ -172,6 +176,47 @@ final class MigrationTest extends KernelTestCase
         }
     }
 
+    public function testExistingEventsGetNoAnswerClaimAndZeroAttemptsAndDownRemovesThem(): void
+    {
+        TestDatabase::run(self::bootKernel(), self::EVENT_COLUMNS_MIGRATION);
+
+        $connection = TestDatabase::connection(self::bootKernel());
+        $table = $connection->createSchemaManager()->introspectTable('webhook_event');
+        self::assertFalse($table->hasColumn('answer_claimed_at'));
+        self::assertFalse($table->hasColumn('answer_attempts'));
+        $endpointId = self::insertEndpoint($connection, self::SLUG_PREFIX.'answers', 'process');
+        $eventId = TestDatabase::insertEvent($connection, $endpointId, 'existing-answer-event');
+
+        try {
+            TestDatabase::run(self::bootKernel());
+
+            $connection = TestDatabase::connection(self::bootKernel());
+            self::assertContains(self::ANSWER_COLUMNS_MIGRATION, $connection->fetchFirstColumn('SELECT version FROM doctrine_migration_versions'));
+            $table = $connection->createSchemaManager()->introspectTable('webhook_event');
+            self::assertFalse($table->getColumn('answer_claimed_at')->getNotnull());
+            self::assertNull($table->getColumn('answer_claimed_at')->getDefault());
+            self::assertTrue($table->getColumn('answer_attempts')->getNotnull());
+            self::assertSame('0', (string) $table->getColumn('answer_attempts')->getDefault());
+            $row = $connection->fetchAssociative('SELECT answer_claimed_at, answer_attempts FROM webhook_event WHERE id = ?', [$eventId], ['uuid']);
+            self::assertIsArray($row);
+            self::assertNull($row['answer_claimed_at']);
+            self::assertSame(0, (int) $row['answer_attempts']);
+
+            TestDatabase::run(self::bootKernel(), self::EVENT_COLUMNS_MIGRATION);
+
+            $connection = TestDatabase::connection(self::bootKernel());
+            self::assertNotContains(self::ANSWER_COLUMNS_MIGRATION, $connection->fetchFirstColumn('SELECT version FROM doctrine_migration_versions'));
+            $table = $connection->createSchemaManager()->introspectTable('webhook_event');
+            self::assertFalse($table->hasColumn('answer_claimed_at'));
+            self::assertFalse($table->hasColumn('answer_attempts'));
+            self::assertSame(1, (int) $connection->fetchOne('SELECT count(*) FROM webhook_event WHERE id = ?', [$eventId], ['uuid']));
+        } finally {
+            // Leave the database fully migrated and without the endpoint.
+            TestDatabase::run(self::bootKernel());
+            TestDatabase::removeEndpoints(TestDatabase::connection(self::bootKernel()), self::SLUG_PREFIX);
+        }
+    }
+
     /**
      * An endpoint row through DBAL: the columns of `Version20261127220000`
      * (as 0.1.x stored it), plus `mode` when given. Returns its id
@@ -222,3 +267,4 @@ final class MigrationTest extends KernelTestCase
 
 // - revised 2026-12-03 (endpoint mode migration on existing rows, up and down; webhook_route)
 // - revised 2026-12-05 (start claim and reference columns on an existing event, up and down)
+// - revised 2026-12-07 (answer claim and attempt counter on an existing event, up and down)

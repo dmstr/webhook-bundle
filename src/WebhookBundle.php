@@ -9,8 +9,19 @@ namespace Dmstr\Webhook;
 use Dmstr\Flowable\FlowableBundle;
 use Dmstr\Webhook\Adapter\AsWebhookAdapter;
 use Dmstr\Webhook\Adapter\GitlabParser;
+use Dmstr\Webhook\Answer\Agent\AnswerAgentInterface;
+use Dmstr\Webhook\Answer\Agent\Neuron\NeuronAnswerAgent;
+use Dmstr\Webhook\Answer\AnswerEventsInterface;
+use Dmstr\Webhook\Answer\AnswerHandler;
+use Dmstr\Webhook\Answer\AnswerJobSteps;
+use Dmstr\Webhook\Answer\AnswerSanitizer;
+use Dmstr\Webhook\Answer\DoctrineAnswerEvents;
+use Dmstr\Webhook\Answer\ErrorAnswerHandler;
+use Dmstr\Webhook\Answer\Reply\AnswerReplyPortInterface;
+use Dmstr\Webhook\Answer\Reply\Gitlab\GitlabAnswerReplyPort;
 use Dmstr\Webhook\DependencyInjection\Compiler\RemoveDisabledAdaptersPass;
 use Dmstr\Webhook\DependencyInjection\Compiler\RemoveReplyClientsWithoutTransportPass;
+use Dmstr\Webhook\DependencyInjection\Compiler\ResolveAnswerWorkerPass;
 use Dmstr\Webhook\DependencyInjection\OptionalLibraries;
 use Dmstr\Webhook\Intake\DeliveryHandlerInterface;
 use Dmstr\Webhook\Process\Flowable\FlowableProcessEngine;
@@ -29,6 +40,7 @@ use Symfony\Component\DependencyInjection\Loader\Configurator\ContainerConfigura
 use Symfony\Component\HttpKernel\Bundle\AbstractBundle;
 
 use function Symfony\Component\DependencyInjection\Loader\Configurator\service;
+use function Symfony\Component\DependencyInjection\Loader\Configurator\tagged_iterator;
 
 /**
  * Incoming webhooks: one {@see Entity\WebhookEndpoint} per URL slug and
@@ -115,12 +127,36 @@ use function Symfony\Component\DependencyInjection\Loader\Configurator\service;
  *    The bundle ships no schedule: the application runs
  *    {@see ProcessStartCatchUp::run()} itself (e.g. from a Scheduler
  *    message handler).
+ *  - `answer.claim_lease`, `answer.max_attempts`, `answer.retry_delay`,
+ *    `answer.tool_project_arguments`: the settings of the answer worker,
+ *    bound to the arguments of the same name of {@see AnswerHandler} (and
+ *    `claim_lease` of {@see ErrorAnswerHandler}); not published as
+ *    parameters. The tool map is empty by default and the bundle ships no
+ *    tool names: an empty map refuses every tool call of the agent.
+ *
+ * The answer worker (optional; external worker handlers of the topics
+ * `webhook-answer` and `webhook-error-answer` of the shipped BPMN,
+ * {@see AnswerHandler}, {@see ErrorAnswerHandler}): FlowableBundle's
+ * runner picks the handlers up through the autoconfiguration of its
+ * handler interface. They are in the container only when an agent and a
+ * reply port are there ({@see ResolveAnswerWorkerPass}):
+ *  - the agent is the service {@see AnswerAgentInterface}: the host's own
+ *    definition or alias of that id wins; otherwise {@see NeuronAnswerAgent}
+ *    when dmstr/neuron-ai-bundle is installed, its bundle is registered in the
+ *    kernel and its `AgentRunner` and `AgentReferenceResolver` services exist
+ *    ({@see self::loadsNeuronAgent()}, the services checked by the pass);
+ *  - reply ports are the services tagged {@see self::ANSWER_REPLY_PORT_TAG}
+ *    (every autoconfigured {@see AnswerReplyPortInterface}, so a host adds
+ *    its own); the bundle's {@see GitlabAnswerReplyPort} is registered
+ *    exactly with the GitLab reply client, and removed with it.
  */
 final class WebhookBundle extends AbstractBundle
 {
     public const string ADAPTER_TAG = 'dmstr_webhook.adapter';
     /** Tag of the {@see DeliveryHandlerInterface} services (autoconfigured). */
     public const string DELIVERY_HANDLER_TAG = 'dmstr_webhook.delivery_handler';
+    /** Tag of the {@see AnswerReplyPortInterface} services of the answer worker (autoconfigured). */
+    public const string ANSWER_REPLY_PORT_TAG = 'dmstr_webhook.answer_reply_port';
     public const string LOG_CHANNEL = 'webhook';
     /** Source that is enabled unless the configuration switches it off. */
     public const string DEFAULT_ADAPTER = 'passthrough';
@@ -141,6 +177,12 @@ final class WebhookBundle extends AbstractBundle
      * not durable, see the class comment.
      */
     public const string DEFAULT_TRANSPORT_DSN = 'in-memory://';
+    /**
+     * The bundle class of dmstr/neuron-ai-bundle, the package of the default
+     * answer agent: its marker for {@see OptionalLibraries} and its entry in
+     * `kernel.bundles`. A string, because the package is only suggested.
+     */
+    public const string NEURON_BUNDLE = 'Dmstr\\NeuronAiBundle\\DmstrNeuronAiBundle';
 
     protected string $extensionAlias = 'dmstr_webhook';
 
@@ -197,7 +239,55 @@ final class WebhookBundle extends AbstractBundle
                         ->thenInvalid('The age limit max_age must be greater than the lease of a start claim ('.ProcessStarter::LEASE_SECONDS.' seconds), or an event whose start attempt died is never caught up: %s.')
                     ->end()
                 ->end()
+                ->arrayNode('answer')
+                    ->info('Settings of the answer worker (external worker handlers of the topics webhook-answer and webhook-error-answer).')
+                    ->addDefaultsIfNotSet()
+                    ->children()
+                        ->integerNode('claim_lease')
+                            ->info('Seconds the answer claim of an event blocks other attempts; the claim of an attempt that died expires after it.')
+                            ->min(1)
+                            ->defaultValue(AnswerHandler::DEFAULT_CLAIM_LEASE)
+                        ->end()
+                        ->integerNode('max_attempts')
+                            ->info('Attempts per event; the last one gives up with the BPMN error (error answer) instead of a retry.')
+                            ->min(1)
+                            ->defaultValue(AnswerHandler::DEFAULT_MAX_ATTEMPTS)
+                        ->end()
+                        ->integerNode('retry_delay')
+                            ->info('Seconds before the engine retries a failed attempt.')
+                            ->min(0)
+                            ->defaultValue(AnswerHandler::DEFAULT_RETRY_DELAY)
+                        ->end()
+                        ->arrayNode('tool_project_arguments')
+                            ->info('Map tool name => name of the argument that carries the project, e.g. {"gitlab.get_issue": "project_id"}: the agent may call only these tools, and only with the project of the event in that argument. Tool names are kept verbatim; names and arguments are non-empty strings. Empty by default and no tool names are shipped: an empty map refuses every tool call (fail-closed).')
+                            ->useAttributeAsKey('tool')
+                            ->normalizeKeys(false)
+                            ->scalarPrototype()->end()
+                            ->defaultValue([])
+                            ->validate()
+                                ->ifTrue(static fn (array $map): bool => !self::isToolMap($map))
+                                ->thenInvalid('tool_project_arguments maps tool names to the names of the argument that carries the project, both non-empty strings: %s.')
+                            ->end()
+                        ->end()
+                    ->end()
+                ->end()
             ->end();
+    }
+
+    /**
+     * Whether every key and every value of $map is a non-empty string.
+     *
+     * @param array<mixed> $map
+     */
+    private static function isToolMap(array $map): bool
+    {
+        foreach ($map as $tool => $argument) {
+            if (!\is_string($tool) || '' === $tool || !\is_string($argument) || '' === $argument) {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     public function prependExtension(ContainerConfigurator $container, ContainerBuilder $builder): void
@@ -247,7 +337,7 @@ final class WebhookBundle extends AbstractBundle
     }
 
     /**
-     * @param array{adapters: array<string, bool>, body_cap: int, rate_limit: int, catch_up: array{min_age: int, max_age: int}} $config
+     * @param array{adapters: array<string, bool>, body_cap: int, rate_limit: int, catch_up: array{min_age: int, max_age: int}, answer: array{claim_lease: int, max_attempts: int, retry_delay: int, tool_project_arguments: array<string, string>}} $config
      */
     public function loadExtension(array $config, ContainerConfigurator $container, ContainerBuilder $builder): void
     {
@@ -272,6 +362,8 @@ final class WebhookBundle extends AbstractBundle
 
         $builder->registerForAutoconfiguration(DeliveryHandlerInterface::class)
             ->addTag(self::DELIVERY_HANDLER_TAG);
+        $builder->registerForAutoconfiguration(AnswerReplyPortInterface::class)
+            ->addTag(self::ANSWER_REPLY_PORT_TAG);
 
         $container->import(__DIR__.'/../config/services.yaml');
 
@@ -283,7 +375,15 @@ final class WebhookBundle extends AbstractBundle
             $services->set(GitlabReplyClient::class)
                 ->autowire()
                 ->arg('$httpClient', service(self::REPLY_HTTP_CLIENT));
+            // The answer worker's reply port over the client (tagged through
+            // autoconfiguration); removed with the client
+            // (ResolveAnswerWorkerPass).
+            $services->set(GitlabAnswerReplyPort::class)
+                ->autowire()
+                ->autoconfigure();
         }
+
+        $this->loadAnswerWorker($config['answer'], $container, $builder);
 
         // The process engine port: one implementation, the alias of the
         // interface points to it. FlowableProcessEngine takes the
@@ -324,15 +424,100 @@ final class WebhookBundle extends AbstractBundle
     }
 
     /**
-     * Whether FlowableBundle is registered in the kernel (parameter
-     * `kernel.bundles`): only then are its client locator and the channel
-     * `flowable` it binds there. Installed is not enough.
+     * The answer worker: the handlers and their collaborators with the
+     * settings of `dmstr_webhook.answer`, and the Neuron agent as the
+     * default {@see AnswerAgentInterface} where {@see self::loadsNeuronAgent()}.
+     * All of it is removed again unless an agent and a reply port exist at
+     * compile time ({@see ResolveAnswerWorkerPass}). The handlers are
+     * autoconfigured, so FlowableBundle tags them for its runner.
+     *
+     * @param array{claim_lease: int, max_attempts: int, retry_delay: int, tool_project_arguments: array<string, string>} $answer
+     */
+    private function loadAnswerWorker(array $answer, ContainerConfigurator $container, ContainerBuilder $builder): void
+    {
+        $services = $container->services()
+            ->defaults()
+            ->autowire()
+            ->autoconfigure();
+
+        $services->set(AnswerSanitizer::class);
+        $services->set(DoctrineAnswerEvents::class);
+        $services->alias(AnswerEventsInterface::class, DoctrineAnswerEvents::class);
+        // The clock as for the process start; the channel `webhook` autowired.
+        $services->set(AnswerJobSteps::class)
+            ->arg('$replyPorts', tagged_iterator(self::ANSWER_REPLY_PORT_TAG))
+            ->arg('$clock', service('clock')->ignoreOnInvalid());
+        $services->set(AnswerHandler::class)
+            ->arg('$claimLease', $answer['claim_lease'])
+            ->arg('$maxAttempts', $answer['max_attempts'])
+            ->arg('$retryDelay', $answer['retry_delay'])
+            // Escaped: tool names are kept verbatim, a `%` is no parameter.
+            ->arg('$toolProjectArguments', self::escapeParameters($answer['tool_project_arguments']));
+        $services->set(ErrorAnswerHandler::class)
+            ->arg('$claimLease', $answer['claim_lease']);
+
+        // The default agent. A host's own definition or alias of the
+        // interface wins over this alias (its configuration is merged after
+        // the extensions'), as for the process engine port.
+        if ($this->loadsNeuronAgent($builder)) {
+            $services->set(NeuronAnswerAgent::class)
+                ->arg('$agents', service(ResolveAnswerWorkerPass::NEURON_AGENT_RESOLVER))
+                ->arg('$runner', service(ResolveAnswerWorkerPass::NEURON_AGENT_RUNNER));
+            $services->alias(AnswerAgentInterface::class, NeuronAnswerAgent::class);
+        }
+    }
+
+    /**
+     * Whether the Neuron agent is registered: dmstr/neuron-ai-bundle is
+     * installed ({@see OptionalLibraries}) and its bundle is registered in
+     * the kernel. Its services are checked at compile time
+     * ({@see ResolveAnswerWorkerPass}), because that bundle's extension may
+     * load after this one.
+     */
+    private function loadsNeuronAgent(ContainerBuilder $builder): bool
+    {
+        return $this->optionalLibraries->installed(self::NEURON_BUNDLE) && self::registersBundle($builder, self::NEURON_BUNDLE);
+    }
+
+    /**
+     * $map with every `%` of its keys and values doubled, so that the
+     * container resolves no parameter placeholder in it.
+     *
+     * @param array<string, string> $map
+     *
+     * @return array<string, string>
+     */
+    private static function escapeParameters(array $map): array
+    {
+        $escaped = [];
+        foreach ($map as $key => $value) {
+            $escaped[str_replace('%', '%%', $key)] = str_replace('%', '%%', $value);
+        }
+
+        return $escaped;
+    }
+
+    /**
+     * Whether FlowableBundle is registered in the kernel: only then are its
+     * client locator and the channel `flowable` it binds there. Installed is
+     * not enough.
      */
     private static function registersFlowableEngine(ContainerBuilder $builder): bool
     {
+        return self::registersBundle($builder, FlowableBundle::class);
+    }
+
+    /**
+     * Whether the bundle class is registered in the kernel (parameter
+     * `kernel.bundles`).
+     *
+     * @param class-string|string $bundleClass
+     */
+    private static function registersBundle(ContainerBuilder $builder, string $bundleClass): bool
+    {
         $bundles = $builder->hasParameter('kernel.bundles') ? $builder->getParameter('kernel.bundles') : [];
 
-        return \is_array($bundles) && \in_array(FlowableBundle::class, $bundles, true);
+        return \is_array($bundles) && \in_array($bundleClass, $bundles, true);
     }
 
     /**
@@ -359,6 +544,11 @@ final class WebhookBundle extends AbstractBundle
         // After the extensions are loaded (FrameworkBundle's `http_client`
         // included), before references are checked.
         $container->addCompilerPass(new RemoveReplyClientsWithoutTransportPass(), PassConfig::TYPE_BEFORE_OPTIMIZATION, 0);
+        // After the pass above (a reply port goes with its client) and after
+        // the autoconfiguration that tags reply ports and handlers (priority
+        // 100), before the tagged iterators are resolved (optimization
+        // passes) and before the kernel's own pass (priority -10000).
+        $container->addCompilerPass(new ResolveAnswerWorkerPass(), PassConfig::TYPE_BEFORE_OPTIMIZATION, -10);
     }
 }
 
@@ -370,3 +560,4 @@ final class WebhookBundle extends AbstractBundle
 // - revised 2026-12-05 (process engine port: Flowable implementation only with FlowableBundle, missing implementation otherwise)
 // - revised 2026-12-05 (process start: Messenger transport and routing prepended, class doc)
 // - revised 2026-12-06 (process start catch-up: configuration of its window)
+// - revised 2026-12-07 (answer worker: configuration node, conditional registration of handlers, reply port and Neuron agent)

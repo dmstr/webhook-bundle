@@ -7,16 +7,28 @@ declare(strict_types=1);
 namespace Dmstr\Webhook\Tests\Integration;
 
 use Dmstr\Flowable\FlowableBundle;
+use Dmstr\Flowable\Worker\ExternalWorkerHandlerRegistry;
 use Dmstr\Webhook\Adapter\Basecamp4Parser;
 use Dmstr\Webhook\Adapter\GitlabParser;
 use Dmstr\Webhook\Adapter\StandardWebhooksParser;
 use Dmstr\Webhook\Adapter\WebhookAdapterRegistry;
+use Dmstr\Webhook\Answer\Agent\AnswerAgentInterface;
+use Dmstr\Webhook\Answer\Agent\Neuron\NeuronAnswerAgent;
+use Dmstr\Webhook\Answer\AnswerEventsInterface;
+use Dmstr\Webhook\Answer\AnswerHandler;
+use Dmstr\Webhook\Answer\AnswerJobSteps;
+use Dmstr\Webhook\Answer\AnswerSanitizer;
+use Dmstr\Webhook\Answer\DoctrineAnswerEvents;
+use Dmstr\Webhook\Answer\ErrorAnswerHandler;
+use Dmstr\Webhook\Answer\Reply\Gitlab\GitlabAnswerReplyPort;
+use Dmstr\Webhook\DependencyInjection\Compiler\ResolveAnswerWorkerPass;
 use Dmstr\Webhook\Intake\EndpointRateLimiter;
 use Dmstr\Webhook\Intake\SlidingWindowLimiter;
 use Dmstr\Webhook\Intake\WebhookIntake;
 use Dmstr\Webhook\Log\WebhookSecretRedactionProcessor;
 use Dmstr\Webhook\Process\Flowable\FlowableProcessEngine;
 use Dmstr\Webhook\Process\MissingProcessEngine;
+use Dmstr\Webhook\Process\AnswerProcess;
 use Dmstr\Webhook\Process\ProcessEngineInterface;
 use Dmstr\Webhook\Process\Start\ProcessStarter;
 use Dmstr\Webhook\Process\Start\ProcessStartFailureListener;
@@ -24,6 +36,7 @@ use Dmstr\Webhook\Process\Start\StartProcess;
 use Dmstr\Webhook\Process\Start\StartProcessHandler;
 use Dmstr\Webhook\Reply\Gitlab\GitlabReplyClient;
 use Dmstr\Webhook\Tests\Kernel\TestKernel;
+use Dmstr\Webhook\Tests\Support\FakeAnswerAgent;
 use Dmstr\Webhook\Tests\Support\FakeProcessEngine;
 use Dmstr\Webhook\Tests\Support\HostTestMessage;
 use Dmstr\Webhook\Tests\Support\TransportDrain;
@@ -72,7 +85,15 @@ use Symfony\Contracts\HttpClient\HttpClientInterface;
  *   bundle's handler, the failure listener and the starter's log channel
  *   are wired; where the host defines no transport `webhook`, the bundle's
  *   default (in memory) takes the start message while the host's routing of
- *   its own messages holds; in no variant is the transport synchronous.
+ *   its own messages holds; in no variant is the transport synchronous;
+ * - the answer worker (both handlers and their collaborators) is registered
+ *   and known to FlowableBundle's runner by its two topics only with an
+ *   agent (here the host's own) and a reply port (the GitLab one, over the
+ *   host's reply transport), with the settings of `dmstr_webhook.answer`;
+ *   without an agent (no dmstr/neuron-ai-bundle, which this package does not
+ *   install, and no host agent: every other variant), without the adapter
+ *   `gitlab` or without its library none of it is there, and the container
+ *   builds.
  */
 final class ContainerVariantsTest extends KernelTestCase
 {
@@ -276,10 +297,111 @@ final class ContainerVariantsTest extends KernelTestCase
         self::assertCount(1, $transport->getSent());
     }
 
+    public function testTheAnswerWorkerWithTheHostsAgentAndTheGitlabReplyPort(): void
+    {
+        $kernel = self::bootKernel(['environment' => TestKernel::ENV_ANSWER]);
+        self::assertArrayHasKey('FlowableBundle', $kernel->getBundles());
+        $container = self::getContainer();
+
+        $agent = $container->get(AnswerAgentInterface::class);
+        self::assertInstanceOf(FakeAnswerAgent::class, $agent);
+        self::assertFalse($container->has(NeuronAnswerAgent::class));
+
+        $handler = $container->get(AnswerHandler::class);
+        $errorHandler = $container->get(ErrorAnswerHandler::class);
+        self::assertInstanceOf(AnswerHandler::class, $handler);
+        self::assertInstanceOf(ErrorAnswerHandler::class, $errorHandler);
+
+        // Tagged `flowable.external_worker_handler`: the runner's registry
+        // collects exactly the tagged handlers.
+        $registry = $container->get(ExternalWorkerHandlerRegistry::class);
+        self::assertInstanceOf(ExternalWorkerHandlerRegistry::class, $registry);
+        self::assertContains(AnswerProcess::ANSWER_TOPIC, $registry->topics());
+        self::assertContains(AnswerProcess::ERROR_ANSWER_TOPIC, $registry->topics());
+        self::assertSame($handler, $registry->get(AnswerProcess::ANSWER_TOPIC));
+        self::assertSame($errorHandler, $registry->get(AnswerProcess::ERROR_ANSWER_TOPIC));
+
+        // The settings of `dmstr_webhook.answer`, the tool names verbatim.
+        self::assertSame(TestKernel::ANSWER_CLAIM_LEASE, self::property($handler, 'claimLease'));
+        self::assertSame(TestKernel::ANSWER_MAX_ATTEMPTS, self::property($handler, 'maxAttempts'));
+        self::assertSame(TestKernel::ANSWER_RETRY_DELAY, self::property($handler, 'retryDelay'));
+        self::assertSame(TestKernel::ANSWER_TOOLS, self::property($handler, 'toolProjectArguments'));
+        self::assertArrayHasKey('gitlab-mcp.get_issue', self::property($handler, 'toolProjectArguments'));
+        self::assertSame(TestKernel::ANSWER_CLAIM_LEASE, self::property($errorHandler, 'claimLease'));
+        self::assertSame($agent, self::property($handler, 'agent'));
+
+        // The shared steps: the Doctrine events, the GitLab reply port as
+        // the only reply port, the frozen clock and the channel `webhook`.
+        $steps = $container->get(AnswerJobSteps::class);
+        self::assertInstanceOf(AnswerJobSteps::class, $steps);
+        self::assertSame($steps, self::property($handler, 'steps'));
+        self::assertSame($steps, self::property($errorHandler, 'steps'));
+        self::assertInstanceOf(DoctrineAnswerEvents::class, $steps->events());
+        $ports = self::property($steps, 'replyPorts');
+        self::assertIsIterable($ports);
+        $ports = iterator_to_array($ports, false);
+        self::assertCount(1, $ports);
+        self::assertSame($container->get(GitlabAnswerReplyPort::class), $ports[0]);
+        self::assertSame($container->get('clock'), self::property($steps, 'clock'));
+        $logger = $steps->logger();
+        self::assertInstanceOf(Logger::class, $logger);
+        self::assertSame(WebhookBundle::LOG_CHANNEL, $logger->getName());
+
+        // The port posts through the GitLab reply client over the host's transport.
+        $client = self::property($ports[0], 'client');
+        self::assertInstanceOf(GitlabReplyClient::class, $client);
+        self::assertInstanceOf(MockHttpClient::class, self::transportOf($client));
+    }
+
+    /** @return iterable<string, array{string}> */
+    public static function variantsWithoutAgent(): iterable
+    {
+        foreach ([TestKernel::ENV_WITH_VOTER, TestKernel::ENV_MINIMAL, TestKernel::ENV_FLOWABLE, TestKernel::ENV_REPLY_TRANSPORT] as $environment) {
+            yield $environment => [$environment];
+        }
+    }
+
+    #[DataProvider('variantsWithoutAgent')]
+    public function testNoAnswerWorkerWithoutAnAgent(string $environment): void
+    {
+        // dmstr/neuron-ai-bundle is not installed with this package.
+        self::assertFalse(class_exists(ResolveAnswerWorkerPass::NEURON_AGENT_RUNNER));
+        $kernel = self::bootKernel(['environment' => $environment]);
+        $container = self::getContainer();
+
+        self::assertFalse($container->has(AnswerAgentInterface::class));
+        self::assertFalse($container->has(NeuronAnswerAgent::class));
+        self::assertNoAnswerWorker($kernel->getBundles());
+        // The reply port is there wherever the reply client is.
+        self::assertSame($container->has(GitlabReplyClient::class), $container->has(GitlabAnswerReplyPort::class));
+    }
+
+    /** @return iterable<string, array{string}> */
+    public static function variantsWithoutReplyPort(): iterable
+    {
+        foreach ([TestKernel::ENV_ANSWER_GITLAB_OFF, TestKernel::ENV_ANSWER_NO_GITLAB_LIBRARY] as $environment) {
+            yield $environment => [$environment];
+        }
+    }
+
+    #[DataProvider('variantsWithoutReplyPort')]
+    public function testNoAnswerWorkerWithoutAReplyPort(string $environment): void
+    {
+        $kernel = self::bootKernel(['environment' => $environment]);
+        self::assertArrayHasKey('FlowableBundle', $kernel->getBundles());
+        $container = self::getContainer();
+
+        self::assertInstanceOf(FakeAnswerAgent::class, $container->get(AnswerAgentInterface::class));
+        self::assertTrue($container->has('http_client'));
+        self::assertFalse($container->has(GitlabReplyClient::class));
+        self::assertFalse($container->has(GitlabAnswerReplyPort::class));
+        self::assertNoAnswerWorker($kernel->getBundles());
+    }
+
     /** @return iterable<string, array{string}> */
     public static function variants(): iterable
     {
-        foreach ([TestKernel::ENV_WITH_VOTER, TestKernel::ENV_NO_CLOCK, TestKernel::ENV_MINIMAL, TestKernel::ENV_FLOWABLE, TestKernel::ENV_FAKE_ENGINE, TestKernel::ENV_DEFAULT_TRANSPORT] as $environment) {
+        foreach ([TestKernel::ENV_WITH_VOTER, TestKernel::ENV_NO_CLOCK, TestKernel::ENV_MINIMAL, TestKernel::ENV_FLOWABLE, TestKernel::ENV_FAKE_ENGINE, TestKernel::ENV_DEFAULT_TRANSPORT, TestKernel::ENV_ANSWER] as $environment) {
             yield $environment => [$environment];
         }
     }
@@ -293,6 +415,32 @@ final class ContainerVariantsTest extends KernelTestCase
         self::assertNotInstanceOf(SyncTransport::class, $transport);
         self::assertInstanceOf(InMemoryTransport::class, $transport);
         self::assertInstanceOf(ProcessStarter::class, self::getContainer()->get(ProcessStarter::class));
+    }
+
+    /**
+     * None of the answer worker's services is in the container, and the
+     * runner of FlowableBundle (where registered) knows neither topic.
+     *
+     * @param array<string, mixed> $bundles
+     */
+    private static function assertNoAnswerWorker(array $bundles): void
+    {
+        $container = self::getContainer();
+        foreach ([AnswerHandler::class, ErrorAnswerHandler::class, AnswerJobSteps::class, DoctrineAnswerEvents::class, AnswerSanitizer::class, AnswerEventsInterface::class] as $id) {
+            self::assertFalse($container->has($id), $id);
+        }
+        if (\array_key_exists('FlowableBundle', $bundles)) {
+            $registry = $container->get(ExternalWorkerHandlerRegistry::class);
+            self::assertInstanceOf(ExternalWorkerHandlerRegistry::class, $registry);
+            self::assertNotContains(AnswerProcess::ANSWER_TOPIC, $registry->topics());
+            self::assertNotContains(AnswerProcess::ERROR_ANSWER_TOPIC, $registry->topics());
+        }
+    }
+
+    /** A private property of a service, read through reflection. */
+    private static function property(object $service, string $name): mixed
+    {
+        return new \ReflectionProperty($service, $name)->getValue($service);
     }
 
     private static function bus(): MessageBusInterface
@@ -351,3 +499,4 @@ final class ContainerVariantsTest extends KernelTestCase
 // - revised 2026-12-04 (GitLab reply client: library absent, adapter off, default and host transport, minimal without http_client)
 // - revised 2026-12-05 (process engine port: Flowable with FlowableBundle, missing without it and in the minimal variant, the host's fake)
 // - revised 2026-12-06 (process start: routing to the transport webhook, handler and failure listener wired, the bundle's default transport, never synchronous)
+// - revised 2026-12-07 (answer worker: registered with the host's agent and the GitLab reply port, absent without agent or reply port)
