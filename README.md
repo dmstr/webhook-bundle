@@ -2,7 +2,7 @@
 
 # dmstr/webhook-bundle
 
-Symfony bundle for incoming webhooks. Each source gets an endpoint under its own URL `/webhook/{slug}` with an encrypted, write-only secret, an optional sender IP allowlist and its own limits. The intake verifies a delivery, stores each event exactly once per endpoint and dedupe key, and answers immediately. What happens to a stored event depends on the endpoint's mode: in the mode `process` the bundle filters it, applies a rate limit per actor, routes it to a process and starts that process asynchronously in a process engine (Flowable through `dmstr/flowable-bundle`); in the mode `handler` it hands it to the application's delivery handlers after the response. Endpoints, routes and the accepted deliveries (events) are managed through an audited admin API for API Platform and through console twins. Events carry CloudEvents-aligned fields, and source adapters implement `Dmstr\Webhook\Adapter\WebhookAdapterInterface`, an extension of the `RequestParserInterface` of `symfony/webhook`.
+Symfony bundle for incoming webhooks. Each source gets an endpoint under its own URL `/webhook/{slug}` with an encrypted, write-only secret, an optional sender IP allowlist and its own limits. The intake verifies a delivery, stores each event exactly once per endpoint and dedupe key, and answers immediately. What happens to a stored event depends on the endpoint's mode: in the mode `process` the bundle filters it, applies a rate limit per actor, routes it to a process and starts that process asynchronously in a process engine (Flowable through `dmstr/flowable-bundle`); in the mode `handler` it hands it to the application's delivery handlers after the response. An optional answer worker serves the shipped answer process: it runs an AI agent on the note that triggered a started event and posts the sanitized answer back to the source (GitLab), or a short error answer when that fails. Endpoints, routes and the accepted deliveries (events) are managed through an audited admin API for API Platform and through console twins. Events carry CloudEvents-aligned fields, and source adapters implement `Dmstr\Webhook\Adapter\WebhookAdapterInterface`, an extension of the `RequestParserInterface` of `symfony/webhook`.
 
 - [Requirements](#requirements)
 - [Installation and wiring](#installation-and-wiring)
@@ -15,6 +15,7 @@ Symfony bundle for incoming webhooks. Each source gets an endpoint under its own
 - [Rate limit per actor](#rate-limit-per-actor)
 - [Routes](#routes)
 - [Process start](#process-start)
+- [Answer worker](#answer-worker)
 - [Delivery handlers](#delivery-handlers)
 - [Adapters](#adapters)
 - [GitLab reply client](#gitlab-reply-client)
@@ -24,6 +25,7 @@ Symfony bundle for incoming webhooks. Each source gets an endpoint under its own
 - [Trusted proxies](#trusted-proxies)
 - [Console commands](#console-commands)
 - [Writing an own adapter](#writing-an-own-adapter)
+- [Upgrade from 0.4.x](#upgrade-from-04x)
 - [Upgrade from 0.3.x](#upgrade-from-03x)
 - [Upgrade from 0.1.x](#upgrade-from-01x)
 - [Not built yet](#not-built-yet)
@@ -45,7 +47,9 @@ Symfony bundle for incoming webhooks. Each source gets an endpoint under its own
 - `gedmo/doctrine-extensions` (endpoints and routes are `Loggable`); changes are audited when the application registers a loggable listener, for example through `dmstr/doctrine-audit-log-bundle`
 - `symfony/security-bundle` (installed with `dmstr/flowable-bundle`) for the firewall of the intake and the `is_granted()` checks of the admin API
 - a permission voter that decides the permission strings of the bundle (see [Permissions](#permissions))
-- optional, for the [GitLab reply client](#gitlab-reply-client) only: `m4tthumphrey/php-gitlab-api` (`^12.1.1`) and a PSR-17 implementation such as `nyholm/psr7`, both suggestions, not requirements, and `symfony/http-client` (installed with `dmstr/flowable-bundle`)
+- optional, for the [GitLab reply client](#gitlab-reply-client) and the GitLab reply port of the [answer worker](#answer-worker): `m4tthumphrey/php-gitlab-api` (`^12.1.1`) and a PSR-17 implementation such as `nyholm/psr7`, both suggestions, not requirements, and `symfony/http-client` (installed with `dmstr/flowable-bundle`)
+- optional, for the default agent of the [answer worker](#answer-worker) only: `dmstr/neuron-ai-bundle` 0.3, a suggestion, not a requirement, registered in the kernel; an application may provide its own agent instead
+- optional, for the answer worker as a long-running process: `ext-pcntl`, so that `flowable:external-worker:run` of `dmstr/flowable-bundle` reacts to SIGTERM (see [Running the worker](#running-the-worker))
 
 The process engine is reached only through the bundle's engine port `Dmstr\Webhook\Process\ProcessEngineInterface` (see [Engine port](#engine-port)); the shipped implementation needs FlowableBundle registered, and an application may supply another implementation. A Flowable engine is addressed through a connection record (`flowableConnection` of an endpoint), and a route names its process by a definition key.
 
@@ -204,6 +208,11 @@ dmstr_webhook:
     catch_up:
         min_age: 300             # seconds; younger routed events are left to their first dispatch
         max_age: 86400           # seconds; older routed events are never started by the catch-up
+    answer:
+        claim_lease: 600         # seconds an attempt's answer claim blocks other attempts
+        max_attempts: 3          # answer attempts per event; the last one gives up (error answer)
+        retry_delay: 30          # seconds before the engine retries a failed attempt
+        tool_project_arguments: {} # tool name => argument that carries the project; empty refuses every tool call
 ```
 
 | Key | Type | Default | Meaning |
@@ -213,8 +222,12 @@ dmstr_webhook:
 | `rate_limit` | int, at least 1 | `60` | Deliveries per minute (sliding window) for endpoints without their own `rateLimit`. |
 | `catch_up.min_age` | int, at least 1 | `300` (5 minutes) | Minimum age, since it was received, of an event the [catch-up](#catch-up) starts; a younger event is left to its first dispatch. |
 | `catch_up.max_age` | int, greater than `min_age` and than 600 | `86400` (24 hours) | Age limit of an event the catch-up starts; an older event is never started by it. It must exceed the claim lease of 600 seconds (`ProcessStarter::LEASE_SECONDS`), or an event whose start attempt died would leave the window before its claim expires; the container build fails otherwise. |
+| `answer.claim_lease` | int, at least 1 | `600` (10 minutes) | Seconds the answer claim of an event blocks other attempts of the [answer worker](#answer-worker); the claim of an attempt that died expires after it. |
+| `answer.max_attempts` | int, at least 1 | `3` | Answer attempts per event, counted on the event (`answerAttempts`); the attempt at the limit gives up with the BPMN error instead of a retry. |
+| `answer.retry_delay` | int, at least 0 | `30` | Seconds before the engine retries a failed answer attempt. |
+| `answer.tool_project_arguments` | map of tool name to argument name | `{}` | The tools the agent may call, each with the name of the argument that carries the project; see [Tool calls](#tool-calls). Names and arguments are non-empty strings, tool names are kept verbatim. The bundle ships no tool names: with the empty default every tool call is refused. |
 
-The values are also published as container parameters: `dmstr_webhook.adapters` (the full map), `dmstr_webhook.enabled_adapters` (list of enabled source names), `dmstr_webhook.body_cap`, `dmstr_webhook.rate_limit`, `dmstr_webhook.catch_up.min_age` and `dmstr_webhook.catch_up.max_age`. The rate limit per actor has no bundle default to configure; it is the endpoint field `actorRateLimit` (default 20).
+The values are also published as container parameters: `dmstr_webhook.adapters` (the full map), `dmstr_webhook.enabled_adapters` (list of enabled source names), `dmstr_webhook.body_cap`, `dmstr_webhook.rate_limit`, `dmstr_webhook.catch_up.min_age` and `dmstr_webhook.catch_up.max_age`. The `answer` settings are not published as parameters; they are bound to the arguments of the answer handlers. The rate limit per actor has no bundle default to configure; it is the endpoint field `actorRateLimit` (default 20).
 
 ## Endpoints
 
@@ -364,7 +377,7 @@ A route is a routing rule of an endpoint in the mode `process` (`Dmstr\Webhook\E
 | `filters` | map of attribute name to string, integer or boolean | `{}` | every entry must equal the event's attribute of that name; an empty map adds no condition; at most 50 entries; only attributes the endpoint's adapter declares, see below |
 | `processDefinitionKey` | string | required | key of the process definition to start, at most 255 characters; the definition must be deployed on the endpoint's Flowable connection (the shipped one is `webhookAnswer`, see [Answer process](#answer-process)) |
 | `variables` | map of name to string, integer or boolean | `{}` | process variables of the instance a matching event starts (a variable named like one the bundle sets itself is dropped, see [Process variables](#process-variables)); names of letters, digits and underscores, not starting with a digit, at most 64 characters; at most 50 entries |
-| `agent` | string or null | null | optional agent the process uses, as id or IRI |
+| `agent` | string or null | null | optional agent the process uses, as id or IRI; passed as the process variable `webhookAgent`, and the agent the [answer worker](#answer-worker) runs (not validated on save) |
 | `priority` | int, -1000000 to 1000000 | `0` | lower is tried first |
 | `active` | bool | `true` | an inactive route never matches |
 | `createdAt`, `updatedAt` | datetime | set by the bundle | read-only |
@@ -486,7 +499,7 @@ The bundle ships the BPMN of an answer process, `./config/bpmn/webhook-answer.bp
 
 The flow: start, the answer task (topic `webhook-answer`), end `Answered`. An error boundary event on the answer task catches `WEBHOOK_ANSWER_FAILED` and leads to the error-answer task (topic `webhook-error-answer`), end `Failed`. The definition reads no process variable. `AnswerProcess::resourcePath()` and `resourceContent()` give the file and its XML.
 
-No worker for these topics ships in this release: a started instance waits at the answer task until a worker of the application completes it (e.g. an external worker of `dmstr/flowable-bundle`), and the event stays `started`.
+The bundle's [answer worker](#answer-worker) serves both topics where an agent and a reply port are in the container. Without them no handler of the bundle is registered: a started instance waits at the answer task until a worker completes it, and the event stays `started`.
 
 ### Catch-up
 
@@ -534,6 +547,173 @@ final class WebhookSchedule implements ScheduleProviderInterface
 ```
 
 Consume the schedule with a worker (`php bin/console messenger:consume scheduler_webhook`). A cron entry with `php bin/console webhook:process:catch-up` does the same.
+
+## Answer worker
+
+The answer worker (`Dmstr\Webhook\Answer\`) is optional. It serves the two external worker tasks of the [answer process](#answer-process) `webhookAnswer` with two handlers of `dmstr/flowable-bundle` (`Dmstr\Flowable\Worker\ExternalWorkerHandlerInterface`):
+
+- `AnswerHandler`, topic `webhook-answer`: claims the started event, reads the question from the stored payload, runs the route's agent with the question as the only user message and with every tool call restricted to the event's project, sanitizes the answer and posts it to the source as a reply in the discussion of the question (or as a new note, see [Reply without a discussion](#reply-without-a-discussion)), then sets the event to `completed` with the reference of the posted note in `replyReference`.
+- `ErrorAnswerHandler`, topic `webhook-error-answer`, reached through the BPMN error `WEBHOOK_ANSWER_FAILED` of the answer task: posts one short error answer with the reason category and the process instance id, and sets the event to `failed` with the category.
+
+Both run in the application's `flowable:external-worker:run`, never in the webhook request. They never throw: every failure becomes a report to the engine, and engine messages, event fields and log lines carry only [reason categories](#answer-reason-categories), never the question, the answer, the payload, a secret or the text of an exception, because the runner of `dmstr/flowable-bundle` logs a thrown exception's message and sends it to the engine.
+
+### Prerequisites and registration
+
+The answer worker builds on the [process start](#process-start): FlowableBundle is registered, the answer process is deployed, the routes name `webhookAnswer` in `processDefinitionKey` and an `agent`, and the endpoint has a `replyConnection` (for GitLab, see the [connection contract](#gitlab-reply-client)). On top of that it needs two components, and the bundle decides at compile time (`Dmstr\Webhook\DependencyInjection\Compiler\ResolveAnswerWorkerPass`) whether they are there:
+
+- **An agent**: the service `Dmstr\Webhook\Answer\Agent\AnswerAgentInterface`. A definition or alias of that id in the application wins. Otherwise the bundle registers `Dmstr\Webhook\Answer\Agent\Neuron\NeuronAnswerAgent` when all three hold: `dmstr/neuron-ai-bundle` is installed, its bundle class `Dmstr\NeuronAiBundle\DmstrNeuronAiBundle` is registered in the kernel, and its services `Dmstr\NeuronAiBundle\Agent\AgentReferenceResolver` and `Dmstr\NeuronAiBundle\Chat\AgentRunner` exist. The package is only suggested, never required.
+- **At least one reply port**: a service tagged `dmstr_webhook.answer_reply_port` (`WebhookBundle::ANSWER_REPLY_PORT_TAG`). The bundle's `Dmstr\Webhook\Answer\Reply\Gitlab\GitlabAnswerReplyPort` is registered exactly when the [GitLab reply client](#gitlab-reply-client) is (library installed, adapter `gitlab` enabled) and removed with it (e.g. without a reply transport).
+
+The handlers and their collaborators (`AnswerJobSteps`, `DoctrineAnswerEvents`, `AnswerSanitizer`) stay in the container only when both exist. Without them the container builds, no handler of the bundle is registered, and started instances wait at the answer task as in 0.4.0. FlowableBundle's runner finds the handlers through the autoconfiguration of its handler interface, so the handlers only run where FlowableBundle is registered.
+
+**One handler per topic.** The registry of `dmstr/flowable-bundle` throws on its first use when two handlers claim the same topic. An application that serves `webhook-answer` or `webhook-error-answer` with a handler of its own must remove it once the bundle's handlers are registered; the bundle has no setting that keeps its handlers out while an agent and a reply port exist.
+
+### Configuration
+
+```yaml
+# config/packages/dmstr_webhook.yaml
+dmstr_webhook:
+    answer:
+        claim_lease: 600
+        max_attempts: 3
+        retry_delay: 30
+        tool_project_arguments:
+            gitlab.get_issue: project_id
+            gitlab.list_issue_notes: project_id
+```
+
+The keys are described in the [Configuration reference](#configuration-reference); the tool names above are examples of the application's tools, the bundle ships none.
+
+### Life cycle
+
+The process start sets the event `started` and passes its id as the process variable `webhookEventId` and the route's agent as `webhookAgent` (see [Process variables](#process-variables)). The answer handler reads both from the job; without `webhookAgent` it takes the `agent` of the route the intake matched, when that route still exists and belongs to the event's endpoint. It then works through these states, in this order:
+
+| Situation | Report to the engine | Event |
+| --- | --- | --- |
+| `webhookEventId` missing or no UUID, the event does not exist, is not `started` or already has a `replyReference` | `complete`, nothing posted | unchanged |
+| another attempt holds the claim (`answer_claimed_at` younger than `claim_lease`) | `fail` with a retry after `claim_lease` | unchanged, the counter too |
+| claimed: `answerAttempts` counted up, `answerClaimedAt` set | | stays `started` |
+| the counter is above `max_attempts` (earlier attempts died without reporting) | BPMN error, `answer_attempts_exhausted` | `error` = category |
+| no agent (`agent_missing`), the question is unreadable (`question_unreadable`), no reply port supports the source (`reply_port_missing`) | BPMN error | `error` = category |
+| the agent is unavailable (`agent_unavailable`) or its injection gate refused the question (`injection_blocked`; nothing of the agent is posted) | BPMN error | `error` = category |
+| the reply connection is unusable (`reply_connection_unusable`) or the target is unsupported (`reply_target_unsupported`) | BPMN error | `error` = category |
+| the agent failed (`agent_failed`), posting failed (`reply_failed`) or anything unexpected (`answer_failed`), below `max_attempts` | `fail` with a retry after `retry_delay` | claim released, stays `started` |
+| the same at `max_attempts` | BPMN error | `error` = category |
+| answered and posted | `complete` | `completed`, `replyReference` set, `reason`, `error` and the claim cleared |
+| answered and posted, but the record failed (the claim was taken over meanwhile) | `complete`, `answer_not_recorded` logged | unchanged |
+
+Before every BPMN error the attempt releases its claim and writes the category to `error`, where the error answer reads it; before every retry it releases the claim without a category, so the retry claims the event at once. A `fail` never carries 0 retries, which would dead-letter the job: it carries the job's retries, at least 1, and the attempt limit is the counter on the event, not the engine's retries. `complete` and the BPMN error carry no variables. A failure before the claim (e.g. the database is down while the event is read) is a `fail` with `answer_failed` after `retry_delay`, without a claim to release.
+
+The error answer handler then works on the same event:
+
+| Situation | Report to the engine | Event |
+| --- | --- | --- |
+| `webhookEventId` missing or no UUID, the event does not exist, is not `started` or already has a `replyReference` | `complete`, nothing posted | unchanged |
+| another attempt holds the claim | `fail` with a retry after `claim_lease` | unchanged |
+| claimed (this claim is counted in `answerAttempts` as well) | | stays `started` |
+| error answer posted | `complete` | `failed`, `reason` and `error` = the category, `replyReference` = the error answer |
+| no reply port, or posting failed (one attempt, no retry) | `complete` | `failed`, `reason` and `error` = the category, no `replyReference` |
+| anything unexpected | `complete` | `failed` with the category where the database allows it (best effort; otherwise the event stays `started`) |
+
+The category is the event's `error` when it is one of the answer categories, `answer_failed` otherwise. The error answer is `` Sorry, this question could not be answered (reason: `<category>`, process instance: `<id>`). `` (`ErrorAnswerHandler::ERROR_ANSWER_TEMPLATE`), sanitized like an answer, without a quote of the question; the category and the process instance id (`unknown` without one) are its only variable parts. The instance always ends: a failing error answer never hangs it.
+
+### Answer reason categories
+
+`Dmstr\Webhook\Answer\AnswerFailure`, short and stable strings, used as the only message of a `fail` report, written to `error` before the BPMN error, stored as `reason` and `error` of an event that ends `failed` and named in the error answer:
+
+| Category | Meaning | Retried |
+| --- | --- | --- |
+| `answer_claimed` | another attempt holds the claim; the message of the `fail` only, never stored | after `claim_lease` |
+| `answer_attempts_exhausted` | the counter exceeds `max_attempts`: earlier attempts died without reporting | no |
+| `agent_missing` | neither the process variable `webhookAgent` nor the event's route names an agent | no |
+| `agent_unavailable` | the agent cannot be resolved, is disabled or has no published version | no |
+| `agent_failed` | the agent failed (provider, runner, tool) | up to `max_attempts` |
+| `injection_blocked` | the agent's injection gate refused the question; nothing of the agent is posted | no |
+| `question_unreadable` | the source's adapter has no note text capability, or the payload carries no note text | no |
+| `reply_port_missing` | no reply port supports the event's source | no |
+| `reply_connection_unusable` | the endpoint's reply connection is missing or unusable | no |
+| `reply_target_unsupported` | the event's target cannot be answered (not a merge request or an issue, project or target reference missing) | no |
+| `reply_failed` | posting the answer failed | up to `max_attempts` |
+| `answer_not_recorded` | the answer was posted, but the event was not recorded (the claim was taken over); logged only | no |
+| `answer_failed` | anything else (e.g. the database), and the category of an error answer without a known one | up to `max_attempts` |
+
+### Tool calls
+
+Every tool call of the agent is restricted to the event's project: a tool may be called only when it is named in `dmstr_webhook.answer.tool_project_arguments`, and only with the event's `projectId` in the argument the map names for it. A tool without an entry, every tool when the map is empty, and every tool when the event has no project is refused (fail-closed), because the agent acts on untrusted text and its tools may see more projects than the one the question came from. The refusal is silent: the bundle ships no tool names and logs no refused call, so with the empty default the agent answers without any tool result, and nothing tells the operator so. With the Neuron agent a refused call is returned to the model as a tool error, before the tool runs, and the run goes on.
+
+The comparison is exact against the stored project id (for GitLab the numeric id, `project_id` of the payload), so a tool call that passes the project path instead of the id is refused. Map only tools whose project argument takes the id.
+
+### Sanitizing
+
+The answer is untrusted Markdown, and so is the question when it is quoted back. `Dmstr\Webhook\Answer\AnswerSanitizer` makes both safe to post as a note of the bot user: GitLab executes no quick action from it, notifies nobody through a mention and loads no remote resource when it renders it.
+
+- **Quick actions:** a line whose first character after any blockquote, list, task or table markers is `/` followed by a letter gets a zero-width space (U+200B) before the slash.
+- **Mentions:** every `@` not preceded by an ASCII letter or digit gets a zero-width space after it, also the HTML entities of `@`; an e-mail address stays as it is.
+- **Remote content:** inline and reference images become their alt text (a definition used only by images is removed), the tags `img`, `image`, `picture`, `source`, `video`, `audio`, `track`, `iframe`, `frame`, `frameset`, `object`, `embed`, `applet`, `svg`, `use`, `input`, `link` and `bgsound` are removed, and a `<` that still opens such a tag becomes `&lt;`. Ordinary links stay.
+- **Code** stays literal: fenced code blocks only when the fence starts in column 0, inline code spans only within one line; inside a fence, a line that starts in column 0 with a command-shaped word (`/close`) still gets the mark, because GitLab's quick action extractor skips only some fenced blocks.
+- The pass repeats until it changes nothing; a failure yields a defensive version with every line, `@`, `<`, `&` and `[` neutralised, never the unsanitised input.
+
+Deliberately not handled, as listed in the class comment: other GitLab references (`#1`, `!1`, `~label`, `%milestone`), which notify nobody but may add cross-reference notes; remote content outside the listed tags (e.g. CSS `url()` in a `style` attribute, diagram blocks such as PlantUML or Kroki); bidirectional control characters. An `@` in a URL gets the mark like any other, so such a URL no longer resolves, and indented code blocks are read as text, so an `@` in them gets the mark and an image in them its alt text.
+
+### Reply without a discussion
+
+The answer goes as a reply into the discussion of the question. When the event has no discussion, or GitLab reports the discussion as not found (404) or not repliable (400), the port posts one new note on the merge request or issue instead, once: a quote of the question (sanitized, at most 500 characters, every line prefixed with `> `), a blank line and the answer, so the reader sees what the answer refers to. The reference stored in `replyReference` is the GitLab note id of the posted note as a decimal string, the form of the `noteId` of an event, so a later event about that note carries the same id.
+
+### Idempotence and the residual double answer
+
+- A repeated or late job is harmless: an event that is no longer `started` or already has a `replyReference` is only completed, nothing is posted.
+- Concurrent attempts (a job delivered again after its lock expired, a retry) are serialised by the claim in `answer_claimed_at`, one conditional update from `started` without `replyReference` that also counts the attempt; every later write needs the attempt's own claim (`EventStore::claimAnswer()`, `releaseAnswer()`, `recordAnswer()`; `failAnswer()` needs only `started`).
+- Once an answer is posted, the job completes whatever happens next, so a posted answer is never retried.
+- **Residual risk:** if the worker dies between posting and storing the reference, the event stays `started` with an expired claim, and the next attempt posts a second answer. The reply port has no read operation on purpose (the [GitLab reply client](#gitlab-reply-client) only writes), so the bundle cannot see the first one. The same happens when an attempt runs longer than `claim_lease` and another attempt takes the claim over; keep the lease above the worst single attempt.
+
+### Running the worker
+
+The application runs the runner of `dmstr/flowable-bundle` for the two topics as a long-running process next to its Messenger workers:
+
+```bash
+php bin/console flowable:external-worker:run \
+    --topic=webhook-answer --topic=webhook-error-answer \
+    --lock-duration=PT15M \
+    --api-configuration=<uuid of the Flowable connection>
+```
+
+- **Lock duration above the worst attempt and above the claim lease**, e.g. `PT15M` with the default `claim_lease` of 600 seconds (the runner's default lock is `PT10M`, equal to the lease). A lock that expires while the attempt still runs hands the job to another worker; a lease below the lock makes sure that a job delivered again after its lock expired finds the claim of the dead attempt expired and is not deferred with `answer_claimed`. One attempt is the agent run plus the reply; measure it with the agent's slowest tools.
+- **`ext-pcntl`**, so the runner reacts to SIGTERM and SIGINT: it finishes the job in flight, unacquires what it still holds and exits. Without it a stop kills the job in flight, which then stays locked until the lock expires and may leave a posted answer unrecorded (see the residual risk above).
+- **A stop grace period above the worst attempt** (e.g. `stop_grace_period` in Docker Compose), for the same reason.
+- **Restart on exit** (e.g. `restart: unless-stopped`): the runner exits when reporting an outcome to the engine fails, and with `--time-limit` or `--max-jobs`.
+- **Name the Flowable connection** with `--api-configuration` when several exist, because one runner polls the engine of the one connection it resolves; run one worker per connection whose endpoints are answered.
+
+### Own agent or reply port
+
+An application provides its own agent by defining or aliasing `Dmstr\Webhook\Answer\Agent\AnswerAgentInterface`; its definition wins over the Neuron agent. Its own reply port implements `Dmstr\Webhook\Answer\Reply\AnswerReplyPortInterface` and is tagged `dmstr_webhook.answer_reply_port` through autoconfiguration; the first port whose `supports()` accepts an event answers it.
+
+```yaml
+# config/services.yaml
+services:
+    Dmstr\Webhook\Answer\Agent\AnswerAgentInterface: '@App\Answer\OwnAnswerAgent'
+    App\Answer\AcmeAnswerReplyPort:
+        autoconfigure: true   # adds the tag dmstr_webhook.answer_reply_port
+```
+
+The contracts, because the handlers rely on them:
+
+- `AnswerAgentInterface::run(AnswerAgentRequest $request): AnswerAgentResult` never throws; every failure is a result (`AnswerAgentResult::unavailable()`, `injectionBlocked()`, `failed()`), and `answered()` with an empty or whitespace-only text is `failed()`. The question (`$request->question`) is untrusted: pass it to the model only as the one user message of the run, never in instructions, variables or a system prompt, and never log it. Enforce `$request->toolProjectArguments` and `$request->projectId` on every tool call, fail-closed as described under [Tool calls](#tool-calls). `$request->agent` is the route's agent, an id or IRI that is not validated.
+- `AnswerReplyPortInterface::supports(WebhookEvent $event)` decides by the event's source; `post(WebhookEvent $event, string $body, ?string $quote = null): AnswerReplyResult` never throws, posts `$body` and `$quote` unchanged (both are sanitized by the caller), replies in the discussion or posts one new note of the quote, a blank line and the body, and returns `AnswerReplyResult::posted(<reference>)` (1 to 255 characters), `connectionUnusable()`, `targetUnsupported()` or `failed()`. The sanitizer targets GitLab Markdown; a port for another source has to check that it is enough there.
+- Both log categories and identifiers only.
+
+### What is logged
+
+Every line goes to the channel `webhook` with the event id, the process instance id, the job id, the topic, the attempt, the category or outcome and the class of an exception, never its message, the payload, the question, the answer or a secret: `info` for a posted answer, `debug` for nothing to do and a claim held by another attempt, `warning` for a retry, a give-up, an unreleased claim and an answer posted but not recorded (`answer_not_recorded`), `error` when an event ends `failed`. The Neuron agent writes one line per run with the outcome and the agent reference, the GitLab reply port one per post with the event id and the outcome (and one `info` line when it falls back to a new note), next to the lines of the [GitLab reply client](#gitlab-reply-client).
+
+### Limits
+
+- Only GitLab has a reply port and the note text capability. Events of Basecamp 4 cannot be answered: their answer gives up with `question_unreadable` (unless an earlier check gives up first) and, without a port, the event ends `failed` without an error answer.
+- The residual double answer described above.
+- The handler takes the event id and the agent from the job's process variables (`webhookEventId`, `webhookAgent`); only the agent falls back to the route's agent.
+- The project restriction compares the event's project id exactly; a tool that takes the project path is refused.
+- The Neuron agent resolves the agent reference as an IRI `/api/agents/<uuid>`, then as a full UUID, then as a slug, and runs the agent's current published version once, statelessly, with the default language, the pre-answer rules and the answer gates on; an unknown, malformed, disabled or unpublished agent is `agent_unavailable`. A refusal of its answerability gate and the text of a pre-answer rule are answers and are posted; the version's frame (`prefix`, `suffix`) is put around the answer.
+- The Neuron agent is not covered by this bundle's own test workflow, where `dmstr/neuron-ai-bundle` is not installed; it is exercised by the consuming application.
+- The limits of the sanitizer listed under [Sanitizing](#sanitizing).
 
 ## Delivery handlers
 
@@ -683,6 +863,8 @@ A route for mentions in merge request notes of one project:
 
 No text of a delivery (note bodies, titles, descriptions, commit messages) enters the context, the attributes, the type, the dedupe key or a log line; it stays in the stored payload, which a delivery handler receives unchanged.
 
+**Text of the triggering note.** The adapter implements the optional capability `Dmstr\Webhook\Adapter\TriggeringNoteTextInterface` (see [Note text capability](#note-text-capability)): `triggeringNoteText()` returns the raw `object_attributes.note` of a stored payload whose `object_kind` is `note`, unmodified, and null for another kind, a body that is not JSON or a note that is empty or only whitespace (Unicode spaces, the zero-width space and the byte order mark included). The [answer worker](#answer-worker) reads the question through it, from the stored payload and never from the event context.
+
 **Dedupe key.** The semantic key of the event, built from ids and timestamps only (the intake hashes a key longer than 255 characters):
 
 | Kind | Key |
@@ -754,7 +936,7 @@ No text of a delivery (titles, content, `details`, names other than the actor's 
 
 ## GitLab reply client
 
-`Dmstr\Webhook\Reply\Gitlab\GitlabReplyClient` posts answers to GitLab with the reply connection of an endpoint (`replyConnection`), for example the answer of a process to the note that mentioned the bot. It does exactly three things and nothing else:
+`Dmstr\Webhook\Reply\Gitlab\GitlabReplyClient` posts answers to GitLab with the reply connection of an endpoint (`replyConnection`), for example the answer of a process to the note that mentioned the bot. The [answer worker](#answer-worker) posts through it with its reply port `GitlabAnswerReplyPort`, which uses `replyToDiscussion()` and `addNote()` and nothing else; an application may also use the client in its own process steps. It does exactly three things and nothing else:
 
 | Method | GitLab API | Returns |
 | --- | --- | --- |
@@ -802,7 +984,7 @@ No exception of the library or the HTTP client is chained; a message names the o
 
 **Logging.** Each request writes one `info` line (success) or one `warning` line (failure) on the channel `webhook` with the operation, the endpoint id, the noteable type, the project, the `iid` and the HTTP status; never the token, the base URL or the note body.
 
-**Not a model tool.** The client is deterministic code for the application's process steps: the application decides what to post where. Do not offer it, or a wrapper that passes model output into its arguments, as a tool to a language model; a model that can choose the project, target and body could post anywhere the bot's token reaches.
+**Not a model tool.** The client is deterministic code for the application's process steps: the application decides what to post where. Do not offer it, or a wrapper that passes model output into its arguments, as a tool to a language model; a model that can choose the project, target and body could post anywhere the bot's token reaches. The answer worker keeps to this: the project, the target and the discussion come from the stored event, and the model's output is only the body, sanitized.
 
 ## Events
 
@@ -816,16 +998,19 @@ No exception of the library or the HTTP client is chained; a message names the o
 | `type` | CloudEvents `type`, as the adapter names it (e.g. `webhook.passthrough`, see [Adapters](#adapters)) |
 | `time` | CloudEvents `time`: when the event happened according to the source (a `WebhookRemoteEvent` of the adapter), null if the source does not say |
 | `status` | see below |
-| `reason` | why the event has its status: an [ignore reason](#filters-and-reasons), a [reason category](#reason-categories) of a failed process start, `handler_exception: <exception class>`, or the reason a delivery handler gave |
+| `reason` | why the event has its status: an [ignore reason](#filters-and-reasons), a [reason category](#reason-categories) of a failed process start, an [answer reason category](#answer-reason-categories) of a failed answer, `handler_exception: <exception class>`, or the reason a delivery handler gave |
 | `dedupeKey` | the idempotency key, unique per endpoint: the id of the adapter's event, or its SHA-256 hex when it is longer than 255 characters |
 | `route` | the id of the route that matched (`routed`); no foreign key, kept when the route is renamed or deleted |
 | `processInstanceId` | the id of the process instance the [process start](#process-start) started or found (`started`) |
 | `startClaimedAt` | when a start attempt last claimed the routed event; null while none did |
+| `answerClaimedAt` | when an attempt of the [answer worker](#answer-worker) last claimed the started event; null while none holds it |
+| `answerAttempts` | how many answer attempts (and the error answer) claimed the started event; 0 while none did |
 | `projectKind`, `projectId` | the project reference of the event context, e.g. `project` and its id; null without one |
 | `targetKind`, `targetId` | the object the event is about, e.g. `merge_request`, `issue` or `recording` and its id in the source; null without one |
 | `noteKind`, `noteId` | the triggering note or comment; null without one |
 | `discussionKind`, `discussionId` | the thread the note belongs to; null without one |
-| `replyReference`, `error` | reserved for later processing |
+| `replyReference` | the reference of the note the [answer worker](#answer-worker) posted, the answer (`completed`) or the error answer (`failed`); for GitLab the note id; null while none was posted |
+| `error` | the [answer reason category](#answer-reason-categories) of an answer path that gave up: written while the event is still `started` and the error answer is due, kept when it ends `failed`, cleared when an answer is recorded |
 | `receivedAt` | when the delivery was accepted |
 
 The raw payload is stored but is in no serialization group: neither the list nor the item response contains it, and neither do the console commands.
@@ -841,8 +1026,8 @@ The references are written once, with the insert by the intake, from the event c
 | `routed` | a route matched; `route` holds its id | the intake, mode `process` |
 | `handled` | a delivery handler of the application processed the event | the application, mode `handler` |
 | `started` | a process instance runs (or ran) for the routed event; `processInstanceId` holds its id | the [process start](#process-start), mode `process` |
-| `failed` | processing failed, with a reason | a delivery handler, the bundle when a handler throws, or the process start with a [reason category](#reason-categories) |
-| `completed` | reserved for the end of the process of a routed event | nothing in the bundle sets it |
+| `completed` | the answer was posted; `replyReference` holds its reference | the [answer worker](#answer-worker), mode `process` |
+| `failed` | processing failed, with a reason | a delivery handler, the bundle when a handler throws, the process start with a [reason category](#reason-categories), or the answer worker with an [answer reason category](#answer-reason-categories) |
 
 Life cycle per mode and the number of writes to `webhook_event` per event:
 
@@ -852,10 +1037,10 @@ Life cycle per mode and the number of writes to `webhook_event` per event:
 | duplicate (either mode) | the earlier event is unchanged | 0 |
 | filtered by reasons 1 to 6 (in the mode `handler` only `own_actor`) | `ignored` with the reason | 1 (insert with the final status) |
 | mode `process`, over the rate limit per actor or no matching route | `received`, then `ignored` with `actor_rate_limited` or `no_route` | 2 (insert, one conditional update) |
-| mode `process`, matching route | `received`, then `routed` with the route id | 2 (insert, one conditional update); the process start in the worker then writes the claim and `started` or `failed`, each one conditional update |
+| mode `process`, matching route | `received`, then `routed` with the route id | 2 (insert, one conditional update); the process start in the worker then writes the claim and `started` or `failed`, and the answer worker per attempt the claim, a release or the record (`completed`), and the error answer `failed`, each one conditional update |
 | mode `handler`, new event | `received`, then `handled`, `ignored` or `failed` by the application | 1 (insert); the terminal status is one more conditional update by the application, or by the bundle when a handler throws |
 
-Only the process start moves a `routed` event further, to `started` or `failed`; `EventStatusTransition` only leaves `received`.
+Only the process start moves a `routed` event further, to `started` or `failed`, and only the [answer worker](#answer-worker) moves a `started` event further, to `completed` or `failed`, each write one conditional update from `started` (the claim in between leaves the status `started`); `EventStatusTransition` only leaves `received`. Without the answer worker, or for a process other than the answer process, an event stays `started`.
 
 ## Audit and logging
 
@@ -865,6 +1050,7 @@ Only the process start moves a `routed` event further, to `started` or `failed`;
 - **Decisions of the intake**: every event the intake sets to `ignored` or `routed` writes one `info` line on the channel `webhook` with `slug`, `event_id`, `type`, `status`, `reason`, `route` and `delivery_id`, never the payload.
 - **Failed hand-overs** write one `error` line on the channel `webhook` per failing handler (see [Delivery handlers](#delivery-handlers)).
 - **Process starts** write their lines on the channel `webhook` with event id, slug, instance id and category, never engine text: a dispatch that failed in the request (`warning`), each attempt in the worker or the catch-up (`info` started or found, `debug` nothing to do, `warning` failed), an event set to `failed` (`error`) and the summary of a catch-up run (`info`, `debug` when it selected nothing); see [Process start](#process-start).
+- **The answer worker** writes its lines on the channel `webhook` with event id, process instance id, job id, attempt and category or outcome, never the question, the answer, the payload or exception text: `info` for a posted answer, `debug` for nothing to do and a held claim, `warning` for a retry, a give-up or an answer not recorded, `error` when an event ends `failed`; see [What is logged](#what-is-logged).
 
 The bundle registers the channel when MonologBundle is installed. In production, give it its own handler: a `fingers_crossed` main handler drops info and warning lines unless an error follows, so the rejection and decision lines would be lost.
 
@@ -1084,6 +1270,16 @@ How the intake calls `parse(Request $request, string $secret)`:
 
 **No text of the source.** The context carries no text of the source object. The body of a note or comment, and any other free text of the source, must not be exposed through the actor's display name, a reference id or an attribute value: these reach routes, logs and the admin API. The text stays in the stored payload, which a delivery handler receives unchanged.
 
+### Note text capability
+
+An adapter may also implement `Dmstr\Webhook\Adapter\TriggeringNoteTextInterface`, the optional capability the [answer worker](#answer-worker) reads the question with, so that it needs no knowledge of the source's payload format:
+
+```php
+public function triggeringNoteText(string $payload): ?string;
+```
+
+It gets the stored raw payload (`WebhookEvent::getPayload()`) and returns the text of the note or comment that triggered the event, or null when the payload is not such a note of this source, is not valid JSON, or carries no text or only whitespace; it never throws. The text is untrusted input of any user of the source: never log it and never put it into the event context or a process variable. An adapter without the interface lacks the capability, and the answer worker gives up on its events with `question_unreadable`. Of the shipped adapters only [GitLab](#gitlab) implements it.
+
 ### Example
 
 ```php
@@ -1169,6 +1365,25 @@ Rules for an adapter:
 - Do no processing in the parser; the request path ends with storing and deciding on the event, and source-specific work belongs in a [delivery handler](#delivery-handlers).
 - Add the header that carries the credential to the access-log filter of the reverse proxy and, unless it is one the shipped processor knows, to a redaction processor of the application (see [Log redaction](#log-redaction)).
 
+## Upgrade from 0.4.x
+
+0.5.0 adds the optional [answer worker](#answer-worker); read the upgrade notes of 0.5.0 in [CHANGELOG.md](./CHANGELOG.md) before deploying it. In short:
+
+1. **Run the migrations.** `Dmstr\Webhook\Migrations\Version20261207120000` adds `answer_claimed_at` (nullable) and `answer_attempts` (not null, default 0) to `webhook_event`; existing events get 0 attempts and no claim.
+2. **Without an agent and a reply port nothing changes**: no handler of the bundle is registered, and started instances wait at the answer task as in 0.4.x.
+3. **To answer**, provide an agent (install `dmstr/neuron-ai-bundle` 0.3 and register its bundle, or define `AnswerAgentInterface` yourself), make the GitLab reply client available (library, adapter `gitlab`, a `replyConnection` on the endpoints), set `dmstr_webhook.answer.tool_project_arguments` for the tools the agent may call (empty, every tool call is refused), and run `flowable:external-worker:run` for the topics `webhook-answer` and `webhook-error-answer` (see [Running the worker](#running-the-worker)). An application that served these topics with a handler of its own removes it, because a topic takes one handler.
+4. **No redeploy.** The process definition is unchanged; `webhook:process:deploy` reports `unchanged`.
+5. **Check the instances that wait at the answer task.** When the worker first runs, it takes every waiting job, however old: the event is `started` without `replyReference` and with 0 attempts, so it is claimed as the first attempt and answered, or ends `failed` with an error answer. List those events before the first run:
+
+   ```sql
+   SELECT dedupe_key, type, route, process_instance_id, received_at
+   FROM webhook_event
+   WHERE status = 'started' AND reply_reference IS NULL
+   ORDER BY received_at;
+   ```
+
+   The list also holds events whose instance no longer waits (e.g. finished by a worker of the application); those stay `started`, because the bundle only acts on a job of the engine. To avoid late answers to old questions, delete their process instances in the engine before the first run; their events then stay `started`. The bundle offers no operation that moves a `started` event to another status.
+
 ## Upgrade from 0.3.x
 
 0.4.0 starts the process of routed events; read the upgrade notes of 0.4.0 in [CHANGELOG.md](./CHANGELOG.md) before deploying it. In short:
@@ -1211,10 +1426,11 @@ Rules for an adapter:
 
 ## Not built yet
 
-- A worker of the [answer process](#answer-process) (topics `webhook-answer` and `webhook-error-answer`): a started instance waits at the answer task until the application completes it.
-- The end of a started process on the event: the status `completed` and the event fields `replyReference` and `error` are not set by the bundle; an event stays `started`.
-- A way to start a `failed` event again, or to resolve a `routed` event without a start.
-- Answering in the source on its own: the bundle ships the [GitLab reply client](#gitlab-reply-client), but nothing in the bundle calls it; the application decides when to answer.
+- A reply port and the note text capability for Basecamp 4: the [answer worker](#answer-worker) answers GitLab events only.
+- A read operation that finds an answer already posted, which would close the residual double answer of the answer worker.
+- A setting that keeps the bundle's answer handlers out of the container while an agent and a reply port exist.
+- Ending the event of a process other than the answer process: such an event stays `started`.
+- A way to start a `failed` event again, to answer it again, or to resolve a `routed` or `started` event by hand.
 - A detail view of an event with its payload.
 - A retention purge of old events.
 - Re-delivery of events that stayed `received` (a lost hand-over or a missing handler).
@@ -1223,8 +1439,8 @@ Rules for an adapter:
 
 The PHPUnit suites live in this repository (configuration `./phpunit.dist.xml`, PHPUnit 12 or 13):
 
-- `unit` (`./tests/Unit`): no kernel, no database; the intake, the filters, the limiters, the router, the adapters, the console twins and the container wiring against stubs and in-memory doubles (`./tests/Support`).
-- `integration` (`./tests/Integration`): boots the test kernel `./tests/Kernel/TestKernel.php`, a minimal host application with the dependency bundles, header-based test authentication (`X-Test-User`, `X-Test-Roles`) with neutral test roles (`./tests/Kernel/TestRoles.php`, `ROLE_WEBHOOK_ADMIN`) and a test permission voter that maps the bundle's permissions to them, a frozen `clock` (`MockClock`) for the Standard Webhooks replay window, test adapters with an event context, and the log channels `webhook` and `request` in a test log file. Kernel variants cover a host without the `clock` service, without a lock factory, MonologBundle and `http_client`, and the GitLab reply client without its library (simulated by building the bundle with `new OptionalLibraries([Gitlab\Client::class])`), with the adapter `gitlab` disabled, enabled, and with the host's own reply transport; for the process start, a host with FlowableBundle registered (the Flowable engine port), the in-memory engine `./tests/Support/FakeProcessEngine.php` as the host's engine, the bundle's default transport, and a catch-up window other than the default. The test kernel's transport `webhook` is in memory; `./tests/Support/TransportDrain.php` runs its messages through a real Messenger worker with the retry and failure listeners, and `./tests/Support/RecordingMessageBus.php` records the dispatches of the intake without kernel. Tests in the group `database` need PostgreSQL or MySQL 8 from `DATABASE_URL` (PostgreSQL by default in `phpunit.dist.xml`; the database name must end with `_test`, because one test drops every table); `./tests/Kernel/TestDatabase.php` creates the schema once per process by running all registered migrations, the bundle's own ones included, and one test runs them on an empty database to prove their order. The same tests run on both platforms; the few statements that cannot be portable branch on the DBAL platform.
+- `unit` (`./tests/Unit`): no kernel, no database; the intake, the filters, the limiters, the router, the adapters, the console twins, the answer handlers, the sanitizer, the GitLab reply port and the container wiring against stubs and in-memory doubles (`./tests/Support`; the answer handlers' state tables over the in-memory doubles in `./tests/Unit/Answer/Handler/`).
+- `integration` (`./tests/Integration`): boots the test kernel `./tests/Kernel/TestKernel.php`, a minimal host application with the dependency bundles, header-based test authentication (`X-Test-User`, `X-Test-Roles`) with neutral test roles (`./tests/Kernel/TestRoles.php`, `ROLE_WEBHOOK_ADMIN`) and a test permission voter that maps the bundle's permissions to them, a frozen `clock` (`MockClock`) for the Standard Webhooks replay window, test adapters with an event context, and the log channels `webhook` and `request` in a test log file. Kernel variants cover a host without the `clock` service, without a lock factory, MonologBundle and `http_client`, and the GitLab reply client without its library (simulated by building the bundle with `new OptionalLibraries([Gitlab\Client::class])`), with the adapter `gitlab` disabled, enabled, and with the host's own reply transport; for the process start, a host with FlowableBundle registered (the Flowable engine port), the in-memory engine `./tests/Support/FakeProcessEngine.php` as the host's engine, the bundle's default transport, and a catch-up window other than the default; for the answer worker, the complete worker with the host's own agent `./tests/Support/FakeAnswerAgent.php`, the GitLab reply port and a recording GitLab transport, and the same without the adapter `gitlab` and without the GitLab library (no reply port, so no handler). No variant installs `dmstr/neuron-ai-bundle`; the unit test of the registration stands in for its bundle class with `./tests/Support/NeuronAiBundleStandIn.php`, so the Neuron agent itself is not run in this repository. The test kernel's transport `webhook` is in memory; `./tests/Support/TransportDrain.php` runs its messages through a real Messenger worker with the retry and failure listeners, and `./tests/Support/RecordingMessageBus.php` records the dispatches of the intake without kernel. Tests in the group `database` need PostgreSQL or MySQL 8 from `DATABASE_URL` (PostgreSQL by default in `phpunit.dist.xml`; the database name must end with `_test`, because one test drops every table); `./tests/Kernel/TestDatabase.php` creates the schema once per process by running all registered migrations, the bundle's own ones included, and one test runs them on an empty database to prove their order. The same tests run on both platforms; the few statements that cannot be portable branch on the DBAL platform.
 
 The intake is covered by a data-driven matrix: each row (`./tests/Support/IntakeCase.php`) is an endpoint configuration, one request and the expected status, reason, route and hand-over in each mode (`./tests/Support/IntakeExpectation.php`). `./tests/Support/IntakeHarness.php` runs a row without kernel and database (the real intake over an in-memory store), the group `database` runs the same rows against the database. The source-neutral rows (`./tests/Support/IntakeMatrix.php`) use the test adapters `./tests/Kernel/ContextTestAdapter.php` (context from the JSON body), `./tests/Kernel/ActorlessTestAdapter.php` (a source without actor and facts) and `./tests/Kernel/FilterAttributesTestAdapter.php` (one declared attribute of each kind). A source adapter with fixtures adds its rows in its own data provider with the same row shape. Its fixtures are YAML files under `./tests/Fixtures/<source>/`, one delivery per file with `origin`, `headers` and `body`, loaded through `./tests/Support/FixtureSet.php`; `origin` is `captured` (a recorded delivery with neutral values), `documented (<source of the shape>)` (built from the source's documentation, every value invented, for a source without recorded deliveries) or `derived from <fixture> (<what changed>)` (single values of another fixture of the same source changed). `./tests/Support/FixtureMatrix.php` turns fixtures into rows with the source's default endpoint and, for a path secret source, the secret path segment of every request; the traits `./tests/Support/FixtureSequenceTests.php` and `./tests/Support/IntakeHarnessSequences.php` run a source's sequences (several deliveries to one endpoint, then the event rows in order) without database, and `./tests/Integration/Intake/IntakeMatrixDatabaseTestCase.php` runs them against the database. Two sources have fixtures: GitLab (`./tests/Support/GitlabFixtures.php`, `./tests/Support/GitlabMatrix.php`), whose fixtures are captured GitLab 15.11 deliveries with neutral values or derived from them, and Basecamp 4 (`./tests/Support/Basecamp4Fixtures.php`, `./tests/Support/Basecamp4Matrix.php`), whose fixtures are all documented or derived, none captured. `./tests/Unit/Fixtures/FixtureAnonymisationTest.php` guards the anonymisation with one definition per source: structural rules on every fixture (only the source's `example.com` hosts, no redaction placeholders, no avatar service, ASCII only, a valid `origin`, the source's headers with fixture values only), and, when the source's environment variable points to a local directory of raw captures (never committed; `WEBHOOK_RAW_CAPTURES_DIR` for GitLab, `WEBHOOK_RAW_CAPTURES_DIR_BASECAMP4` for Basecamp 4), a check that no value of those captures occurs in any fixture of any source; without the variable that check is skipped. `./tests/Unit/Intake/Basecamp4LogTest.php` runs Basecamp 4 deliveries through the intake with a logger without the redaction processor and fails if a raw log record carries the secret path segment, the request path or any text of the payload; a deliberately leaking test adapter proves that the check detects a leak.
 
@@ -1254,3 +1470,4 @@ MIT, see [LICENSE](LICENSE).
 <!-- - revised 2026-12-03 (Basecamp 4 adapter: section, table row, config, verifyPathSecret(), fixture origins, anonymisation per source, log test) -->
 <!-- - revised 2026-12-04 (GitLab reply client: section, optional packages, registration, transport, connection contract, errors; not built yet, tests) -->
 <!-- - revised 2026-12-06 (0.4.0: process start of routed events, transport and FlowableBundle wiring, process variables, reason categories, engine port, answer process, catch-up, process commands, event references, upgrade from 0.3.x, CI matrix over the flowable-bundle bounds) -->
+<!-- - revised 2026-12-07 (answer worker, 0.5.0) -->

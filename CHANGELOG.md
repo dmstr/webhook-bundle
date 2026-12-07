@@ -4,6 +4,52 @@
 
 All notable changes to this bundle. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/) and come from the Git tags.
 
+## [0.5.0] - Unreleased
+
+Started events can be answered: the optional answer worker serves the two external worker tasks of the shipped answer process, runs the route's agent on the note that triggered the event, posts the sanitized answer to GitLab and ends the event `completed` with the reference of the posted note, or posts a short error answer and ends it `failed` with a reason category. It is registered only where an agent and a reply port exist; without them nothing changes. Action is needed on upgrade: a migration, and, to answer, an agent, the tool map, the worker process and a check of the instances that already wait at the answer task. No public API breaks; an application that serves the answer topics with a handler of its own has to remove it before the bundle's handlers are registered (see Upgrade notes).
+
+Upgrade notes:
+
+- Run the migrations (`php bin/console doctrine:migrations:migrate`). The new migration `Dmstr\Webhook\Migrations\Version20261207120000` adds two columns to `webhook_event` and writes no row: `answer_claimed_at` (nullable, the lease of an answer attempt) and `answer_attempts` (not null, default 0, the attempt counter); existing events get 0 attempts and no claim.
+- Without an agent and a reply port nothing changes: no answer handler is registered, the container builds as before, and started process instances wait at the answer task as in 0.4.0.
+- Optional, to answer: provide an agent. Either install `dmstr/neuron-ai-bundle` 0.3 (suggested, never required) and register its bundle in the kernel, so the bundle registers `Answer\Agent\Neuron\NeuronAnswerAgent`, or define or alias the service `Dmstr\Webhook\Answer\Agent\AnswerAgentInterface` yourself (it wins over the Neuron agent). The reply port for GitLab comes with the GitLab reply client (`m4tthumphrey/php-gitlab-api`, the adapter `gitlab` enabled, a reply transport, and a `replyConnection` on the endpoints).
+- Configure `dmstr_webhook.answer.tool_project_arguments`, the map of tool name to the name of the argument that carries the project, for every tool the agent may call. The default is empty and the bundle ships no tool names: every tool call is then refused, silently, and the agent answers without any tool result. A tool that takes the project path instead of the id is refused as well, because the event's project id is compared exactly.
+- Run the worker: `php bin/console flowable:external-worker:run --topic=webhook-answer --topic=webhook-error-answer --lock-duration=PT15M` (with `--api-configuration=<uuid>` when there are several Flowable connections) as a long-running process with `ext-pcntl`, a stop grace period above the slowest attempt and a restart on exit. Keep the lock duration above the slowest attempt and above `dmstr_webhook.answer.claim_lease` (600 seconds by default; the runner's default lock is `PT10M`), so a job delivered again after its lock expired finds the claim of the dead attempt expired.
+- No redeploy of the process definition: it is unchanged, and `webhook:process:deploy` reports `unchanged`.
+- An application that serves `webhook-answer` or `webhook-error-answer` with a handler of its own must remove it once the bundle's handlers are registered: the handler registry of `dmstr/flowable-bundle` throws on its first use when two handlers claim one topic, and the bundle has no setting that keeps its handlers out while an agent and a reply port exist.
+- Existing data: process instances that wait at the answer task when the worker first runs are answered, however old. Their events are `started` without `reply_reference` and with `answer_attempts` 0, so the first job claims each as its first attempt, runs the agent of the process variable `webhookAgent` (or of the event's route) and posts the answer, or ends the event `failed` with an error answer. Events whose instance no longer waits at the answer task stay `started`; the bundle acts only on a job of the engine. List the candidates before the first run:
+
+  ```sql
+  SELECT dedupe_key, type, route, process_instance_id, received_at
+  FROM webhook_event
+  WHERE status = 'started' AND reply_reference IS NULL
+  ORDER BY received_at;
+  ```
+
+  To avoid late answers, delete the process instances of the questions that should not be answered in the engine before the first run; their events stay `started`.
+
+### Added
+
+- The answer worker, two external worker handlers of `dmstr/flowable-bundle`. `Answer\AnswerHandler` (topic `webhook-answer`) claims the started event, takes the agent from the process variable `webhookAgent` or the event's route, reads the question from the stored payload through the adapter capability below, runs the agent through `Answer\Agent\AnswerAgentInterface` with the question as the only user message and every tool call restricted to the event's project, sanitizes the answer and posts it through `Answer\Reply\AnswerReplyPortInterface` as a reply in the discussion of the question or, without a discussion or when GitLab reports it as not found or not repliable, as one new note with a sanitized quote of the question; the event becomes `completed` with `replyReference`. An event that is no longer `started` or already has a reply reference is only completed. Retryable failures (`agent_failed`, `reply_failed`, `answer_failed`) are reported as `fail` with at least one retry and a delay, up to `max_attempts` counted on the event; then, and at once where a retry is pointless, the attempt writes the category to `error` and raises the BPMN error `WEBHOOK_ANSWER_FAILED`. `Answer\ErrorAnswerHandler` (topic `webhook-error-answer`) then posts one short error answer with the category and the process instance id, once, and ends the event `failed` with the category in `reason` and `error` (and the error answer in `replyReference` when it was posted), also when posting fails. The handlers never throw, and the engine, the event and the log see categories only. Known residual risk: a worker that dies between posting and storing the reference leaves the event `started`, and the next attempt posts a second answer, because the reply client has no read operation.
+- Reason categories of the answer, `Answer\AnswerFailure`: `answer_claimed`, `answer_attempts_exhausted`, `agent_missing`, `agent_unavailable`, `agent_failed`, `injection_blocked`, `question_unreadable`, `reply_port_missing`, `reply_connection_unusable`, `reply_target_unsupported`, `reply_failed`, `answer_not_recorded`, `answer_failed`.
+- The agent port `Answer\Agent\AnswerAgentInterface` with `AnswerAgentRequest`, `AnswerAgentResult` and `AnswerAgentOutcome`, and its implementation `Answer\Agent\Neuron\NeuronAnswerAgent` on `dmstr/neuron-ai-bundle` 0.3: one stateless turn of the agent's current published version (resolved as IRI `/api/agents/<uuid>`, full UUID or slug) with a tool argument guard built from the tool map and the event's project.
+- The reply port `Answer\Reply\AnswerReplyPortInterface` with `AnswerReplyResult` and `AnswerReplyOutcome`, autoconfigured with the new tag `dmstr_webhook.answer_reply_port` (`WebhookBundle::ANSWER_REPLY_PORT_TAG`), and its implementation `Answer\Reply\Gitlab\GitlabAnswerReplyPort` over `GitlabReplyClient`, which uses `replyToDiscussion()` and `addNote()` and nothing else and stores the GitLab note id as the reference.
+- `Answer\AnswerSanitizer`: quick action lines and mentions defused with a zero-width space, images and the tags of remote content removed, code kept literal, a defensive fallback on failure; its limits are listed in the class comment and the README.
+- The optional adapter capability `Adapter\TriggeringNoteTextInterface` (`triggeringNoteText(string $payload): ?string`, the text of the triggering note from the stored payload), implemented by the GitLab adapter (`object_attributes.note` of a note payload, unmodified).
+- The configuration node `dmstr_webhook.answer`: `claim_lease` (default 600 seconds), `max_attempts` (default 3), `retry_delay` (default 30 seconds) and `tool_project_arguments` (default empty, fail-closed); not published as parameters.
+- Conditional registration (`DependencyInjection\Compiler\ResolveAnswerWorkerPass`): the GitLab reply port with the GitLab reply client; the Neuron agent when `dmstr/neuron-ai-bundle` is installed, its bundle is registered in the kernel and its services `AgentReferenceResolver` and `AgentRunner` exist; the handlers only when an agent service and at least one reply port exist. An application's own definition or alias of `AnswerAgentInterface` wins.
+- Fields of `WebhookEvent`, in the admin resource and its list group: `answerClaimedAt` and `answerAttempts`. `replyReference` and `error` are now set by the answer worker, and the status `completed` is now used.
+- The migration `Dmstr\Webhook\Migrations\Version20261207120000` (Schema API, portable) with the columns of these fields.
+- `EventStore` methods of the answer, each one conditional statement from `started`: `claimAnswer()` (claim with lease and attempt counter), `releaseAnswer()`, `recordAnswer()` (`started` → `completed`) and `failAnswer()` (`started` → `failed`).
+- Kernel variants and test support for the answer worker: the host's own agent with the GitLab reply port and a recording GitLab transport, the same without the adapter `gitlab` and without the GitLab library; in-memory doubles for the handlers' state tables and a stand-in for the bundle class of `dmstr/neuron-ai-bundle` in the registration test. The Neuron agent is not run in this repository's workflow, where `dmstr/neuron-ai-bundle` is not installed.
+- README section on the answer worker: registration, configuration, life cycle with both state tables, reason categories, tool calls, sanitizing, the fallback note, idempotence and the residual double answer, running the worker, own agents and reply ports, logging and limits; upgrade from 0.4.x.
+
+### Changed
+
+- `Adapter\GitlabParser` implements `Adapter\TriggeringNoteTextInterface`.
+- `config/services.yaml` excludes `src/Answer/` from resource discovery; `WebhookBundle` registers its services explicitly.
+- `dmstr/neuron-ai-bundle` is a new suggestion.
+
 ## [0.4.0] - 2026-12-06
 
 Routed events start a process: in the mode `process`, every event that becomes `routed` is started asynchronously as one instance of the route's process definition in Flowable, through a new engine port, and the event ends `started` with the process instance id or `failed` with a reason category. Action is needed on upgrade: a migration, a durable Messenger transport with a worker, FlowableBundle, the deployed process definition and a schedule for the catch-up, and a check of the events that are `routed` already.
@@ -208,3 +254,4 @@ Initial public release.
 <!-- - revised 2026-12-04 (0.3.0: GitLab reply client, conditional loading, reply transport, suggestions and allow-plugins) -->
 <!-- - revised 2026-12-06 (0.4.0, unreleased: process start of routed events, engine port, answer process, catch-up, upgrade notes with the check query) -->
 <!-- - revised 2026-12-06 (0.4.0: release date) -->
+<!-- - revised 2026-12-07 (answer worker, 0.5.0) -->
