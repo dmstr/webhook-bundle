@@ -49,6 +49,15 @@ use Symfony\Component\Uid\Uuid;
  * routed events without instance that no attempt holds
  * ({@see self::startCatchUpCandidates()}).
  *
+ * The answer of a started event follows the same pattern: an attempt claims
+ * it and counts itself ({@see self::claimAnswer()}, a lease in
+ * `answer_claimed_at` and the counter `answer_attempts`; the status stays
+ * `started`), releases its own claim when it fails
+ * ({@see self::releaseAnswer()}), records the posted answer (`started` →
+ * `completed`, {@see self::recordAnswer()}) or ends the answer path
+ * (`started` → `failed`, {@see self::failAnswer()}); each write is one
+ * conditional update from `started`.
+ *
  * All are plain DBAL calls with the id bound as type `uuid` (native UUID on
  * PostgreSQL, BINARY(16) on MySQL) and timestamps computed in PHP and bound
  * as `datetimetz_immutable`, portable to every Doctrine platform.
@@ -403,6 +412,217 @@ final readonly class EventStore
         return $candidates;
     }
 
+    /**
+     * Claims a started event without posted answer for one answer attempt
+     * and counts the attempt, in one conditional update:
+     *
+     *     UPDATE webhook_event
+     *     SET answer_claimed_at = :now, answer_attempts = answer_attempts + 1
+     *     WHERE id = :id AND status = 'started' AND reply_reference IS NULL
+     *       AND (answer_claimed_at IS NULL OR answer_claimed_at < :expired)
+     *
+     * with `:expired` = $now minus $leaseSeconds. The status stays `started`
+     * until the answer is recorded ({@see self::recordAnswer()}) or the
+     * answer path gives up ({@see self::failAnswer()}), so an attempt that
+     * dies after its claim leaves an event that a later attempt claims again
+     * once the lease expired; the counter keeps every claim. Of two
+     * concurrent claims exactly one changes the row.
+     *
+     * Affected rows: the counter always changes, so every match counts on
+     * MySQL (which counts changed rows) as on PostgreSQL. As in
+     * {@see self::claimStart()}, a second claim in the same second does not
+     * match, because the first one's $now is not older than $now minus the
+     * lease (at least one second; the column has second precision).
+     *
+     * The counter after the claim is read without `RETURNING` (MySQL has
+     * none), in a SELECT on the claim just written:
+     *
+     *     SELECT answer_attempts FROM webhook_event
+     *     WHERE id = :id AND answer_claimed_at = :now
+     *
+     * Null when that row is not found, e.g. because another attempt took the
+     * claim over in between (only possible with clocks further apart than
+     * the lease); the caller then does not hold the claim.
+     *
+     * The timestamps are written and compared in UTC (a MySQL DATETIME stores
+     * no offset), so workers with different default time zones agree.
+     *
+     * @param int $leaseSeconds how long a claim blocks other attempts; at least 1
+     *
+     * @return int|null the attempt counter after this claim (1 for the first), null when not claimed
+     */
+    public function claimAnswer(Uuid $eventId, \DateTimeImmutable $now, int $leaseSeconds): ?int
+    {
+        if ($leaseSeconds < 1) {
+            throw new \InvalidArgumentException('The lease of an answer claim must be at least one second.');
+        }
+        $now = self::utc($now);
+        $connection = $this->entityManager->getConnection();
+
+        $changed = $connection->executeStatement(
+            'UPDATE '.WebhookEvent::TABLE.' SET answer_claimed_at = :now, answer_attempts = answer_attempts + 1'
+            .' WHERE id = :id AND status = :started AND reply_reference IS NULL'
+            .' AND (answer_claimed_at IS NULL OR answer_claimed_at < :expired)',
+            [
+                'now' => $now,
+                'id' => $eventId,
+                'started' => WebhookEvent::STATUS_STARTED,
+                'expired' => $now->modify(\sprintf('-%d seconds', $leaseSeconds)),
+            ],
+            [
+                'now' => Types::DATETIMETZ_IMMUTABLE,
+                'id' => 'uuid',
+                'expired' => Types::DATETIMETZ_IMMUTABLE,
+            ],
+        );
+        if ((int) $changed < 1) {
+            return null;
+        }
+
+        $attempts = $connection->fetchOne(
+            'SELECT answer_attempts FROM '.WebhookEvent::TABLE.' WHERE id = :id AND answer_claimed_at = :now',
+            ['id' => $eventId, 'now' => $now],
+            ['id' => 'uuid', 'now' => Types::DATETIMETZ_IMMUTABLE],
+        );
+
+        return false === $attempts || null === $attempts ? null : (int) $attempts;
+    }
+
+    /**
+     * Gives up the claim of a failed answer attempt, so that a retry claims
+     * the event at once instead of after the lease; the counter stays:
+     *
+     *     UPDATE webhook_event SET answer_claimed_at = NULL [, error = :category]
+     *     WHERE id = :id AND status = 'started' AND answer_claimed_at = :claimedAt
+     *
+     * Only the attempt's own claim ($claimedAt, the $now of its
+     * {@see self::claimAnswer()}) is released, never a later claim of another
+     * attempt. With $category (a reason category, clipped to the reason
+     * length) the category is written to `error` as well; the event stays
+     * `started`, and the category is what a later error answer reports. The
+     * claim always changes (to null), so the affected rows are the matched
+     * rows on MySQL too.
+     *
+     * @param string|null $category the reason category of the failed attempt, non-empty; null leaves `error` as it is
+     *
+     * @return bool whether this call released the claim
+     */
+    public function releaseAnswer(Uuid $eventId, \DateTimeImmutable $claimedAt, ?string $category = null): bool
+    {
+        $set = 'answer_claimed_at = NULL';
+        $parameters = [
+            'id' => $eventId,
+            'started' => WebhookEvent::STATUS_STARTED,
+            'claimedAt' => self::utc($claimedAt),
+        ];
+        if (null !== $category) {
+            $set .= ', error = :category';
+            $parameters['category'] = self::answerCategory($category);
+        }
+
+        $changed = $this->entityManager->getConnection()->executeStatement(
+            'UPDATE '.WebhookEvent::TABLE.' SET '.$set
+            .' WHERE id = :id AND status = :started AND answer_claimed_at = :claimedAt',
+            $parameters,
+            [
+                'id' => 'uuid',
+                'claimedAt' => Types::DATETIMETZ_IMMUTABLE,
+            ],
+        );
+
+        return (int) $changed > 0;
+    }
+
+    /**
+     * Records the posted answer of a started event: `started` → `completed`
+     * with the reply reference, the reason and the error cleared and the
+     * claim cleared. One conditional update that needs the attempt's own
+     * claim:
+     *
+     *     UPDATE webhook_event
+     *     SET status = 'completed', reply_reference = :reply, reason = NULL, error = NULL, answer_claimed_at = NULL
+     *     WHERE id = :id AND status = 'started' AND answer_claimed_at = :claimedAt
+     *
+     * The status always changes, so the affected rows are the matched rows
+     * on MySQL too. Nothing happens when the event is no longer started or
+     * another attempt holds the claim (e.g. it took the claim over after the
+     * lease).
+     *
+     * @param \DateTimeImmutable $claimedAt      the $now of the attempt's {@see self::claimAnswer()}
+     * @param string             $replyReference the reference of the posted answer, 1 to 255 characters
+     *
+     * @return bool whether this call completed the event
+     */
+    public function recordAnswer(Uuid $eventId, \DateTimeImmutable $claimedAt, string $replyReference): bool
+    {
+        self::assertReplyReference($replyReference);
+
+        $changed = $this->entityManager->getConnection()->executeStatement(
+            'UPDATE '.WebhookEvent::TABLE.' SET status = :completed, reply_reference = :reply, reason = NULL, error = NULL, answer_claimed_at = NULL'
+            .' WHERE id = :id AND status = :started AND answer_claimed_at = :claimedAt',
+            [
+                'completed' => WebhookEvent::STATUS_COMPLETED,
+                'reply' => $replyReference,
+                'id' => $eventId,
+                'started' => WebhookEvent::STATUS_STARTED,
+                'claimedAt' => self::utc($claimedAt),
+            ],
+            [
+                'id' => 'uuid',
+                'claimedAt' => Types::DATETIMETZ_IMMUTABLE,
+            ],
+        );
+
+        return (int) $changed > 0;
+    }
+
+    /**
+     * Ends an answer path that gave up: `started` → `failed` with the reason
+     * category in `reason` and `error`, the reference of the posted error
+     * answer when given, and the claim cleared. One conditional update from
+     * `started`, without a claim (it ends an event the answer path gave up,
+     * whichever attempt does so):
+     *
+     *     UPDATE webhook_event
+     *     SET status = 'failed', reason = :category, error = :category, answer_claimed_at = NULL
+     *         [, reply_reference = :reply]
+     *     WHERE id = :id AND status = 'started'
+     *
+     * `reply_reference` is written only when $replyReference is given. The
+     * status always changes, so the affected rows are the matched rows on
+     * MySQL too. An event that meanwhile became `completed` stays untouched.
+     *
+     * @param string      $category       the reason category, non-empty (clipped to the reason length)
+     * @param string|null $replyReference the reference of the posted error answer, 1 to 255 characters; null writes none
+     *
+     * @return bool whether this call changed the event
+     */
+    public function failAnswer(Uuid $eventId, string $category, ?string $replyReference = null): bool
+    {
+        $category = self::answerCategory($category);
+        $set = 'status = :failed, reason = :reason, error = :error, answer_claimed_at = NULL';
+        $parameters = [
+            'failed' => WebhookEvent::STATUS_FAILED,
+            'reason' => $category,
+            'error' => $category,
+            'id' => $eventId,
+            'started' => WebhookEvent::STATUS_STARTED,
+        ];
+        if (null !== $replyReference) {
+            self::assertReplyReference($replyReference);
+            $set .= ', reply_reference = :reply';
+            $parameters['reply'] = $replyReference;
+        }
+
+        $changed = $this->entityManager->getConnection()->executeStatement(
+            'UPDATE '.WebhookEvent::TABLE.' SET '.$set.' WHERE id = :id AND status = :started',
+            $parameters,
+            ['id' => 'uuid'],
+        );
+
+        return (int) $changed > 0;
+    }
+
     /** The adapter's id, or its SHA-256 hex when it exceeds the column. */
     public static function dedupeKey(string $id): string
     {
@@ -448,6 +668,23 @@ final readonly class EventStore
         return null === $reason ? null : mb_substr($reason, 0, WebhookEvent::MAX_REASON_LENGTH);
     }
 
+    /** A reason category of the answer: non-empty, clipped to the reason column like every reason. */
+    private static function answerCategory(string $category): string
+    {
+        if ('' === $category) {
+            throw new \InvalidArgumentException('The reason category of an answer must not be empty.');
+        }
+
+        return (string) self::clipReason($category);
+    }
+
+    private static function assertReplyReference(string $replyReference): void
+    {
+        if ('' === $replyReference || mb_strlen($replyReference) > WebhookEvent::MAX_REFERENCE_LENGTH) {
+            throw new \InvalidArgumentException('A reply reference must have 1 to 255 characters.');
+        }
+    }
+
     private static function assertStatus(string $status): void
     {
         if (!\in_array($status, WebhookEvent::STATUSES, true)) {
@@ -461,3 +698,4 @@ final readonly class EventStore
 // - revised 2026-12-05 (references of the event context stored with the insert)
 // - revised 2026-12-05 (process start: read, claim, release, record and fail of a routed event)
 // - revised 2026-12-06 (process start: selection of the catch-up candidates)
+// - revised 2026-12-07 (answer of a started event: claim with attempt counter, release, record and fail)
