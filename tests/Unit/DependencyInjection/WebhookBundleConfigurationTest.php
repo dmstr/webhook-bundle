@@ -6,6 +6,8 @@ declare(strict_types=1);
 
 namespace Dmstr\Webhook\Tests\Unit\DependencyInjection;
 
+use Dmstr\Webhook\Answer\AnswerHandler;
+use Dmstr\Webhook\Answer\ErrorAnswerHandler;
 use Dmstr\Webhook\Process\Start\ProcessStartCatchUp;
 use Dmstr\Webhook\Process\Start\ProcessStartCatchUpResult;
 use Dmstr\Webhook\Process\Start\ProcessStarter;
@@ -23,8 +25,11 @@ use Symfony\Component\DependencyInjection\Reference;
  * defaults to and is capped at 1 MiB, the rate limit defaults to 60 per
  * minute, the window of the process start catch-up defaults to 300 seconds
  * (minimum age) to 86400 seconds (age limit), and the age limit must exceed
- * the minimum age and the lease of a start claim. Loads the extension into
- * a bare ContainerBuilder; no kernel, no database.
+ * the minimum age and the lease of a start claim. The settings of the answer
+ * worker (`answer`) default to the handlers' defaults with an empty tool map,
+ * arrive at the handlers' arguments with tool names kept verbatim, and
+ * reject an invalid lease, attempt limit, retry delay or tool map. Loads the
+ * extension into a bare ContainerBuilder; no kernel, no database.
  */
 final class WebhookBundleConfigurationTest extends TestCase
 {
@@ -102,6 +107,60 @@ final class WebhookBundleConfigurationTest extends TestCase
         self::assertSame(ProcessStarter::LEASE_SECONDS + 1, $container->getParameter('dmstr_webhook.catch_up.max_age'));
     }
 
+    public function testTheAnswerSettingsDefault(): void
+    {
+        $container = self::load([]);
+
+        $handler = $container->getDefinition(AnswerHandler::class);
+        self::assertSame(AnswerHandler::DEFAULT_CLAIM_LEASE, $handler->getArgument('$claimLease'));
+        self::assertSame(AnswerHandler::DEFAULT_MAX_ATTEMPTS, $handler->getArgument('$maxAttempts'));
+        self::assertSame(AnswerHandler::DEFAULT_RETRY_DELAY, $handler->getArgument('$retryDelay'));
+        self::assertSame([], $handler->getArgument('$toolProjectArguments'), 'no tool names shipped: every tool call is refused');
+        self::assertSame(AnswerHandler::DEFAULT_CLAIM_LEASE, $container->getDefinition(ErrorAnswerHandler::class)->getArgument('$claimLease'));
+        self::assertSame([600, 3, 30], [AnswerHandler::DEFAULT_CLAIM_LEASE, AnswerHandler::DEFAULT_MAX_ATTEMPTS, AnswerHandler::DEFAULT_RETRY_DELAY]);
+    }
+
+    public function testTheAnswerSettingsArriveAtTheHandlers(): void
+    {
+        $tools = ['gitlab-mcp.get_issue' => 'project_id', 'Search.Notes-v2' => 'project-path', 'share%d' => 'p%s'];
+        $container = self::load(['answer' => ['claim_lease' => 1, 'max_attempts' => 7, 'retry_delay' => 0, 'tool_project_arguments' => $tools]]);
+
+        $handler = $container->getDefinition(AnswerHandler::class);
+        self::assertSame(1, $handler->getArgument('$claimLease'));
+        self::assertSame(7, $handler->getArgument('$maxAttempts'));
+        self::assertSame(0, $handler->getArgument('$retryDelay'));
+        // Keys verbatim (no `-` to `_`, no lower-casing); a `%` escaped, so
+        // the container resolves no parameter in it.
+        self::assertSame(['gitlab-mcp.get_issue' => 'project_id', 'Search.Notes-v2' => 'project-path', 'share%%d' => 'p%%s'], $handler->getArgument('$toolProjectArguments'));
+        self::assertSame(1, $container->getDefinition(ErrorAnswerHandler::class)->getArgument('$claimLease'));
+    }
+
+    /** @return iterable<string, array{array<string, mixed>}> */
+    public static function invalidAnswerSettings(): iterable
+    {
+        yield 'lease zero' => [['claim_lease' => 0]];
+        yield 'attempts zero' => [['max_attempts' => 0]];
+        yield 'negative retry delay' => [['retry_delay' => -1]];
+        yield 'lease not an integer' => [['claim_lease' => '10 minutes']];
+        yield 'empty tool name' => [['tool_project_arguments' => ['' => 'project_id']]];
+        yield 'empty argument name' => [['tool_project_arguments' => ['gitlab.get_issue' => '']]];
+        yield 'integer argument name' => [['tool_project_arguments' => ['gitlab.get_issue' => 1]]];
+        yield 'boolean argument name' => [['tool_project_arguments' => ['gitlab.get_issue' => true]]];
+        yield 'null argument name' => [['tool_project_arguments' => ['gitlab.get_issue' => null]]];
+        yield 'list instead of a map' => [['tool_project_arguments' => ['project_id']]];
+        yield 'array as argument name' => [['tool_project_arguments' => ['gitlab.get_issue' => ['project_id']]]];
+    }
+
+    /**
+     * @param array<string, mixed> $answer
+     */
+    #[DataProvider('invalidAnswerSettings')]
+    public function testInvalidAnswerSettingsAreRejected(array $answer): void
+    {
+        $this->expectException(InvalidConfigurationException::class);
+        self::load(['answer' => $answer]);
+    }
+
     public function testAdaptersAreSwitchedPerSource(): void
     {
         $container = self::load(['adapters' => ['gitlab' => true, 'basecamp' => false, 'passthrough' => false]]);
@@ -148,3 +207,4 @@ final class WebhookBundleConfigurationTest extends TestCase
 }
 
 // - revised 2026-12-06 (window of the process start catch-up)
+// - revised 2026-12-07 (settings of the answer worker)

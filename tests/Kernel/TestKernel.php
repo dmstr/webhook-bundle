@@ -15,15 +15,23 @@ use Dmstr\DoctrineAuditLog\Entity\LogEntry;
 use Dmstr\Flowable\FlowableBundle;
 use Dmstr\OpenApiJsonSchema\OpenApiJsonSchemaBundle;
 use Dmstr\OpenApiJsonSchema\Service\OperationInputSchemaResolver;
+use Dmstr\Flowable\Worker\ExternalWorkerHandlerRegistry;
 use Dmstr\Webhook\Adapter\GitlabParser;
+use Dmstr\Webhook\Answer\Agent\AnswerAgentInterface;
+use Dmstr\Webhook\Answer\AnswerHandler;
+use Dmstr\Webhook\Answer\AnswerJobSteps;
+use Dmstr\Webhook\Answer\ErrorAnswerHandler;
+use Dmstr\Webhook\Answer\Reply\Gitlab\GitlabAnswerReplyPort;
 use Dmstr\Webhook\DependencyInjection\OptionalLibraries;
 use Dmstr\Webhook\Process\ProcessEngineInterface;
 use Dmstr\Webhook\Process\Start\ProcessStartCatchUp;
 use Dmstr\Webhook\Process\Start\ProcessStarter;
 use Dmstr\Webhook\Reply\Gitlab\GitlabReplyClient;
+use Dmstr\Webhook\Tests\Support\FakeAnswerAgent;
 use Dmstr\Webhook\Tests\Support\FakeProcessEngine;
 use Dmstr\Webhook\Tests\Support\HostTestMessage;
 use Dmstr\Webhook\Tests\Support\RecordingDeliveryHandler;
+use Dmstr\Webhook\Tests\Support\RecordingGitlabHttpClient;
 use Dmstr\Webhook\WebhookBundle;
 use Doctrine\Bundle\DoctrineBundle\DoctrineBundle;
 use Doctrine\Bundle\MigrationsBundle\DoctrineMigrationsBundle;
@@ -159,12 +167,32 @@ use function Symfony\Component\DependencyInjection\Loader\Configurator\service;
  *   routes a message of its own ({@see HostTestMessage}) to its transport
  *   {@see self::HOST_TRANSPORT} (in memory, public service
  *   {@see self::HOST_TRANSPORT_SERVICE}).
+ * - {@see self::ENV_ANSWER}: the answer worker complete, as a host runs it
+ *   without dmstr/neuron-ai-bundle: FlowableBundle registered (as in
+ *   {@see self::ENV_FLOWABLE}), the GitLab adapter with its library, the
+ *   host's own agent {@see FakeAnswerAgent} (public service, the alias
+ *   {@see AnswerAgentInterface} points to it), the reply transport
+ *   `dmstr_webhook.reply_http_client` over a {@see RecordingGitlabHttpClient}
+ *   (public service; its base URL is the default of the reply fixtures) and a
+ *   non-default `dmstr_webhook.answer` ({@see self::ANSWER_CLAIM_LEASE},
+ *   {@see self::ANSWER_MAX_ATTEMPTS}, {@see self::ANSWER_RETRY_DELAY},
+ *   {@see self::ANSWER_TOOLS});
+ * - {@see self::ENV_ANSWER_GITLAB_OFF}: as {@see self::ENV_ANSWER} with the
+ *   adapter `gitlab` disabled and `http_client` as reply transport, so there
+ *   is no reply port and no answer handler;
+ * - {@see self::ENV_ANSWER_NO_GITLAB_LIBRARY}: as {@see self::ENV_ANSWER}
+ *   with m4tthumphrey/php-gitlab-api counting as not installed and
+ *   `http_client` as reply transport, so there is no reply port and no
+ *   answer handler.
+ * In every other variant there is no agent (dmstr/neuron-ai-bundle is not
+ * installed with this package), so the answer handlers are not registered.
  *
  * Where the GitLab reply client is registered, {@see self::process()} makes
  * it public, as a consumer of the host would keep it, so the tests can fetch
  * it; the same for the alias {@see ProcessEngineInterface} of the process
- * engine port, the {@see ProcessStarter}, the {@see ProcessStartCatchUp}
- * and the Messenger transports.
+ * engine port, the {@see ProcessStarter}, the {@see ProcessStartCatchUp},
+ * the Messenger transports, the services of the answer worker and
+ * FlowableBundle's {@see ExternalWorkerHandlerRegistry}.
  *
  * Cache and logs live under the system temp directory, one directory per
  * variant, so a test run leaves no files in the repository.
@@ -184,6 +212,21 @@ final class TestKernel extends Kernel implements CompilerPassInterface
     public const string ENV_FAKE_ENGINE = 'test_fake_engine';
     public const string ENV_DEFAULT_TRANSPORT = 'test_default_transport';
     public const string ENV_CATCH_UP = 'test_catch_up';
+    public const string ENV_ANSWER = 'test_answer';
+    public const string ENV_ANSWER_GITLAB_OFF = 'test_answer_gitlab_off';
+    public const string ENV_ANSWER_NO_GITLAB_LIBRARY = 'test_answer_no_gitlab_library';
+
+    /** `dmstr_webhook.answer.claim_lease` of the answer variants (the default is 600). */
+    public const int ANSWER_CLAIM_LEASE = 120;
+    /** `dmstr_webhook.answer.max_attempts` of the answer variants, configured explicitly (equal to the default 3). */
+    public const int ANSWER_MAX_ATTEMPTS = 3;
+    /** `dmstr_webhook.answer.retry_delay` of the answer variants (the default is 30). */
+    public const int ANSWER_RETRY_DELAY = 7;
+    /** `dmstr_webhook.answer.tool_project_arguments` of the answer variants: tool names with `-` and `.`, kept verbatim. */
+    public const array ANSWER_TOOLS = [
+        'gitlab-mcp.get_issue' => 'project_id',
+        'search_notes' => 'project-path',
+    ];
 
     /** `dmstr_webhook.catch_up.min_age` of {@see self::ENV_CATCH_UP} (the default is 300). */
     public const int CATCH_UP_MIN_AGE = 60;
@@ -246,7 +289,7 @@ final class TestKernel extends Kernel implements CompilerPassInterface
         if ($this->hasFlowable()) {
             yield new FlowableBundle();
         }
-        yield new WebhookBundle(new OptionalLibraries(self::ENV_NO_GITLAB_LIBRARY === $this->environment ? [GitlabClient::class] : []));
+        yield new WebhookBundle(new OptionalLibraries(\in_array($this->environment, [self::ENV_NO_GITLAB_LIBRARY, self::ENV_ANSWER_NO_GITLAB_LIBRARY], true) ? [GitlabClient::class] : []));
     }
 
     /**
@@ -302,7 +345,13 @@ final class TestKernel extends Kernel implements CompilerPassInterface
     /** Whether FlowableBundle is registered (it needs MonologBundle). */
     public function hasFlowable(): bool
     {
-        return self::ENV_FLOWABLE === $this->environment && $this->hasMonolog();
+        return (self::ENV_FLOWABLE === $this->environment || $this->hasFakeAgent()) && $this->hasMonolog();
+    }
+
+    /** Whether the host provides the answer agent {@see FakeAnswerAgent} (the answer variants). */
+    public function hasFakeAgent(): bool
+    {
+        return \in_array($this->environment, [self::ENV_ANSWER, self::ENV_ANSWER_GITLAB_OFF, self::ENV_ANSWER_NO_GITLAB_LIBRARY], true);
     }
 
     /**
@@ -340,7 +389,9 @@ final class TestKernel extends Kernel implements CompilerPassInterface
         if ($container->hasAlias(ProcessEngineInterface::class)) {
             $container->getAlias(ProcessEngineInterface::class)->setPublic(true);
         }
-        foreach ([ProcessStarter::class, ProcessStartCatchUp::class, self::TRANSPORT_SERVICE, self::HOST_TRANSPORT_SERVICE] as $id) {
+        // The same for the answer worker, where it is registered, and the
+        // handler registry of FlowableBundle's runner.
+        foreach ([ProcessStarter::class, ProcessStartCatchUp::class, self::TRANSPORT_SERVICE, self::HOST_TRANSPORT_SERVICE, AnswerHandler::class, ErrorAnswerHandler::class, AnswerJobSteps::class, GitlabAnswerReplyPort::class, ExternalWorkerHandlerRegistry::class] as $id) {
             if ($container->hasDefinition($id)) {
                 $container->getDefinition($id)->setPublic(true);
             }
@@ -500,12 +551,20 @@ final class TestKernel extends Kernel implements CompilerPassInterface
         ]);
 
         $webhook = [
-            'adapters' => self::ENV_GITLAB_OFF === $this->environment
+            'adapters' => \in_array($this->environment, [self::ENV_GITLAB_OFF, self::ENV_ANSWER_GITLAB_OFF], true)
                 ? array_replace(self::ADAPTERS, [GitlabParser::SOURCE => false])
                 : self::ADAPTERS,
         ];
         if (self::ENV_CATCH_UP === $this->environment) {
             $webhook['catch_up'] = ['min_age' => self::CATCH_UP_MIN_AGE, 'max_age' => self::CATCH_UP_MAX_AGE];
+        }
+        if ($this->hasFakeAgent()) {
+            $webhook['answer'] = [
+                'claim_lease' => self::ANSWER_CLAIM_LEASE,
+                'max_attempts' => self::ANSWER_MAX_ATTEMPTS,
+                'retry_delay' => self::ANSWER_RETRY_DELAY,
+                'tool_project_arguments' => self::ANSWER_TOOLS,
+            ];
         }
         $container->extension('dmstr_webhook', $webhook);
 
@@ -554,6 +613,18 @@ final class TestKernel extends Kernel implements CompilerPassInterface
         if (self::ENV_REPLY_TRANSPORT === $this->environment) {
             // The host's own reply transport, as its end-to-end tests set it.
             $services->set(WebhookBundle::REPLY_HTTP_CLIENT, MockHttpClient::class);
+        }
+
+        if ($this->hasFakeAgent()) {
+            // The host's own answer agent; its alias wins over the bundle's.
+            $services->set(FakeAnswerAgent::class)->public();
+            $services->alias(AnswerAgentInterface::class, FakeAnswerAgent::class)->public();
+        }
+        if (self::ENV_ANSWER === $this->environment) {
+            // The host's reply transport, recording every request to GitLab.
+            $services->set(RecordingGitlabHttpClient::class)->public();
+            $services->set(WebhookBundle::REPLY_HTTP_CLIENT, MockHttpClient::class)
+                ->factory([service(RecordingGitlabHttpClient::class), 'client']);
         }
 
         if ($this->hasFakeEngine()) {
@@ -610,3 +681,4 @@ final class TestKernel extends Kernel implements CompilerPassInterface
 // - revised 2026-12-05 (process engine port: variants with FlowableBundle and with the fake engine, Messenger with an in-memory transport)
 // - revised 2026-12-05 (process start: variant with the bundle's default transport, public starter and transports)
 // - revised 2026-12-06 (process start catch-up: variant with a non-default window, public catch-up service)
+// - revised 2026-12-07 (answer worker: variants with the host's agent, with the adapter off and without the GitLab library; public answer services)
