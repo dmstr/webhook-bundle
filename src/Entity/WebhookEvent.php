@@ -37,8 +37,17 @@ use Symfony\Component\Uid\Uuid;
  * counted in `answerAttempts`; it ends with `replyReference` (`completed`)
  * or a reason category (`failed`).
  *
- * The raw payload is in no serialization group: neither the list nor the
- * item response contains it. Events are not audited, they are the trail
+ * The classifier fallback (mode `process`, an event no route rule matches
+ * and an endpoint with a classifier): the event is `classifying` until a
+ * classification attempt routes it (`routed`, `routeOrigin` `classifier`)
+ * or ignores it with a reason of its own; an attempt claims it through
+ * `classifyClaimedAt` (a lease). `attributes` holds the adapter's filter
+ * attributes of the event, written once with the row.
+ *
+ * Serialization groups: {@see self::GROUP_LIST} in the list and the item
+ * response, {@see self::GROUP_ITEM} only in the item response (the filter
+ * attributes). The raw payload is in no serialization group: neither the
+ * list nor the item response contains it. Events are not audited, they are the trail
  * themselves. Read-only; all operations require `webhook:event:read`.
  */
 #[ORM\Entity]
@@ -49,11 +58,11 @@ use Symfony\Component\Uid\Uuid;
 #[ApiResource(
     operations: [
         new GetCollection(),
-        new Get(),
+        new Get(normalizationContext: ['groups' => [self::GROUP_LIST, self::GROUP_ITEM]]),
     ],
     routePrefix: '/admin',
     description: <<<'MD'
-        A webhook event is one accepted delivery to a **WebhookEndpoint**: when it arrived, its CloudEvents source and type, the key it was deduplicated by, how far its processing got (status, reason, route, start claim, process instance, answer claim and attempts, posted answer, error), and the objects in the source it is about (project, target, note, discussion: kind and id each, never their text).
+        A webhook event is one accepted delivery to a **WebhookEndpoint**: when it arrived, its CloudEvents source and type, the key it was deduplicated by, how far its processing got (status, reason, route and whether a rule or the classifier chose it, classification claim, start claim, process instance, answer claim and attempts, posted answer, error), and the objects in the source it is about (project, target, note, discussion: kind and id each, never their text). The item response also holds the filter attributes the source adapter reported for the event.
 
         Read-only. The raw payload is not part of the response.
         MD,
@@ -70,10 +79,14 @@ class WebhookEvent
     public const string TABLE = 'webhook_event';
     public const string UNIQUE_DEDUPE_INDEX = 'uniq_webhook_event_endpoint_dedupe';
     public const string GROUP_LIST = 'webhook_event:list';
+    /** Only in the item response, never in the list: the filter attributes. */
+    public const string GROUP_ITEM = 'webhook_event:item';
 
     public const string STATUS_RECEIVED = 'received';
     public const string STATUS_IGNORED = 'ignored';
     public const string STATUS_ROUTED = 'routed';
+    /** Not terminal: no route rule matched, the endpoint's classifier decides (mode `process`). */
+    public const string STATUS_CLASSIFYING = 'classifying';
     public const string STATUS_STARTED = 'started';
     public const string STATUS_COMPLETED = 'completed';
     public const string STATUS_FAILED = 'failed';
@@ -88,6 +101,17 @@ class WebhookEvent
         self::STATUS_COMPLETED,
         self::STATUS_FAILED,
         self::STATUS_HANDLED,
+        self::STATUS_CLASSIFYING,
+    ];
+
+    /** The route of a `routed` event came from a route rule of the endpoint. */
+    public const string ROUTE_ORIGIN_RULE = 'rule';
+    /** The route of a `routed` event came from the endpoint's classifier. */
+    public const string ROUTE_ORIGIN_CLASSIFIER = 'classifier';
+    /** @var list<string> */
+    public const array ROUTE_ORIGINS = [
+        self::ROUTE_ORIGIN_RULE,
+        self::ROUTE_ORIGIN_CLASSIFIER,
     ];
 
     public const int MAX_SOURCE_LENGTH = 255;
@@ -97,6 +121,7 @@ class WebhookEvent
     public const int MAX_REFERENCE_LENGTH = 255;
     /** Length of a reference kind column (`project_kind`, `target_kind`, `note_kind`, `discussion_kind`). */
     public const int MAX_REFERENCE_KIND_LENGTH = 50;
+    public const int MAX_ROUTE_ORIGIN_LENGTH = 20;
 
     #[ORM\Id]
     #[ORM\Column(type: 'uuid')]
@@ -126,7 +151,7 @@ class WebhookEvent
     private ?\DateTimeImmutable $time;
 
     #[ORM\Column(type: Types::STRING, length: 20, options: ['default' => self::STATUS_RECEIVED])]
-    #[ApiProperty(description: 'received, ignored, routed, started, completed, failed or handled (processed by a delivery handler of the application).', schema: ['type' => 'string', 'enum' => self::STATUSES])]
+    #[ApiProperty(description: 'received, classifying (the classifier decides on an event no route rule matched), ignored, routed, started, completed, failed or handled (processed by a delivery handler of the application).', schema: ['type' => 'string', 'enum' => self::STATUSES])]
     #[Groups([self::GROUP_LIST])]
     private string $status = self::STATUS_RECEIVED;
 
@@ -154,6 +179,16 @@ class WebhookEvent
     #[Groups([self::GROUP_LIST])]
     private ?string $route = null;
 
+    /**
+     * Who chose the route of a routed event: `rule` or `classifier`
+     * ({@see self::ROUTE_ORIGINS}). Null while the event has no route, and
+     * for events routed before the column existed.
+     */
+    #[ORM\Column(name: 'route_origin', type: Types::STRING, length: self::MAX_ROUTE_ORIGIN_LENGTH, nullable: true)]
+    #[ApiProperty(description: 'Who chose the route: `rule` (a route rule of the endpoint matched) or `classifier` (the endpoint\'s classifier chose it); null without a route.', schema: ['type' => ['string', 'null'], 'enum' => [self::ROUTE_ORIGIN_RULE, self::ROUTE_ORIGIN_CLASSIFIER, null]])]
+    #[Groups([self::GROUP_LIST])]
+    private ?string $routeOrigin = null;
+
     #[ORM\Column(name: 'process_instance_id', type: Types::STRING, length: self::MAX_REFERENCE_LENGTH, nullable: true)]
     #[ApiProperty(description: 'Id of the process instance started for the event.')]
     #[Groups([self::GROUP_LIST])]
@@ -174,6 +209,17 @@ class WebhookEvent
     #[ApiProperty(description: 'When a start attempt last claimed the routed event; null while none did.')]
     #[Groups([self::GROUP_LIST])]
     private ?\DateTimeImmutable $startClaimedAt = null;
+
+    /**
+     * The classification attempt that claimed the event (mode `process`):
+     * when it claimed it. The event stays `classifying` until the attempt
+     * routes or ignores it; a claim older than the lease may be taken over.
+     * Null while no attempt claimed the event.
+     */
+    #[ORM\Column(name: 'classify_claimed_at', type: Types::DATETIMETZ_IMMUTABLE, nullable: true)]
+    #[ApiProperty(description: 'When a classification attempt last claimed the classifying event; null while none did.')]
+    #[Groups([self::GROUP_LIST])]
+    private ?\DateTimeImmutable $classifyClaimedAt = null;
 
     /**
      * The answer attempt that claimed the started event (mode `process`):
@@ -240,6 +286,18 @@ class WebhookEvent
     #[ApiProperty(description: 'Id of the thread the note belongs to in the source; null without one.')]
     #[Groups([self::GROUP_LIST])]
     private ?string $discussionId = null;
+
+    /**
+     * The adapter's filter attributes of the event (name to string, integer
+     * or boolean), written once with the row and never updated; null for
+     * an event stored without them. Only in the item response.
+     *
+     * @var array<string, string|int|bool>|null
+     */
+    #[ORM\Column(type: Types::JSON, nullable: true)]
+    #[ApiProperty(description: 'Filter attributes the source adapter reported for the event, by name; null when none were stored. Only in the item response.', schema: ['type' => ['object', 'null'], 'additionalProperties' => ['type' => ['string', 'integer', 'boolean']]])]
+    #[Groups([self::GROUP_ITEM])]
+    private ?array $attributes = null;
 
     #[ORM\Column(type: Types::TEXT, nullable: true)]
     #[ApiProperty(description: 'Error of a failed processing step.')]
@@ -343,6 +401,12 @@ class WebhookEvent
         return $this;
     }
 
+    /** `rule` or `classifier` ({@see self::ROUTE_ORIGINS}); null without a route. */
+    public function getRouteOrigin(): ?string
+    {
+        return $this->routeOrigin;
+    }
+
     public function getProcessInstanceId(): ?string
     {
         return $this->processInstanceId;
@@ -370,6 +434,11 @@ class WebhookEvent
     public function getStartClaimedAt(): ?\DateTimeImmutable
     {
         return $this->startClaimedAt;
+    }
+
+    public function getClassifyClaimedAt(): ?\DateTimeImmutable
+    {
+        return $this->classifyClaimedAt;
     }
 
     public function getAnswerClaimedAt(): ?\DateTimeImmutable
@@ -422,6 +491,12 @@ class WebhookEvent
         return $this->discussionId;
     }
 
+    /** @return array<string, string|int|bool>|null */
+    public function getAttributes(): ?array
+    {
+        return $this->attributes;
+    }
+
     public function getError(): ?string
     {
         return $this->error;
@@ -449,3 +524,4 @@ class WebhookEvent
 // - revised 2026-12-03 (status handled, route holds the id of the matching route)
 // - revised 2026-12-05 (target reference of the event context and start claim timestamp)
 // - revised 2026-12-07 (answer claim timestamp and answer attempt counter)
+// - revised 2026-12-08 (status classifying, route origin, classification claim, filter attributes in the item response)

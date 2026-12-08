@@ -10,8 +10,10 @@ use Dmstr\Webhook\Adapter\WebhookRemoteEvent;
 use Dmstr\Webhook\Entity\WebhookEndpoint;
 use Dmstr\Webhook\Entity\WebhookEvent;
 use Dmstr\Webhook\Model\EventContext;
+use Dmstr\Webhook\Model\IgnoreReason;
 use Dmstr\Webhook\Model\Reference;
 use Doctrine\DBAL\Exception\UniqueConstraintViolationException;
+use Doctrine\DBAL\Query\QueryBuilder;
 use Doctrine\DBAL\Types\Types;
 use Doctrine\ORM\EntityManagerInterface;
 use Symfony\Component\RemoteEvent\RemoteEvent;
@@ -27,15 +29,31 @@ use Symfony\Component\Uid\Uuid;
  * leaves the connection usable. An event the intake decides on before
  * storing it (an ignored one) is inserted with its final status and reason,
  * so it is written exactly once. The references of the event context
- * (project, target, note, discussion; kind and id each) go into the same
- * insert, so they need no second write.
+ * (project, target, note, discussion; kind and id each) and the adapter's
+ * filter attributes (`attributes`, JSON) go into the same insert, so they
+ * need no second write; the attributes are never updated afterwards.
  *
  * {@see self::transition()}: the way the bundle changes the status of a
  * stored event, one conditional `UPDATE … WHERE id = ? AND status = ?`
  * with the origin status (`received` unless the caller names another one).
  * It never leaves a terminal status and never moves an event to its origin
  * or back to `received`, so it is race-free: of two concurrent transitions
- * from the same origin exactly one changes the row.
+ * from the same origin exactly one changes the row. A transition that sets
+ * a route records who chose it in `route_origin` (`rule` unless the caller
+ * names another origin).
+ *
+ * The classifier fallback of an event no route rule matches follows the
+ * pattern of the process start: the event goes from `received` to
+ * `classifying` ({@see self::markClassifying()}), an attempt claims it
+ * ({@see self::claimClassification()}, a lease in `classify_claimed_at`;
+ * the status stays `classifying`), releases its own claim when it fails and
+ * will be retried ({@see self::releaseClassification()}), and ends it as
+ * `routed` with the route and the origin `classifier`
+ * ({@see self::routeClassified()}) or as `ignored` with a reason
+ * ({@see self::ignoreClassified()}); each write is one conditional update
+ * from `classifying`. The catch-up selects the classifying events that no
+ * attempt holds within its window ({@see self::classifyCatchUpCandidates()})
+ * and those older than the window ({@see self::expiredClassifications()}).
  *
  * The process start of a routed event
  * ({@see \Dmstr\Webhook\Process\Start\ProcessStarter}) reads its columns
@@ -83,11 +101,12 @@ final readonly class EventStore
      * @param string            $payload the raw request body
      * @param string            $status  the status of the new row: `received`, unless the intake decided on the event already
      * @param string|null       $reason  why the event has that status (e.g. an {@see \Dmstr\Webhook\Model\IgnoreReason} value)
-     * @param EventContext|null $context the adapter's context of the event; its references (identifiers only) are stored with the row, null stores none
+     * @param EventContext|null                    $context    the adapter's context of the event; its references (identifiers only) are stored with the row, null stores none
+     * @param array<string, string|int|bool>|null $attributes the adapter's filter attributes of the event, stored once as JSON; null stores none
      *
      * @return Uuid|null the id of the new event row; null for a duplicate
      */
-    public function insert(WebhookEndpoint $endpoint, RemoteEvent $event, string $source, string $payload, string $status = WebhookEvent::STATUS_RECEIVED, ?string $reason = null, ?EventContext $context = null): ?Uuid
+    public function insert(WebhookEndpoint $endpoint, RemoteEvent $event, string $source, string $payload, string $status = WebhookEvent::STATUS_RECEIVED, ?string $reason = null, ?EventContext $context = null, ?array $attributes = null): ?Uuid
     {
         self::assertStatus($status);
         $id = Uuid::v7();
@@ -104,11 +123,13 @@ final readonly class EventStore
                 'dedupe_key' => self::dedupeKey($event->getId()),
                 'payload' => $payload,
                 'received_at' => new \DateTimeImmutable(),
+                'attributes' => $attributes,
             ] + self::referenceColumns($context), [
                 'id' => 'uuid',
                 'endpoint_id' => 'uuid',
                 'event_time' => Types::DATETIMETZ_IMMUTABLE,
                 'received_at' => Types::DATETIMETZ_IMMUTABLE,
+                'attributes' => Types::JSON,
             ]);
         } catch (UniqueConstraintViolationException) {
             return null;
@@ -119,19 +140,22 @@ final readonly class EventStore
 
     /**
      * Moves the event from $from (`received` by default) to $status with
-     * $reason (and, for `routed`, the route id) in one conditional update.
-     * Nothing happens when the event does not exist or is not in $from.
+     * $reason (and, for `routed`, the route id and its origin) in one
+     * conditional update. Nothing happens when the event does not exist or
+     * is not in $from.
      *
-     * @param string|null $reason null clears the reason
-     * @param string|null $route  the id (RFC 4122) of the matching route; the column is written only when given
-     * @param string      $from   the origin status the event must have; not terminal (`ignored`, `completed`, `failed`, `handled`) and not $status
+     * @param string|null $reason      null clears the reason
+     * @param string|null $route       the id (RFC 4122) of the matching route; the column is written only when given
+     * @param string      $from        the origin status the event must have; not terminal (`ignored`, `completed`, `failed`, `handled`) and not $status
+     * @param string      $routeOrigin who chose $route, a value of {@see WebhookEvent::ROUTE_ORIGINS}; written to `route_origin` only together with $route
      *
      * @return bool whether this call changed the row
      */
-    public function transition(Uuid $eventId, string $status, ?string $reason = null, ?string $route = null, string $from = WebhookEvent::STATUS_RECEIVED): bool
+    public function transition(Uuid $eventId, string $status, ?string $reason = null, ?string $route = null, string $from = WebhookEvent::STATUS_RECEIVED, string $routeOrigin = WebhookEvent::ROUTE_ORIGIN_RULE): bool
     {
         self::assertStatus($status);
         self::assertStatus($from);
+        self::assertRouteOrigin($routeOrigin);
         if (WebhookEvent::STATUS_RECEIVED === $status) {
             throw new \InvalidArgumentException('An event cannot move to the status "received".');
         }
@@ -145,6 +169,7 @@ final readonly class EventStore
         $data = ['status' => $status, 'reason' => self::clipReason($reason)];
         if (null !== $route) {
             $data['route'] = mb_substr($route, 0, WebhookEvent::MAX_REFERENCE_LENGTH);
+            $data['route_origin'] = $routeOrigin;
         }
 
         // The status always changes ($from !== $status), so the affected rows
@@ -379,11 +404,10 @@ final readonly class EventStore
         if ($limit < 1) {
             throw new \InvalidArgumentException('The limit must be at least one.');
         }
-        $local = $now->setTimezone(new \DateTimeZone(date_default_timezone_get()));
+        $local = self::local($now);
         $utc = self::utc($now);
 
-        $connection = $this->entityManager->getConnection();
-        $ids = $connection->createQueryBuilder()
+        $query = $this->entityManager->getConnection()->createQueryBuilder()
             ->select('id')
             ->from(WebhookEvent::TABLE)
             ->where('status = :routed')
@@ -397,19 +421,249 @@ final readonly class EventStore
             ->setParameter('routed', WebhookEvent::STATUS_ROUTED)
             ->setParameter('youngest', $local->modify(\sprintf('-%d seconds', $minAgeSeconds)), Types::DATETIMETZ_IMMUTABLE)
             ->setParameter('oldest', $local->modify(\sprintf('-%d seconds', $maxAgeSeconds)), Types::DATETIMETZ_IMMUTABLE)
-            ->setParameter('expired', $utc->modify(\sprintf('-%d seconds', $leaseSeconds)), Types::DATETIMETZ_IMMUTABLE)
-            ->executeQuery()
-            ->fetchFirstColumn();
+            ->setParameter('expired', $utc->modify(\sprintf('-%d seconds', $leaseSeconds)), Types::DATETIMETZ_IMMUTABLE);
 
-        $candidates = [];
-        foreach ($ids as $id) {
-            $uuid = $connection->convertToPHPValue($id, 'uuid');
-            if ($uuid instanceof Uuid) {
-                $candidates[] = $uuid;
-            }
+        return $this->eventIds($query);
+    }
+
+    /**
+     * Moves a just-inserted event from `received` to `classifying` (the
+     * classifier decides on an event no route rule matched), with the reason
+     * cleared; one conditional update from `received`
+     * ({@see self::transition()}). Nothing happens when the event is no
+     * longer `received`.
+     *
+     * @return bool whether this call changed the event
+     */
+    public function markClassifying(Uuid $eventId): bool
+    {
+        return $this->transition($eventId, WebhookEvent::STATUS_CLASSIFYING);
+    }
+
+    /**
+     * Claims a classifying event for one classification attempt, in one
+     * conditional update:
+     *
+     *     UPDATE webhook_event SET classify_claimed_at = :now
+     *     WHERE id = :id AND status = 'classifying'
+     *       AND (classify_claimed_at IS NULL OR classify_claimed_at < :expired)
+     *
+     * with `:expired` = $now minus $leaseSeconds. The status stays
+     * `classifying` until the attempt routes or ignores the event, so an
+     * attempt that dies after its claim leaves an event that a later attempt
+     * claims again once the lease expired. Of two concurrent claims (e.g. a
+     * duplicate message and the catch-up) exactly one changes the row, so
+     * the classifier is asked once per lease.
+     *
+     * Affected rows, as in {@see self::claimStart()}: the column has second
+     * precision and a row matches only while its claim is null or older
+     * than $now minus the lease (at least one second), so the value written
+     * always differs from the stored one and every match counts on MySQL
+     * (changed rows) as on PostgreSQL. A second claim in the same second
+     * does not match at all.
+     *
+     * The timestamps are written and compared in UTC (a MySQL DATETIME stores
+     * no offset), so workers with different default time zones agree.
+     *
+     * @param int $leaseSeconds how long a claim blocks other attempts; at least 1
+     *
+     * @return bool whether this call claimed the event
+     */
+    public function claimClassification(Uuid $eventId, \DateTimeImmutable $now, int $leaseSeconds): bool
+    {
+        if ($leaseSeconds < 1) {
+            throw new \InvalidArgumentException('The lease of a classification claim must be at least one second.');
+        }
+        $now = self::utc($now);
+
+        $changed = $this->entityManager->getConnection()->executeStatement(
+            'UPDATE '.WebhookEvent::TABLE.' SET classify_claimed_at = :now'
+            .' WHERE id = :id AND status = :classifying'
+            .' AND (classify_claimed_at IS NULL OR classify_claimed_at < :expired)',
+            [
+                'now' => $now,
+                'id' => $eventId,
+                'classifying' => WebhookEvent::STATUS_CLASSIFYING,
+                'expired' => $now->modify(\sprintf('-%d seconds', $leaseSeconds)),
+            ],
+            [
+                'now' => Types::DATETIMETZ_IMMUTABLE,
+                'id' => 'uuid',
+                'expired' => Types::DATETIMETZ_IMMUTABLE,
+            ],
+        );
+
+        return (int) $changed > 0;
+    }
+
+    /**
+     * Gives up the claim of a failed classification attempt that will be
+     * retried, so that the retry claims the event at once instead of after
+     * the lease:
+     *
+     *     UPDATE webhook_event SET classify_claimed_at = NULL
+     *     WHERE id = :id AND status = 'classifying' AND classify_claimed_at = :claimedAt
+     *
+     * Only the attempt's own claim ($claimedAt, the $now of its
+     * {@see self::claimClassification()}) is released, never a later claim
+     * of another attempt. The value always changes (to null), so the
+     * affected rows are the matched rows on MySQL too.
+     *
+     * @return bool whether this call released the claim
+     */
+    public function releaseClassification(Uuid $eventId, \DateTimeImmutable $claimedAt): bool
+    {
+        $changed = $this->entityManager->getConnection()->executeStatement(
+            'UPDATE '.WebhookEvent::TABLE.' SET classify_claimed_at = NULL'
+            .' WHERE id = :id AND status = :classifying AND classify_claimed_at = :claimedAt',
+            [
+                'id' => $eventId,
+                'classifying' => WebhookEvent::STATUS_CLASSIFYING,
+                'claimedAt' => self::utc($claimedAt),
+            ],
+            [
+                'id' => 'uuid',
+                'claimedAt' => Types::DATETIMETZ_IMMUTABLE,
+            ],
+        );
+
+        return (int) $changed > 0;
+    }
+
+    /**
+     * Ends a classification with the route the classifier chose:
+     * `classifying` → `routed` with the route id, the origin `classifier`
+     * and the reason cleared. One conditional update:
+     *
+     *     UPDATE webhook_event
+     *     SET status = 'routed', route = :route, route_origin = 'classifier', reason = NULL
+     *     WHERE id = :id AND status = 'classifying' [AND classify_claimed_at = :claimedAt]
+     *
+     * With $claimedAt only the attempt that holds that claim routes the
+     * event. The claim stays as a trace. Afterwards the event is a routed
+     * event without instance and without start claim, as a rule-routed one
+     * (only `route_origin` differs), so the process start
+     * ({@see self::claimStart()} and the rest) treats it the same. The status
+     * always changes, so the affected rows are the matched rows on MySQL too.
+     *
+     * @param string                  $routeId   the id (RFC 4122) of the chosen route, 1 to 255 characters
+     * @param \DateTimeImmutable|null $claimedAt the $now of the attempt's {@see self::claimClassification()}; null routes the event whoever holds it
+     *
+     * @return bool whether this call routed the event
+     */
+    public function routeClassified(Uuid $eventId, string $routeId, ?\DateTimeImmutable $claimedAt = null): bool
+    {
+        if ('' === $routeId || mb_strlen($routeId) > WebhookEvent::MAX_REFERENCE_LENGTH) {
+            throw new \InvalidArgumentException('A route id must have 1 to 255 characters.');
         }
 
-        return $candidates;
+        return $this->finishClassification($eventId, 'status = :target, route = :route, route_origin = :origin, reason = NULL', [
+            'target' => WebhookEvent::STATUS_ROUTED,
+            'route' => $routeId,
+            'origin' => WebhookEvent::ROUTE_ORIGIN_CLASSIFIER,
+        ], $claimedAt);
+    }
+
+    /**
+     * Ends a classification without a route: `classifying` → `ignored` with
+     * the reason. One conditional update:
+     *
+     *     UPDATE webhook_event SET status = 'ignored', reason = :reason
+     *     WHERE id = :id AND status = 'classifying' [AND classify_claimed_at = :claimedAt]
+     *
+     * With $claimedAt only the attempt that holds that claim ignores the
+     * event; without, whichever caller ends it (e.g. the catch-up expiring
+     * an event with {@see IgnoreReason::ClassifierExpired}). The claim stays
+     * as a trace. The status always changes, so the affected rows are the
+     * matched rows on MySQL too.
+     *
+     * @param \DateTimeImmutable|null $claimedAt the $now of the attempt's {@see self::claimClassification()}; null ignores the event whoever holds it
+     *
+     * @return bool whether this call ignored the event
+     */
+    public function ignoreClassified(Uuid $eventId, IgnoreReason $reason, ?\DateTimeImmutable $claimedAt = null): bool
+    {
+        return $this->finishClassification($eventId, 'status = :target, reason = :reason', [
+            'target' => WebhookEvent::STATUS_IGNORED,
+            'reason' => $reason->value,
+        ], $claimedAt);
+    }
+
+    /**
+     * The classifying events that the catch-up of the classification may
+     * classify, oldest first, in one SELECT:
+     *
+     *     SELECT id FROM webhook_event
+     *     WHERE status = 'classifying'
+     *       AND received_at <= :youngest AND received_at >= :oldest
+     *       AND (classify_claimed_at IS NULL OR classify_claimed_at < :expired)
+     *     ORDER BY received_at ASC, id ASC
+     *     LIMIT :limit
+     *
+     * with `:youngest` = $now minus $minAgeSeconds (a younger event is still
+     * its first message's), `:oldest` = $now minus $maxAgeSeconds (an older
+     * one is expired instead, {@see self::expiredClassifications()}) and
+     * `:expired` = $now minus $leaseSeconds (an unexpired claim belongs to a
+     * running attempt). The limit goes through the platform
+     * (`setMaxResults()`), never dialect SQL. Reading claims nothing: the
+     * classification of each event claims it itself
+     * ({@see self::claimClassification()}).
+     *
+     * Time zones as in {@see self::startCatchUpCandidates()}: the claim in
+     * UTC, `received_at` in PHP's default time zone (as
+     * {@see self::insert()} writes it).
+     *
+     * @param int $minAgeSeconds the minimum age of an event, at least 1
+     * @param int $maxAgeSeconds the age limit of an event, greater than $minAgeSeconds
+     * @param int $leaseSeconds  how long a claim blocks other attempts, at least 1
+     * @param int $limit         the maximum number of events, at least 1
+     *
+     * @return list<Uuid>
+     */
+    public function classifyCatchUpCandidates(\DateTimeImmutable $now, int $minAgeSeconds, int $maxAgeSeconds, int $leaseSeconds, int $limit): array
+    {
+        if ($minAgeSeconds < 1 || $maxAgeSeconds <= $minAgeSeconds) {
+            throw new \InvalidArgumentException('The minimum age must be at least one second and below the age limit.');
+        }
+
+        return $this->eventIds($this->classifyingEvents($now, $leaseSeconds, $limit)
+            ->andWhere('received_at <= :youngest')
+            ->andWhere('received_at >= :oldest')
+            ->setParameter('youngest', self::local($now)->modify(\sprintf('-%d seconds', $minAgeSeconds)), Types::DATETIMETZ_IMMUTABLE)
+            ->setParameter('oldest', self::local($now)->modify(\sprintf('-%d seconds', $maxAgeSeconds)), Types::DATETIMETZ_IMMUTABLE));
+    }
+
+    /**
+     * The classifying events older than the catch-up window, which the
+     * catch-up ends as `ignored` with {@see IgnoreReason::ClassifierExpired}
+     * ({@see self::ignoreClassified()}), oldest first, in one SELECT:
+     *
+     *     SELECT id FROM webhook_event
+     *     WHERE status = 'classifying' AND received_at < :oldest
+     *       AND (classify_claimed_at IS NULL OR classify_claimed_at < :expired)
+     *     ORDER BY received_at ASC, id ASC
+     *     LIMIT :limit
+     *
+     * with `:oldest` = $now minus $maxAgeSeconds (the complement of the
+     * window of {@see self::classifyCatchUpCandidates()}) and `:expired` =
+     * $now minus $leaseSeconds: an event a running attempt holds is left to
+     * it and expired by a later run. Limit and time zones as there.
+     *
+     * @param int $maxAgeSeconds the age limit of an event, at least 1
+     * @param int $leaseSeconds  how long a claim blocks other attempts, at least 1
+     * @param int $limit         the maximum number of events, at least 1
+     *
+     * @return list<Uuid>
+     */
+    public function expiredClassifications(\DateTimeImmutable $now, int $maxAgeSeconds, int $leaseSeconds, int $limit): array
+    {
+        if ($maxAgeSeconds < 1) {
+            throw new \InvalidArgumentException('The age limit must be at least one second.');
+        }
+
+        return $this->eventIds($this->classifyingEvents($now, $leaseSeconds, $limit)
+            ->andWhere('received_at < :oldest')
+            ->setParameter('oldest', self::local($now)->modify(\sprintf('-%d seconds', $maxAgeSeconds)), Types::DATETIMETZ_IMMUTABLE));
     }
 
     /**
@@ -658,6 +912,84 @@ final readonly class EventStore
         return $columns;
     }
 
+    /**
+     * Ends a classifying event in one conditional update from `classifying`
+     * (with $claimedAt: held by that claim).
+     *
+     * @param string                $set        the SET clause, its values as named parameters
+     * @param array<string, string> $parameters the values of $set (strings, bound without a type)
+     */
+    private function finishClassification(Uuid $eventId, string $set, array $parameters, ?\DateTimeImmutable $claimedAt): bool
+    {
+        $where = 'id = :id AND status = :classifying';
+        $parameters += ['id' => $eventId, 'classifying' => WebhookEvent::STATUS_CLASSIFYING];
+        $types = ['id' => 'uuid'];
+        if (null !== $claimedAt) {
+            $where .= ' AND classify_claimed_at = :claimedAt';
+            $parameters['claimedAt'] = self::utc($claimedAt);
+            $types['claimedAt'] = Types::DATETIMETZ_IMMUTABLE;
+        }
+
+        $changed = $this->entityManager->getConnection()->executeStatement(
+            'UPDATE '.WebhookEvent::TABLE.' SET '.$set.' WHERE '.$where,
+            $parameters,
+            $types,
+        );
+
+        return (int) $changed > 0;
+    }
+
+    /**
+     * The selection shared by both catch-up selections of the
+     * classification: classifying events with an empty or expired claim,
+     * oldest first, at most $limit.
+     */
+    private function classifyingEvents(\DateTimeImmutable $now, int $leaseSeconds, int $limit): QueryBuilder
+    {
+        if ($leaseSeconds < 1) {
+            throw new \InvalidArgumentException('The lease of a classification claim must be at least one second.');
+        }
+        if ($limit < 1) {
+            throw new \InvalidArgumentException('The limit must be at least one.');
+        }
+
+        return $this->entityManager->getConnection()->createQueryBuilder()
+            ->select('id')
+            ->from(WebhookEvent::TABLE)
+            ->where('status = :classifying')
+            ->andWhere('(classify_claimed_at IS NULL OR classify_claimed_at < :expired)')
+            ->orderBy('received_at', 'ASC')
+            ->addOrderBy('id', 'ASC')
+            ->setMaxResults($limit)
+            ->setParameter('classifying', WebhookEvent::STATUS_CLASSIFYING)
+            ->setParameter('expired', self::utc($now)->modify(\sprintf('-%d seconds', $leaseSeconds)), Types::DATETIMETZ_IMMUTABLE);
+    }
+
+    /**
+     * Runs a selection of event ids and converts them to {@see Uuid}.
+     *
+     * @return list<Uuid>
+     */
+    private function eventIds(QueryBuilder $query): array
+    {
+        $connection = $this->entityManager->getConnection();
+        $ids = [];
+        foreach ($query->executeQuery()->fetchFirstColumn() as $id) {
+            $uuid = $connection->convertToPHPValue($id, 'uuid');
+            if ($uuid instanceof Uuid) {
+                $ids[] = $uuid;
+            }
+        }
+
+        return $ids;
+    }
+
+    /** $time in PHP's default time zone, the zone {@see self::insert()} writes `received_at` in. */
+    private static function local(\DateTimeImmutable $time): \DateTimeImmutable
+    {
+        return $time->setTimezone(new \DateTimeZone(date_default_timezone_get()));
+    }
+
     private static function utc(\DateTimeImmutable $time): \DateTimeImmutable
     {
         return $time->setTimezone(new \DateTimeZone('UTC'));
@@ -685,6 +1017,13 @@ final readonly class EventStore
         }
     }
 
+    private static function assertRouteOrigin(string $routeOrigin): void
+    {
+        if (!\in_array($routeOrigin, WebhookEvent::ROUTE_ORIGINS, true)) {
+            throw new \InvalidArgumentException(\sprintf('Unknown route origin "%s".', $routeOrigin));
+        }
+    }
+
     private static function assertStatus(string $status): void
     {
         if (!\in_array($status, WebhookEvent::STATUSES, true)) {
@@ -699,3 +1038,4 @@ final readonly class EventStore
 // - revised 2026-12-05 (process start: read, claim, release, record and fail of a routed event)
 // - revised 2026-12-06 (process start: selection of the catch-up candidates)
 // - revised 2026-12-07 (answer of a started event: claim with attempt counter, release, record and fail)
+// - revised 2026-12-08 (classifier fallback: route origin, filter attributes, classifying, claim, release, route, ignore, catch-up selections)

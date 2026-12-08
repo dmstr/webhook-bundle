@@ -35,6 +35,10 @@ use Symfony\Component\Uid\Uuid;
  * its row with the new columns null, and down() removes the columns again.
  * `Version20261207120000` runs on a table with an event: the event gets no
  * answer claim and the attempt counter 0, and down() removes both columns.
+ * `Version20261208093500` runs on tables with an endpoint and an event: the
+ * event gets no route origin, no attributes and no classification claim,
+ * the endpoint gets the classifier rate limit 20, and down() removes the
+ * four columns.
  * Each migration run boots a new kernel: Doctrine Migrations freezes a
  * migration instance after it ran once.
  */
@@ -59,6 +63,9 @@ final class MigrationTest extends KernelTestCase
         'discussion_id',
     ];
     private const string ANSWER_COLUMNS_MIGRATION = 'Dmstr\\Webhook\\Migrations\\Version20261207120000';
+    private const string CLASSIFIER_COLUMNS_MIGRATION = 'Dmstr\\Webhook\\Migrations\\Version20261208093500';
+    /** The nullable columns {@see self::CLASSIFIER_COLUMNS_MIGRATION} adds to `webhook_event`. */
+    private const array CLASSIFIER_EVENT_COLUMNS = ['route_origin', 'attributes', 'classify_claimed_at'];
 
     private const array MIGRATIONS = [
         'Dmstr\\Webhook\\Migrations\\Version20261127220000',
@@ -66,6 +73,7 @@ final class MigrationTest extends KernelTestCase
         'Dmstr\\Webhook\\Migrations\\Version20261203182500',
         'Dmstr\\Webhook\\Migrations\\Version20261205225504',
         'Dmstr\\Webhook\\Migrations\\Version20261207120000',
+        'Dmstr\\Webhook\\Migrations\\Version20261208093500',
     ];
 
     public function testMigrationsRunOnAnEmptyDatabaseInBundleOrder(): void
@@ -217,6 +225,60 @@ final class MigrationTest extends KernelTestCase
         }
     }
 
+    public function testExistingRowsGetNullClassifierColumnsAndTheDefaultRateLimitAndDownRemovesThem(): void
+    {
+        TestDatabase::run(self::bootKernel(), self::ANSWER_COLUMNS_MIGRATION);
+
+        $connection = TestDatabase::connection(self::bootKernel());
+        $event = $connection->createSchemaManager()->introspectTable('webhook_event');
+        foreach (self::CLASSIFIER_EVENT_COLUMNS as $column) {
+            self::assertFalse($event->hasColumn($column), $column);
+        }
+        self::assertFalse($connection->createSchemaManager()->introspectTable('webhook_endpoint')->hasColumn('classifier_rate_limit'));
+        $endpointId = self::insertEndpoint($connection, self::SLUG_PREFIX.'classifier', 'process');
+        $eventId = TestDatabase::insertEvent($connection, $endpointId, 'existing-classifier-event');
+        $connection->update('webhook_event', ['status' => 'routed', 'route' => 'route-id'], ['id' => $eventId], ['id' => 'uuid']);
+
+        try {
+            TestDatabase::run(self::bootKernel());
+
+            $connection = TestDatabase::connection(self::bootKernel());
+            self::assertContains(self::CLASSIFIER_COLUMNS_MIGRATION, $connection->fetchFirstColumn('SELECT version FROM doctrine_migration_versions'));
+            $event = $connection->createSchemaManager()->introspectTable('webhook_event');
+            foreach (self::CLASSIFIER_EVENT_COLUMNS as $column) {
+                self::assertFalse($event->getColumn($column)->getNotnull(), $column);
+                self::assertNull($event->getColumn($column)->getDefault(), $column);
+            }
+            self::assertSame(20, $event->getColumn('route_origin')->getLength());
+            $limit = $connection->createSchemaManager()->introspectTable('webhook_endpoint')->getColumn('classifier_rate_limit');
+            self::assertTrue($limit->getNotnull());
+            self::assertSame('20', (string) $limit->getDefault());
+
+            // No backfill: a routed event of before keeps no origin.
+            self::assertSame(
+                array_fill_keys(self::CLASSIFIER_EVENT_COLUMNS, null),
+                $connection->fetchAssociative('SELECT '.implode(', ', self::CLASSIFIER_EVENT_COLUMNS).' FROM webhook_event WHERE id = ?', [$eventId], ['uuid']),
+            );
+            self::assertSame(20, (int) $connection->fetchOne('SELECT classifier_rate_limit FROM webhook_endpoint WHERE id = ?', [$endpointId], ['uuid']));
+
+            TestDatabase::run(self::bootKernel(), self::ANSWER_COLUMNS_MIGRATION);
+
+            $connection = TestDatabase::connection(self::bootKernel());
+            self::assertNotContains(self::CLASSIFIER_COLUMNS_MIGRATION, $connection->fetchFirstColumn('SELECT version FROM doctrine_migration_versions'));
+            $event = $connection->createSchemaManager()->introspectTable('webhook_event');
+            foreach (self::CLASSIFIER_EVENT_COLUMNS as $column) {
+                self::assertFalse($event->hasColumn($column), $column);
+            }
+            self::assertFalse($connection->createSchemaManager()->introspectTable('webhook_endpoint')->hasColumn('classifier_rate_limit'));
+            self::assertSame(1, (int) $connection->fetchOne('SELECT count(*) FROM webhook_event WHERE id = ?', [$eventId], ['uuid']));
+            self::assertSame(1, (int) $connection->fetchOne('SELECT count(*) FROM webhook_endpoint WHERE id = ?', [$endpointId], ['uuid']));
+        } finally {
+            // Leave the database fully migrated and without the endpoint.
+            TestDatabase::run(self::bootKernel());
+            TestDatabase::removeEndpoints(TestDatabase::connection(self::bootKernel()), self::SLUG_PREFIX);
+        }
+    }
+
     /**
      * An endpoint row through DBAL: the columns of `Version20261127220000`
      * (as 0.1.x stored it), plus `mode` when given. Returns its id
@@ -268,3 +330,4 @@ final class MigrationTest extends KernelTestCase
 // - revised 2026-12-03 (endpoint mode migration on existing rows, up and down; webhook_route)
 // - revised 2026-12-05 (start claim and reference columns on an existing event, up and down)
 // - revised 2026-12-07 (answer claim and attempt counter on an existing event, up and down)
+// - revised 2026-12-08 (classifier columns on an existing event and endpoint, up and down)

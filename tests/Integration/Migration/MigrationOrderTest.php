@@ -19,9 +19,10 @@ use Symfony\Bundle\FrameworkBundle\Test\KernelTestCase;
  * never change). The bundle's own migrations run in timestamp order: the
  * MySQL collation of `Version20261201180000` changes the table that
  * `Version20261127220000` creates, `Version20261203182500` adds a
- * column to `webhook_endpoint` and a table that references it, and
+ * column to `webhook_endpoint` and a table that references it,
  * `Version20261205225504` and `Version20261207120000` add columns to
- * `webhook_event`.
+ * `webhook_event`, and `Version20261208093500` adds columns to both
+ * `webhook_event` and `webhook_endpoint`.
  *
  * Order: `webhook_endpoint` has foreign keys to `dmstr_api_configuration`
  * of dmstr/api-configuration-bundle, so that table must exist first. The
@@ -43,6 +44,7 @@ final class MigrationOrderTest extends KernelTestCase
         'Dmstr\\Webhook\\Migrations\\Version20261203182500',
         'Dmstr\\Webhook\\Migrations\\Version20261205225504',
         'Dmstr\\Webhook\\Migrations\\Version20261207120000',
+        'Dmstr\\Webhook\\Migrations\\Version20261208093500',
     ];
     private const string API_CONFIGURATION_NAMESPACE = 'Dmstr\\ApiConfiguration\\Migrations\\';
 
@@ -138,3 +140,4 @@ final class MigrationOrderTest extends KernelTestCase
 // - revised 2026-12-03 (third migration: endpoint mode and webhook_route)
 // - revised 2026-12-05 (fourth migration: start claim and event references)
 // - revised 2026-12-07 (fifth migration: answer claim and attempt counter)
+// - revised 2026-12-08 (sixth migration: route origin, filter attributes, classification claim, classifier rate limit)

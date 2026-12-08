@@ -11,6 +11,7 @@ use Dmstr\Webhook\Tests\Kernel\TestDatabase;
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\Platforms\AbstractMySQLPlatform;
 use Doctrine\DBAL\Types\IntegerType;
+use Doctrine\DBAL\Types\JsonType;
 use Doctrine\DBAL\Types\StringType;
 use Doctrine\DBAL\Types\TextType;
 use Doctrine\Migrations\DependencyFactory;
@@ -32,7 +33,10 @@ use Symfony\Bundle\FrameworkBundle\Test\KernelTestCase;
  * has its unique name per endpoint, and the start claim and reference
  * columns of `webhook_event` are nullable without a default, the answer
  * claim is nullable without a default and the answer attempt counter is an
- * integer NOT NULL with the default 0.
+ * integer NOT NULL with the default 0; the route origin (string 20), the
+ * filter attributes (JSON) and the classification claim of `webhook_event`
+ * are nullable without a default, and the classifier rate limit of
+ * `webhook_endpoint` is an integer NOT NULL with the default 20.
  *
  * Everything is read through DBAL's schema manager, not through
  * `information_schema`, whose layout differs between the platforms.
@@ -46,6 +50,7 @@ final class WebhookSchemaTest extends KernelTestCase
         'Dmstr\\Webhook\\Migrations\\Version20261203182500',
         'Dmstr\\Webhook\\Migrations\\Version20261205225504',
         'Dmstr\\Webhook\\Migrations\\Version20261207120000',
+        'Dmstr\\Webhook\\Migrations\\Version20261208093500',
     ];
 
     /** The reference columns of `webhook_event` and their lengths. */
@@ -140,6 +145,32 @@ final class WebhookSchemaTest extends KernelTestCase
         self::assertSame('0', (string) $attempts->getDefault());
     }
 
+    public function testTheClassifierColumns(): void
+    {
+        $schemaManager = $this->connection()->createSchemaManager();
+        $event = $schemaManager->introspectTable('webhook_event');
+
+        $origin = $event->getColumn('route_origin');
+        self::assertInstanceOf(StringType::class, $origin->getType());
+        self::assertSame(20, $origin->getLength());
+        self::assertFalse($origin->getNotnull());
+        self::assertNull($origin->getDefault());
+
+        $attributes = $event->getColumn('attributes');
+        self::assertInstanceOf(JsonType::class, $attributes->getType());
+        self::assertFalse($attributes->getNotnull());
+        self::assertNull($attributes->getDefault());
+
+        $claim = $event->getColumn('classify_claimed_at');
+        self::assertFalse($claim->getNotnull());
+        self::assertNull($claim->getDefault());
+
+        $limit = $schemaManager->introspectTable('webhook_endpoint')->getColumn('classifier_rate_limit');
+        self::assertInstanceOf(IntegerType::class, $limit->getType());
+        self::assertTrue($limit->getNotnull());
+        self::assertSame('20', (string) $limit->getDefault());
+    }
+
     /**
      * TEXT on PostgreSQL, LONGTEXT on MySQL: both hold the maximum body cap
      * of 1 MiB (a MySQL TEXT ends at 64 KiB).
@@ -215,3 +246,4 @@ final class WebhookSchemaTest extends KernelTestCase
 // - revised 2026-12-03 (endpoint mode column, webhook_route)
 // - revised 2026-12-05 (start claim and reference columns of webhook_event)
 // - revised 2026-12-07 (answer claim and attempt counter of webhook_event)
+// - revised 2026-12-08 (route origin, filter attributes, classification claim, classifier rate limit)
