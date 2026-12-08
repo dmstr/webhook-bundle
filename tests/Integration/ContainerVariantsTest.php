@@ -21,6 +21,9 @@ use Dmstr\Webhook\Answer\AnswerSanitizer;
 use Dmstr\Webhook\Answer\DoctrineAnswerEvents;
 use Dmstr\Webhook\Answer\ErrorAnswerHandler;
 use Dmstr\Webhook\Answer\Reply\Gitlab\GitlabAnswerReplyPort;
+use Dmstr\Webhook\Classifier\Agent\ClassifierAgentInterface;
+use Dmstr\Webhook\Classifier\Agent\Neuron\NeuronClassifierAgent;
+use Dmstr\Webhook\Classifier\EventClassifier;
 use Dmstr\Webhook\DependencyInjection\Compiler\ResolveAnswerWorkerPass;
 use Dmstr\Webhook\Intake\EndpointRateLimiter;
 use Dmstr\Webhook\Intake\SlidingWindowLimiter;
@@ -407,6 +410,21 @@ final class ContainerVariantsTest extends KernelTestCase
     }
 
     #[DataProvider('variants')]
+    public function testTheNeuronClassifierIsNeverRegisteredWithoutThePackage(string $environment): void
+    {
+        // dmstr/neuron-ai-bundle is not installed with this package: the
+        // classifier is the host's own agent or none.
+        self::assertFalse(class_exists(ResolveAnswerWorkerPass::NEURON_AGENT_RUNNER));
+        $kernel = self::bootKernel(['environment' => $environment]);
+        self::assertInstanceOf(TestKernel::class, $kernel);
+        $container = self::getContainer();
+
+        self::assertFalse($container->has(NeuronClassifierAgent::class));
+        self::assertSame($kernel->hasFakeClassifier(), $container->has(ClassifierAgentInterface::class));
+        self::assertSame($kernel->hasFakeClassifier(), $container->has(EventClassifier::class));
+    }
+
+    #[DataProvider('variants')]
     public function testTheTransportWebhookIsNeverSynchronous(string $environment): void
     {
         self::bootKernel(['environment' => $environment]);
@@ -501,3 +519,4 @@ final class ContainerVariantsTest extends KernelTestCase
 // - revised 2026-12-06 (process start: routing to the transport webhook, handler and failure listener wired, the bundle's default transport, never synchronous)
 // - revised 2026-12-07 (answer worker: registered with the host's agent and the GitLab reply port, absent without agent or reply port)
 // - revised 2026-12-08 (classifier variant: the transport webhook is never synchronous)
+// - revised 2026-12-08 (no Neuron classifier agent without dmstr/neuron-ai-bundle, classifier state per variant)

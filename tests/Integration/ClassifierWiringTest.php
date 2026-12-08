@@ -7,6 +7,7 @@ declare(strict_types=1);
 namespace Dmstr\Webhook\Tests\Integration;
 
 use Dmstr\Webhook\Classifier\Agent\ClassifierAgentInterface;
+use Dmstr\Webhook\Classifier\Agent\Neuron\NeuronClassifierAgent;
 use Dmstr\Webhook\Classifier\ClassificationCatchUp;
 use Dmstr\Webhook\Classifier\ClassificationFailureListener;
 use Dmstr\Webhook\Classifier\ClassifyEvent;
@@ -46,6 +47,7 @@ final class ClassifierWiringTest extends KernelTestCase
 
         $agent = $container->get(ClassifierAgentInterface::class);
         self::assertInstanceOf(FakeClassifierAgent::class, $agent);
+        self::assertFalse($container->has(NeuronClassifierAgent::class));
         $classifier = $container->get(EventClassifier::class);
         self::assertInstanceOf(EventClassifier::class, $classifier);
         self::assertSame($agent, self::property($classifier, 'agent'));
@@ -117,6 +119,8 @@ final class ClassifierWiringTest extends KernelTestCase
         $container = self::getContainer();
 
         self::assertFalse($container->has(ClassifierAgentInterface::class));
+        // dmstr/neuron-ai-bundle is not installed with this package.
+        self::assertFalse($container->has(NeuronClassifierAgent::class));
         foreach ([EventClassifier::class, ClassifyEventHandler::class, ClassificationFailureListener::class] as $id) {
             self::assertFalse($container->has($id), $id);
         }
@@ -181,3 +185,5 @@ final class ClassifierWiringTest extends KernelTestCase
         return new \ReflectionProperty($service, $name)->getValue($service);
     }
 }
+
+// - revised 2026-12-08 (no Neuron classifier agent without dmstr/neuron-ai-bundle)

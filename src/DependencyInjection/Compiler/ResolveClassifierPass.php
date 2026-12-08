@@ -7,6 +7,7 @@ declare(strict_types=1);
 namespace Dmstr\Webhook\DependencyInjection\Compiler;
 
 use Dmstr\Webhook\Classifier\Agent\ClassifierAgentInterface;
+use Dmstr\Webhook\Classifier\Agent\Neuron\NeuronClassifierAgent;
 use Dmstr\Webhook\Classifier\ClassificationCatchUp;
 use Dmstr\Webhook\Classifier\ClassificationFailureListener;
 use Dmstr\Webhook\Classifier\ClassifierMessageBuilder;
@@ -22,6 +23,13 @@ use Symfony\Component\DependencyInjection\ContainerBuilder;
  * container; {@see WebhookBundle::loadExtension()} registers it always,
  * because only now is it known whether the host application (or another
  * bundle) provides a {@see ClassifierAgentInterface} service.
+ *
+ * First the Neuron classifier agent ({@see NeuronClassifierAgent},
+ * registered only with dmstr/neuron-ai-bundle installed and its bundle
+ * registered) is removed unless both services of that bundle it takes exist
+ * ({@see ResolveAnswerWorkerPass::NEURON_SERVICES}); the alias
+ * {@see ClassifierAgentInterface} to it goes with it, so the decision below
+ * sees no classifier.
  *
  * The one decision: a service {@see ClassifierAgentInterface} exists (a
  * concrete definition, or an alias chain that ends at one) →
@@ -58,14 +66,12 @@ final class ResolveClassifierPass implements CompilerPassInterface
 
     public function process(ContainerBuilder $container): void
     {
-        $available = self::resolves($container, ClassifierAgentInterface::class);
+        ServiceResolution::removeUnlessDependenciesResolve($container, NeuronClassifierAgent::class, ResolveAnswerWorkerPass::NEURON_SERVICES);
+
+        $available = ServiceResolution::resolves($container, ClassifierAgentInterface::class);
 
         if (!$available) {
-            foreach (self::WORKER_SERVICES as $id) {
-                if ($container->hasDefinition($id)) {
-                    $container->removeDefinition($id);
-                }
-            }
+            ServiceResolution::remove($container, self::WORKER_SERVICES);
         }
 
         foreach ([WebhookIntake::class, ClassificationCatchUp::class] as $id) {
@@ -74,20 +80,6 @@ final class ResolveClassifierPass implements CompilerPassInterface
             }
         }
     }
-
-    /**
-     * Whether $id is a service: a concrete definition, or an alias (chain)
-     * that ends at one; not the abstract marker Symfony keeps for a class
-     * excluded from resource discovery.
-     */
-    private static function resolves(ContainerBuilder $container, string $id): bool
-    {
-        $seen = [];
-        while ($container->hasAlias($id) && !isset($seen[$id])) {
-            $seen[$id] = true;
-            $id = (string) $container->getAlias($id);
-        }
-
-        return $container->hasDefinition($id) && !$container->getDefinition($id)->isAbstract();
-    }
 }
+
+// - revised 2026-12-08 (Neuron classifier agent removed without the services of neuron-ai-bundle, shared ServiceResolution helper)

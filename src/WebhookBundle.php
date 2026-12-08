@@ -20,6 +20,7 @@ use Dmstr\Webhook\Answer\ErrorAnswerHandler;
 use Dmstr\Webhook\Answer\Reply\AnswerReplyPortInterface;
 use Dmstr\Webhook\Answer\Reply\Gitlab\GitlabAnswerReplyPort;
 use Dmstr\Webhook\Classifier\Agent\ClassifierAgentInterface;
+use Dmstr\Webhook\Classifier\Agent\Neuron\NeuronClassifierAgent;
 use Dmstr\Webhook\Classifier\ClassificationCatchUp;
 use Dmstr\Webhook\Classifier\ClassificationFailureListener;
 use Dmstr\Webhook\Classifier\ClassifierMessageBuilder;
@@ -121,8 +122,10 @@ use function Symfony\Component\DependencyInjection\Loader\Configurator\tagged_it
  *    or ignores it, and {@see ClassificationFailureListener} ignores it
  *    (`classifier_failed`) when Messenger gives the message up. The worker
  *    is in the container only when a {@see ClassifierAgentInterface}
- *    service exists ({@see ResolveClassifierPass}); the catch-up of the
- *    process start also catches up the classification
+ *    service exists ({@see ResolveClassifierPass}): the host's own
+ *    definition or alias of that id wins; otherwise {@see NeuronClassifierAgent}
+ *    under the same conditions as {@see NeuronAnswerAgent} (below). The
+ *    catch-up of the process start also catches up the classification
  *    ({@see ClassificationCatchUp}).
  *
  * Configuration (`dmstr_webhook`), published as container parameters:
@@ -424,7 +427,7 @@ final class WebhookBundle extends AbstractBundle
         }
 
         $this->loadAnswerWorker($config['answer'], $container, $builder);
-        self::loadClassifier($config['classifier'], $container);
+        $this->loadClassifier($config['classifier'], $container, $builder);
 
         // The process engine port: one implementation, the alias of the
         // interface points to it. FlowableProcessEngine takes the
@@ -518,11 +521,14 @@ final class WebhookBundle extends AbstractBundle
      * ({@see ResolveClassifierPass}); and the catch-up of the classification,
      * which stays (it expires old `classifying` events also without a
      * classifier) and is autowired into {@see ProcessStartCatchUp}. The
-     * bundle registers no {@see ClassifierAgentInterface} here.
+     * default {@see ClassifierAgentInterface} is {@see NeuronClassifierAgent}
+     * under the same decision as the Neuron answer agent
+     * ({@see self::loadsNeuronAgent()}); it is removed again unless the
+     * services of neuron-ai-bundle it takes exist ({@see ResolveClassifierPass}).
      *
      * @param array{claim_lease: int} $classifier
      */
-    private static function loadClassifier(array $classifier, ContainerConfigurator $container): void
+    private function loadClassifier(array $classifier, ContainerConfigurator $container, ContainerBuilder $builder): void
     {
         $services = $container->services()
             ->defaults()
@@ -542,14 +548,24 @@ final class WebhookBundle extends AbstractBundle
             ->arg('$minAgeSeconds', '%dmstr_webhook.catch_up.min_age%')
             ->arg('$maxAgeSeconds', '%dmstr_webhook.catch_up.max_age%')
             ->arg('$leaseSeconds', $classifier['claim_lease']);
+
+        // The default classifier agent. A host's own definition or alias of
+        // the interface wins over this alias (its configuration is merged
+        // after the extensions'), as for the answer agent.
+        if ($this->loadsNeuronAgent($builder)) {
+            $services->set(NeuronClassifierAgent::class)
+                ->arg('$agents', service(ResolveAnswerWorkerPass::NEURON_AGENT_RESOLVER))
+                ->arg('$runner', service(ResolveAnswerWorkerPass::NEURON_AGENT_RUNNER));
+            $services->alias(ClassifierAgentInterface::class, NeuronClassifierAgent::class);
+        }
     }
 
     /**
-     * Whether the Neuron agent is registered: dmstr/neuron-ai-bundle is
-     * installed ({@see OptionalLibraries}) and its bundle is registered in
-     * the kernel. Its services are checked at compile time
-     * ({@see ResolveAnswerWorkerPass}), because that bundle's extension may
-     * load after this one.
+     * Whether the Neuron agents (answer and classifier) are registered:
+     * dmstr/neuron-ai-bundle is installed ({@see OptionalLibraries}) and its
+     * bundle is registered in the kernel. Its services are checked at compile
+     * time ({@see ResolveAnswerWorkerPass}, {@see ResolveClassifierPass}),
+     * because that bundle's extension may load after this one.
      */
     private function loadsNeuronAgent(ContainerBuilder $builder): bool
     {
@@ -644,3 +660,4 @@ final class WebhookBundle extends AbstractBundle
 // - revised 2026-12-06 (process start catch-up: configuration of its window)
 // - revised 2026-12-07 (answer worker: configuration node, conditional registration of handlers, reply port and Neuron agent)
 // - revised 2026-12-08 (classifier worker: configuration node, Messenger routing of the classify message, conditional registration, catch-up)
+// - revised 2026-12-08 (Neuron classifier agent as the default classifier port)
