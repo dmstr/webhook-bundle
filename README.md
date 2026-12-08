@@ -2,10 +2,11 @@
 
 # dmstr/webhook-bundle
 
-Symfony bundle for incoming webhooks. Each source gets an endpoint under its own URL `/webhook/{slug}` with an encrypted, write-only secret, an optional sender IP allowlist and its own limits. The intake verifies a delivery, stores each event exactly once per endpoint and dedupe key, and answers immediately. What happens to a stored event depends on the endpoint's mode: in the mode `process` the bundle filters it, applies a rate limit per actor, routes it to a process and starts that process asynchronously in a process engine (Flowable through `dmstr/flowable-bundle`); in the mode `handler` it hands it to the application's delivery handlers after the response. An optional answer worker serves the shipped answer process: it runs an AI agent on the note that triggered a started event and posts the sanitized answer back to the source (GitLab), or a short error answer when that fails. Endpoints, routes and the accepted deliveries (events) are managed through an audited admin API for API Platform and through console twins. Events carry CloudEvents-aligned fields, and source adapters implement `Dmstr\Webhook\Adapter\WebhookAdapterInterface`, an extension of the `RequestParserInterface` of `symfony/webhook`.
+Symfony bundle for incoming webhooks. Each source gets an endpoint under its own URL `/webhook/{slug}` with an encrypted, write-only secret, an optional sender IP allowlist and its own limits. The intake verifies a delivery, stores each event exactly once per endpoint and dedupe key, and answers immediately. What happens to a stored event depends on the endpoint's mode: in the mode `process` the bundle filters it, applies a rate limit per actor, routes it to a process and starts that process asynchronously in a process engine (Flowable through `dmstr/flowable-bundle`); in the mode `handler` it hands it to the application's delivery handlers after the response. An optional answer worker serves the shipped answer process: it runs an AI agent on the note that triggered a started event and posts the sanitized answer back to the source (GitLab), or a short error answer when that fails. Endpoints, routes and the accepted deliveries (events) are managed through an audited admin API for API Platform and through console twins; the raw payload of an event is served only by its own operation with its own permission, and events older than a configurable retention are deleted by a prune the application schedules. Events carry CloudEvents-aligned fields, and source adapters implement `Dmstr\Webhook\Adapter\WebhookAdapterInterface`, an extension of the `RequestParserInterface` of `symfony/webhook`.
 
 - [Requirements](#requirements)
 - [Installation and wiring](#installation-and-wiring)
+- [Quick start for a standalone application](#quick-start-for-a-standalone-application)
 - [Configuration reference](#configuration-reference)
 - [Endpoints](#endpoints)
 - [Endpoint modes](#endpoint-modes)
@@ -20,11 +21,13 @@ Symfony bundle for incoming webhooks. Each source gets an endpoint under its own
 - [Adapters](#adapters)
 - [GitLab reply client](#gitlab-reply-client)
 - [Events](#events)
+- [Retention](#retention)
 - [Audit and logging](#audit-and-logging)
 - [Log redaction](#log-redaction)
 - [Trusted proxies](#trusted-proxies)
 - [Console commands](#console-commands)
 - [Writing an own adapter](#writing-an-own-adapter)
+- [Upgrade from 0.5.x](#upgrade-from-05x)
 - [Upgrade from 0.4.x](#upgrade-from-04x)
 - [Upgrade from 0.3.x](#upgrade-from-03x)
 - [Upgrade from 0.1.x](#upgrade-from-01x)
@@ -178,19 +181,76 @@ security:
 
 ### Permissions
 
-The admin API checks permissions; the intake needs none. The bundle announces three permission strings at the container tag `za7_core.permission` (constants in `Dmstr\Webhook\Security\WebhookPermissions`):
+The admin API checks permissions; the intake needs none. The bundle announces five permission strings at the container tag `za7_core.permission` (constants in `Dmstr\Webhook\Security\WebhookPermissions`, all of them in `WebhookPermissions::ALL`):
 
 | Permission | Grants |
 | --- | --- |
 | `webhook:endpoint:manage` | `/api/admin/webhook_endpoints`: list, read, create, update, delete |
 | `webhook:route:manage` | `/api/admin/webhook_routes`: list, read, create, update, delete |
-| `webhook:event:read` | `/api/admin/webhook_events`: list and read |
+| `webhook:event:read` | `/api/admin/webhook_events`: list and read, never the payload |
+| `webhook:event:read_payload` | `GET /api/admin/webhook_events/{id}/payload`: the raw payload of one event, see [Payload of one event](#payload-of-one-event) |
+| `webhook:event:prune` | `POST /api/admin/webhook_events/prune`: deletes the events beyond the retention, see [Retention](#retention) |
 
-The host application decides who holds them, typically with a permission voter that maps each permission string to roles. Without a voter that knows these strings, `is_granted()` denies them for everyone. Grant them to administrators only: an endpoint holds a secret and decides which deliveries reach later processing, and a route decides which process an event starts.
+The host application decides who holds them, typically with a permission voter that maps each permission string to roles. Without a voter that knows these strings, `is_granted()` denies them for everyone; an application without such a voter adds one, see [Quick start for a standalone application](#quick-start-for-a-standalone-application). An application whose voter is driven by a permission map that must name every announced permission (its container does not build otherwise) maps all five. Grant them to administrators only: an endpoint holds a secret and decides which deliveries reach later processing, a route decides which process an event starts, the payload is everything the source sent (note bodies, names, e-mail addresses), and a prune deletes events irrevocably. `webhook:event:read` does not include the other two event permissions.
 
 ### Encryption key
 
 The secret is encrypted at rest with `CREDENTIALS_ENCRYPTION_KEY`, the key of `dmstr/api-platform-utils-bundle` (32 bytes, base64). Generate it once per deployment and keep it: changing it makes every stored secret unreadable, and every endpoint then needs a new secret.
+
+## Quick start for a standalone application
+
+The bundle needs no platform package around it: any Symfony 7.4 application with API Platform on MySQL 8 or PostgreSQL can run it. These are the minimal steps for endpoints in the mode `handler`; the mode `process` adds the [Messenger transport and FlowableBundle](#messenger-transport-and-flowablebundle). The test kernel `./tests/Kernel/TestKernel.php` is a complete host of this kind.
+
+1. **Install** the bundle (`composer require dmstr/webhook-bundle`) and the PDO driver of the database (`pdo_mysql` or `pdo_pgsql`).
+2. **Register the bundles** in `config/bundles.php` (Flex adds those with a recipe): `FrameworkBundle`, `SecurityBundle`, `DoctrineBundle`, `DoctrineMigrationsBundle`, `ApiPlatform\Symfony\Bundle\ApiPlatformBundle`, `Dmstr\OpenApiJsonSchema\OpenApiJsonSchemaBundle`, `Dmstr\ApiPlatformUtils\ApiPlatformUtilsBundle`, `Dmstr\ApiConfiguration\ApiConfigurationBundle` and `Dmstr\Webhook\WebhookBundle`; `MonologBundle` is recommended (log channel `webhook`, secret redaction).
+3. **Connect the database.** MySQL 8 with `charset=utf8mb4` and PHP in UTC (see [Database platforms](#database-platforms)), or PostgreSQL:
+
+   ```bash
+   DATABASE_URL='mysql://app:app@127.0.0.1:3306/app?serverVersion=8.0.40&charset=utf8mb4'
+   DATABASE_URL='postgresql://app:app@127.0.0.1:5432/app?serverVersion=16&charset=utf8'
+   ```
+
+4. **Configure the minimum**: the [intake route](#intake-route), FrameworkBundle's webhook integration off ([FrameworkBundle integration](#frameworkbundle-integration)), the [firewall and access control](#firewall-and-access-control), the [encryption key](#encryption-key) (`dmstr_api_platform_utils.credential_encryption.key`, e.g. `'%env(base64:CREDENTIALS_ENCRYPTION_KEY)%'`) and the Doctrine mapping of the connection entity, which `dmstr/api-configuration-bundle` does not add itself and the bundle's endpoints reference:
+
+   ```yaml
+   # config/packages/doctrine.yaml
+   doctrine:
+       orm:
+           mappings:
+               DmstrApiConfiguration:
+                   type: attribute
+                   is_bundle: false
+                   dir: '%kernel.project_dir%/vendor/dmstr/api-configuration-bundle/src/Entity'
+                   prefix: 'Dmstr\ApiConfiguration\Entity'
+   ```
+
+   `dmstr_webhook` itself needs no configuration: the defaults of the [Configuration reference](#configuration-reference) enable the adapter `passthrough`.
+5. **Run the migrations** (`php bin/console doctrine:migrations:migrate`); those of `dmstr/api-configuration-bundle` sort first, see [Bundle and migrations](#bundle-and-migrations). Both platforms take the same migrations.
+6. **Decide the permissions.** The bundle checks only its five permission strings with `is_granted()` (see [Permissions](#permissions)). The tag `za7_core.permission` only announces them, for applications that collect such tags into a permission map; nothing reads it otherwise, and nothing grants a permission by default, so every admin operation answers 403 until a voter decides them. A minimal voter that grants all of them to one role, with `ROLE_WEBHOOK_ADMIN` replaced by a role of the application:
+
+   ```php
+   use Dmstr\Webhook\Security\WebhookPermissions;
+   use Symfony\Component\Security\Core\Authentication\Token\TokenInterface;
+   use Symfony\Component\Security\Core\Authorization\Voter\Vote;
+   use Symfony\Component\Security\Core\Authorization\Voter\Voter;
+
+   /** @extends Voter<string, mixed> */
+   final class WebhookPermissionVoter extends Voter
+   {
+       protected function supports(string $attribute, mixed $subject): bool
+       {
+           return \in_array($attribute, WebhookPermissions::ALL, true);
+       }
+
+       protected function voteOnAttribute(string $attribute, mixed $subject, TokenInterface $token, ?Vote $vote = null): bool
+       {
+           return \in_array('ROLE_WEBHOOK_ADMIN', $token->getRoleNames(), true);
+       }
+   }
+   ```
+
+   With autoconfiguration the voter registers itself. Grant `webhook:event:read_payload` and `webhook:event:prune` more narrowly where the role is shared. The connections of `dmstr/api-configuration-bundle` (`flowableConnection`, `replyConnection`) have permissions of their own (`apiconfig:*`, see that bundle's README).
+7. **Create an endpoint** (`webhook:endpoint:create <slug> --mode=handler --ask-secret`, see [Endpoint commands](#endpoint-commands)), add a [delivery handler](#delivery-handlers), and schedule the [retention](#retention).
 
 ## Configuration reference
 
@@ -208,6 +268,8 @@ dmstr_webhook:
     catch_up:
         min_age: 300             # seconds; younger routed events are left to their first dispatch
         max_age: 86400           # seconds; older routed events are never started by the catch-up
+    retention:
+        days: 90                 # a prune run deletes the events received before now minus this many days
     answer:
         claim_lease: 600         # seconds an attempt's answer claim blocks other attempts
         max_attempts: 3          # answer attempts per event; the last one gives up (error answer)
@@ -222,12 +284,13 @@ dmstr_webhook:
 | `rate_limit` | int, at least 1 | `60` | Deliveries per minute (sliding window) for endpoints without their own `rateLimit`. |
 | `catch_up.min_age` | int, at least 1 | `300` (5 minutes) | Minimum age, since it was received, of an event the [catch-up](#catch-up) starts; a younger event is left to its first dispatch. |
 | `catch_up.max_age` | int, greater than `min_age` and than 600 | `86400` (24 hours) | Age limit of an event the catch-up starts; an older event is never started by it. It must exceed the claim lease of 600 seconds (`ProcessStarter::LEASE_SECONDS`), or an event whose start attempt died would leave the window before its claim expires; the container build fails otherwise. |
+| `retention.days` | int, 1 to 36500 | `90` | Default retention of a [prune](#retention) run that names none: it deletes every event received before now minus this many days, whatever its status and endpoint. Nothing is deleted until the application runs a prune. |
 | `answer.claim_lease` | int, at least 1 | `600` (10 minutes) | Seconds the answer claim of an event blocks other attempts of the [answer worker](#answer-worker); the claim of an attempt that died expires after it. |
 | `answer.max_attempts` | int, at least 1 | `3` | Answer attempts per event, counted on the event (`answerAttempts`); the attempt at the limit gives up with the BPMN error instead of a retry. |
 | `answer.retry_delay` | int, at least 0 | `30` | Seconds before the engine retries a failed answer attempt. |
 | `answer.tool_project_arguments` | map of tool name to argument name | `{}` | The tools the agent may call, each with the name of the argument that carries the project; see [Tool calls](#tool-calls). Names and arguments are non-empty strings, tool names are kept verbatim. The bundle ships no tool names: with the empty default every tool call is refused. |
 
-The values are also published as container parameters: `dmstr_webhook.adapters` (the full map), `dmstr_webhook.enabled_adapters` (list of enabled source names), `dmstr_webhook.body_cap`, `dmstr_webhook.rate_limit`, `dmstr_webhook.catch_up.min_age` and `dmstr_webhook.catch_up.max_age`. The `answer` settings are not published as parameters; they are bound to the arguments of the answer handlers. The rate limit per actor has no bundle default to configure; it is the endpoint field `actorRateLimit` (default 20).
+The values are also published as container parameters: `dmstr_webhook.adapters` (the full map), `dmstr_webhook.enabled_adapters` (list of enabled source names), `dmstr_webhook.body_cap`, `dmstr_webhook.rate_limit`, `dmstr_webhook.catch_up.min_age`, `dmstr_webhook.catch_up.max_age` and `dmstr_webhook.retention.days`. The `answer` settings are not published as parameters; they are bound to the arguments of the answer handlers. The rate limit per actor has no bundle default to configure; it is the endpoint field `actorRateLimit` (default 20).
 
 ## Endpoints
 
@@ -324,7 +387,7 @@ Step 5 also rejects a `secret` path segment on an endpoint whose adapter does no
 
 Every rejection answers its status code with the JSON body `{"status":"rejected","reason":"<reason>"}`, where `<reason>` is `unknown_endpoint` (404), `ip_not_allowed` (403), `body_too_large` (413), `rate_limited` (429) or `verification_failed` (401).
 
-A verified delivery is answered `202 Accepted` with `{"status":"accepted"}`, whatever happens to its events: stored, duplicate, ignored by a filter or routed. Each event is stored once per (endpoint, dedupe key); a duplicate gets the same answer and stores nothing. This also holds for two identical deliveries arriving at the same time (unique index on `endpoint_id` and `dedupe_key`; a unique violation counts as a duplicate). An adapter that returns no event (null) gets the same answer too, so the response never tells a sender anything about earlier deliveries or about the filters. What happens to each event after the verification depends on the [endpoint mode](#endpoint-modes); the request path does the lookup, the verification, the filters, the rate limit per actor and the routing, with at most two writes per event (see [Events](#events)) and, for an event that became `routed`, the dispatch of one message for its [process start](#process-start); no other I/O, and no call to the process engine. New events of an endpoint in the mode `handler` are passed to the [delivery handlers](#delivery-handlers) after the response.
+A verified delivery is answered `202 Accepted` with `{"status":"accepted"}`, whatever happens to its events: stored, duplicate, ignored by a filter or routed. Each event is stored once per (endpoint, dedupe key) as long as it is kept; a duplicate gets the same answer and stores nothing (after a [prune](#retention) deleted the event, the same delivery is a new event). This also holds for two identical deliveries arriving at the same time (unique index on `endpoint_id` and `dedupe_key`; a unique violation counts as a duplicate). An adapter that returns no event (null) gets the same answer too, so the response never tells a sender anything about earlier deliveries or about the filters. What happens to each event after the verification depends on the [endpoint mode](#endpoint-modes); the request path does the lookup, the verification, the filters, the rate limit per actor and the routing, with at most two writes per event (see [Events](#events)) and, for an event that became `routed`, the dispatch of one message for its [process start](#process-start); no other I/O, and no call to the process engine. New events of an endpoint in the mode `handler` are passed to the [delivery handlers](#delivery-handlers) after the response.
 
 **Rate limit before verification.** The endpoint's limit is consumed after the IP allowlist and the body cap but before the verification, so a party that knows the slug and passes the IP allowlist can use up the budget with unverified requests and delay genuine deliveries with 429 (some senders disable a hook after repeated 4xx answers). This is a decided trade-off of the fixed check order. The mitigation is the IP allowlist, because the requests it rejects never reach the limiter: set it wherever the source publishes its sender addresses. The [rate limit per actor](#rate-limit-per-actor) is a second, separate limit that never rejects a delivery.
 
@@ -664,6 +727,7 @@ The answer goes as a reply into the discussion of the question. When the event h
 - A repeated or late job is harmless: an event that is no longer `started` or already has a `replyReference` is only completed, nothing is posted.
 - Concurrent attempts (a job delivered again after its lock expired, a retry) are serialised by the claim in `answer_claimed_at`, one conditional update from `started` without `replyReference` that also counts the attempt; every later write needs the attempt's own claim (`EventStore::claimAnswer()`, `releaseAnswer()`, `recordAnswer()`; `failAnswer()` needs only `started`).
 - Once an answer is posted, the job completes whatever happens next, so a posted answer is never retried.
+- A job whose event was deleted by a [prune](#retention) is completed without an agent run or a post, also by the error answer; see [Consequences of deleting events](#consequences-of-deleting-events).
 - **Residual risk:** if the worker dies between posting and storing the reference, the event stays `started` with an expired claim, and the next attempt posts a second answer. The reply port has no read operation on purpose (the [GitLab reply client](#gitlab-reply-client) only writes), so the bundle cannot see the first one. The same happens when an attempt runs longer than `claim_lease` and another attempt takes the claim over; keep the lease above the worst single attempt.
 
 ### Running the worker
@@ -988,7 +1052,7 @@ No exception of the library or the HTTP client is chained; a message names the o
 
 ## Events
 
-`/api/admin/webhook_events` (GET collection, GET), permission `webhook:event:read`, read-only, newest first, filters `endpoint`, `status`, `type` and `dedupeKey`.
+`/api/admin/webhook_events` (GET collection, GET), permission `webhook:event:read`, read-only, newest first, filters `endpoint`, `status`, `type` and `dedupeKey`. Two more operations with permissions of their own: `GET /api/admin/webhook_events/{id}/payload` ([Payload of one event](#payload-of-one-event)) and `POST /api/admin/webhook_events/prune` ([Retention](#retention)).
 
 | Field | Meaning |
 | --- | --- |
@@ -1013,9 +1077,24 @@ No exception of the library or the HTTP client is chained; a message names the o
 | `error` | the [answer reason category](#answer-reason-categories) of an answer path that gave up: written while the event is still `started` and the error answer is due, kept when it ends `failed`, cleared when an answer is recorded |
 | `receivedAt` | when the delivery was accepted |
 
-The raw payload is stored but is in no serialization group: neither the list nor the item response contains it, and neither do the console commands.
+The raw payload is stored but is in no serialization group: neither the list nor the item response contains it, neither do `webhook:event:list` and `webhook:event:show`, and the OpenAPI schema of `WebhookEvent` has no payload field. Only the [payload operation](#payload-of-one-event) and its console twin deliver it.
 
 The references are written once, with the insert by the intake, from the event context of the adapter (see [Event context](#event-context)): identifiers only, never a text of the source object, and only where kind and id fit their columns (50 and 255 characters). Events stored before 0.4.0 have none.
+
+### Payload of one event
+
+`GET /api/admin/webhook_events/{id}/payload`, operation `webhook_event_payload`, permission `webhook:event:read_payload`, returns the raw request body of one delivery as it was received:
+
+```json
+{"id": "<event uuid>", "payload": "<the raw body as one string>"}
+```
+
+- **A string, not decoded.** `payload` is the body as received (up to 1 MiB), whatever its format; a JSON body comes back as a JSON string, not as an object. The response has only `id` and `payload` (`Dmstr\Webhook\Dto\WebhookEventPayload`, besides the JSON-LD keys), no other field of the event.
+- **Its own permission.** The operation has its own security, which replaces the resource's: a caller with `webhook:event:read` only gets 403, an anonymous one 401. The check runs before anything is read, so such a caller gets the same answer for an unknown id and learns nothing about which events exist.
+- **Not found.** An unknown id or one that is no UUID answers 404 with the fixed message `Webhook event not found.`; no error carries payload text.
+- **The console twin** `webhook:event:payload <id>` prints the raw payload alone and unformatted to stdout, so it can be piped (e.g. into `jq`); an unknown or invalid id is an error on stderr without payload text, exit code 1. Like every console twin it checks no permission: the console is the explicit opt-in of an operator.
+
+The payload is untrusted text of the source and holds everything it sent (note bodies, names, e-mail addresses). Grant `webhook:event:read_payload` to those who may read that, and do not offer the operation to a language model as a tool.
 
 ### Statuses and life cycle
 
@@ -1040,7 +1119,127 @@ Life cycle per mode and the number of writes to `webhook_event` per event:
 | mode `process`, matching route | `received`, then `routed` with the route id | 2 (insert, one conditional update); the process start in the worker then writes the claim and `started` or `failed`, and the answer worker per attempt the claim, a release or the record (`completed`), and the error answer `failed`, each one conditional update |
 | mode `handler`, new event | `received`, then `handled`, `ignored` or `failed` by the application | 1 (insert); the terminal status is one more conditional update by the application, or by the bundle when a handler throws |
 
-Only the process start moves a `routed` event further, to `started` or `failed`, and only the [answer worker](#answer-worker) moves a `started` event further, to `completed` or `failed`, each write one conditional update from `started` (the claim in between leaves the status `started`); `EventStatusTransition` only leaves `received`. Without the answer worker, or for a process other than the answer process, an event stays `started`.
+Only the process start moves a `routed` event further, to `started` or `failed`, and only the [answer worker](#answer-worker) moves a `started` event further, to `completed` or `failed`, each write one conditional update from `started` (the claim in between leaves the status `started`); `EventStatusTransition` only leaves `received`. Without the answer worker, or for a process other than the answer process, an event stays `started`. Whatever its status, an event is deleted once it is older than the [retention](#retention) and the application runs a prune.
+
+## Retention
+
+Events are kept until a prune deletes them: `Dmstr\Webhook\Retention\WebhookEventPruner` deletes every event received before the cutoff, now minus the retention in days, whatever its status and its endpoint. An event received exactly at the cutoff stays. The retention is `dmstr_webhook.retention.days` (default 90, 1 to 36500, see [Configuration reference](#configuration-reference)) unless a run names its own. **The bundle deletes nothing by itself**: it routes and schedules nothing, so events are kept for ever until the application runs a prune.
+
+| Way | Runs |
+| --- | --- |
+| `POST /api/admin/webhook_events/prune` | synchronously in the request; permission `webhook:event:prune` |
+| `webhook:event:prune [--days=N] [--dry-run]` | in the console process |
+| `webhook:event:prune [--days=N] --async` | dispatches the message `PruneWebhookEvents`; runs where the application routes it |
+| the message `Dmstr\Webhook\Retention\PruneWebhookEvents` | in the worker of the transport the application routes it to, or where it is dispatched when unrouted |
+
+### How a run deletes
+
+- **Cutoff.** The time of the service `clock` when the application has one (system time otherwise), in PHP's default time zone, minus the retention in days, cut to whole seconds (`WebhookEventPruner::cutoff()`).
+- **Batches.** The run selects the ids of at most 100 events before the cutoff (`WebhookEventPruner::BATCH_SIZE`), oldest first, and deletes exactly those with one `DELETE … WHERE id IN (…) AND received_at < :before`, until a selection comes back with fewer than 100. Each `DELETE` is its own transaction (autocommit), so a long run holds no long locks and never writes one huge transaction to the binary log. The batches are small because every event carries its payload of up to 1 MiB, which a row-based MySQL binlog records for every deleted row.
+- **Dry run.** One `SELECT COUNT(*)` with the same cutoff; nothing is deleted, and `deleted` is the number a real run would delete.
+- **Portable.** The statements are built with the DBAL query builder (the limit through `setMaxResults()`), the ids bound as the DBAL type `uuid`, so the same code runs on PostgreSQL and MySQL 8.
+- **Result.** `WebhookEventPruneResult` with `days` (the retention used), `before` (the cutoff), `deleted` and `dryRun`: counts and the cutoff only, never an event.
+- **Log.** One `info` line per run on the channel `webhook`: `Webhook events pruned.` with `days`, `deleted`, `batches` and `dry_run`, or `Webhook events counted for pruning (dry run).` with `days`, `deleted` and `dry_run`; never a payload or another column of an event.
+
+### Prune operation
+
+`POST /api/admin/webhook_events/prune`, operation `webhook_event_prune`, permission `webhook:event:prune` (its own security, like the payload operation), answers 200 with the result. The body is a JSON object with two optional keys; send `{}` to prune with the configured retention:
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `days` | int, 1 to 36500 | `dmstr_webhook.retention.days` | delete the events received before now minus this many days |
+| `dryRun` | bool | `false` | count the events a run would delete, delete nothing |
+
+`days` of 0, below 0 or above 36500 answers 422; a key other than these two (e.g. `status` or `before`) and a value of the wrong type (`"thirty"`, `1.5`, `"yes"`) answer 400. Nothing is deleted on a rejected request.
+
+```bash
+curl --request POST "https://app.example.com/api/admin/webhook_events/prune" \
+    --header "Authorization: Bearer ${TOKEN}" \
+    --header "Content-Type: application/ld+json" \
+    --data '{"days": 90, "dryRun": true}'
+```
+
+```json
+{"days": 90, "before": "2026-09-09T10:00:00+00:00", "deleted": 1234, "dryRun": true}
+```
+
+(JSON-LD keys left out.) The operation runs in the request: for a large backlog use the command with `--async` or the message, so the run happens on a worker and not within a request timeout.
+
+### Prune command
+
+`webhook:event:prune` is the console twin:
+
+- `--days=N` sets the retention (1 to 36500; default the configured one); any other value is an error, exit code 1, nothing deleted.
+- `--dry-run` counts and prints the events a run would delete, with the cutoff, and deletes nothing.
+- `--async` dispatches `PruneWebhookEvents` with the given `--days` instead of deleting in the console process; where it runs is the application's routing of the message (unrouted, it is handled at once in the command's own process). `--async` together with `--dry-run` is rejected with exit code 1, because a dry run reports in the console.
+- The output names the retention, the cutoff and the count, never an event. Exit code 0 on success.
+
+```bash
+php bin/console webhook:event:prune --dry-run
+php bin/console webhook:event:prune --days=180
+php bin/console webhook:event:prune --async
+```
+
+### Scheduling and routing the message
+
+`PruneWebhookEvents` (`?int $days = null`, null for the configured retention) is handled by `PruneWebhookEventsHandler`, which runs `WebhookEventPruner::prune()`; a retention out of range throws an `\InvalidArgumentException` that names no event. The bundle neither routes nor schedules the message. Route it to a transport of the application, so that `webhook:event:prune --async` runs on a worker, and schedule it, e.g. daily with Symfony Scheduler:
+
+```yaml
+# config/packages/messenger.yaml
+framework:
+    messenger:
+        transports:
+            maintenance: 'doctrine://default?queue_name=maintenance'
+        routing:
+            Dmstr\Webhook\Retention\PruneWebhookEvents: maintenance
+```
+
+```php
+use Dmstr\Webhook\Retention\PruneWebhookEvents;
+use Symfony\Component\Messenger\Message\RedispatchMessage;
+use Symfony\Component\Scheduler\Attribute\AsSchedule;
+use Symfony\Component\Scheduler\RecurringMessage;
+use Symfony\Component\Scheduler\Schedule;
+use Symfony\Component\Scheduler\ScheduleProviderInterface;
+
+#[AsSchedule('maintenance')]
+final class MaintenanceSchedule implements ScheduleProviderInterface
+{
+    public function getSchedule(): Schedule
+    {
+        return new Schedule()->add(
+            RecurringMessage::every('1 day', new RedispatchMessage(new PruneWebhookEvents(), 'maintenance')),
+        );
+    }
+}
+```
+
+A recurring message is handled inside the worker of the schedule (`messenger:consume scheduler_maintenance`), and the Messenger routing does not apply to it there: `RecurringMessage::every('1 day', new PruneWebhookEvents())` would run the prune in the scheduler's worker. `RedispatchMessage` moves the run to the transport it names, consumed by its own worker (`messenger:consume maintenance`). A cron entry with `php bin/console webhook:event:prune` does the same without Messenger.
+
+### Consequences of deleting events
+
+- **The dedupe lock goes with the event.** An event is stored once per endpoint and dedupe key only while its row exists. A delivery that arrives again after its event was deleted (a sender's retry or a manual re-send of the same delivery) is a new event: in the mode `handler` it is handed to the delivery handlers a second time; in the mode `process` it is filtered, routed and queued for a process start again. The start's second check finds the instance of the earlier event while the engine still lists it by business key for this endpoint (running or in its history) and records that instance (`found_existing`); otherwise a second process is started. This is documented, not prevented: keep the retention above the time in which a source re-sends a delivery.
+- **Waiting process instances.** A prune also deletes `started` events whose process instance still waits at the answer task. The [answer worker](#answer-worker) then finds no event: the answer task and the error answer report `complete` without an agent run, a post or a retry, so the instance ends instead of waiting. When the event is deleted during an attempt that already holds it, an answer that is posted cannot be recorded (`answer_not_recorded`, logged) and the job completes; it stays at one post. Keep the retention above the longest time an instance may wait, and list the candidates before a run, with the cutoff of the run in UTC:
+
+  ```sql
+  SELECT dedupe_key, type, process_instance_id, received_at
+  FROM webhook_event
+  WHERE status = 'started' AND reply_reference IS NULL
+    AND received_at < '2026-09-09 10:00:00'
+  ORDER BY received_at;
+  ```
+
+- **Application code** that holds an event id (e.g. a message of a delivery handler) finds the event gone: `EventStatusTransition` returns false for an unknown id, and a `StartProcess` message of a deleted event is "nothing to do".
+- **The audit log** is not touched: events are not audited, and endpoint and route changes stay in the application's log entries.
+
+### First run on a large table
+
+The first prune of an installation that has kept events for a long time deletes most of the table in one run. Every event carries its payload (up to 1 MiB), and on MySQL a row-based binary log records every deleted row with its payload, so the binlog grows by about the data deleted until it expires, and replicas replay all of it. The tablespace (InnoDB) or the table files (PostgreSQL, until a `VACUUM FULL`) do not shrink by themselves; the space is reused by new rows. Therefore:
+
+1. **Dry run first** (`webhook:event:prune --dry-run`, or with the retention you intend) and look at the count.
+2. **Stagger the runs** with a decreasing retention, e.g. `--days=365`, then `--days=180`, then `--days=90`, each after a dry run of its own.
+3. **Watch the binlog and the disk** between the runs (`SHOW BINARY LOGS` on MySQL), and leave time for the binlog to expire when space is short.
+4. **Run on a worker** (`--async`, with the message routed to a transport) rather than through the HTTP operation, which holds a request open for the whole run.
 
 ## Audit and logging
 
@@ -1051,6 +1250,7 @@ Only the process start moves a `routed` event further, to `started` or `failed`,
 - **Failed hand-overs** write one `error` line on the channel `webhook` per failing handler (see [Delivery handlers](#delivery-handlers)).
 - **Process starts** write their lines on the channel `webhook` with event id, slug, instance id and category, never engine text: a dispatch that failed in the request (`warning`), each attempt in the worker or the catch-up (`info` started or found, `debug` nothing to do, `warning` failed), an event set to `failed` (`error`) and the summary of a catch-up run (`info`, `debug` when it selected nothing); see [Process start](#process-start).
 - **The answer worker** writes its lines on the channel `webhook` with event id, process instance id, job id, attempt and category or outcome, never the question, the answer, the payload or exception text: `info` for a posted answer, `debug` for nothing to do and a held claim, `warning` for a retry, a give-up or an answer not recorded, `error` when an event ends `failed`; see [What is logged](#what-is-logged).
+- **Prune runs** write one `info` line per run on the channel `webhook` with the retention, the count, the number of batches and whether it was a dry run, never an event; see [Retention](#retention). Deleted events leave no other trace.
 
 The bundle registers the channel when MonologBundle is installed. In production, give it its own handler: a `fingers_crossed` main handler drops info and warning lines unless an error follows, so the rejection and decision lines would be lost.
 
@@ -1123,7 +1323,7 @@ An `X-Forwarded-For` sent by an untrusted peer is ignored. Two cases make the al
 
 ## Console commands
 
-Console twins of the admin API, with the same validation and the same secret semantics. The secret is never printed: the output shows `********` and `secretChangedAt`.
+Console twins of the admin API, with the same validation and the same secret semantics. The secret is never printed: the output shows `********` and `secretChangedAt`. The payload of an event is printed only by `webhook:event:payload`; `webhook:event:list` and `webhook:event:show` never show it.
 
 | Command | Twin of |
 | --- | --- |
@@ -1139,6 +1339,8 @@ Console twins of the admin API, with the same validation and the same secret sem
 | `webhook:route:delete <route> [--endpoint=<endpoint>] [--force]` | `DELETE /api/admin/webhook_routes/{id}` |
 | `webhook:event:list [--endpoint=<endpoint>] [--status=<status>] [--type=<type>] [--dedupe-key=<key>] [--limit=50]` | `GET /api/admin/webhook_events` |
 | `webhook:event:show <id>` | `GET /api/admin/webhook_events/{id}` |
+| `webhook:event:payload <id>` | `GET /api/admin/webhook_events/{id}/payload`, see [Payload of one event](#payload-of-one-event) |
+| `webhook:event:prune [--days=N] [--dry-run] [--async]` | `POST /api/admin/webhook_events/prune`, see [Prune command](#prune-command) |
 | `webhook:deliver <slug> <file> [--header="Name: Value"]... [--secret=<path secret>] [--ip=<address>]` | `POST /webhook/{slug}[/{secret}]` |
 | `webhook:process:deploy [--endpoint=<endpoint>]` | no API twin; deploys the [answer process](#answer-process) |
 | `webhook:process:catch-up [--limit=100] [--dry-run]` | no API twin; runs the [catch-up](#catch-up) |
@@ -1365,6 +1567,16 @@ Rules for an adapter:
 - Do no processing in the parser; the request path ends with storing and deciding on the event, and source-specific work belongs in a [delivery handler](#delivery-handlers).
 - Add the header that carries the credential to the access-log filter of the reverse proxy and, unless it is one the shipped processor knows, to a redaction processor of the application (see [Log redaction](#log-redaction)).
 
+## Upgrade from 0.5.x
+
+0.6.0 adds the [retention](#retention) of events and the [payload operation](#payload-of-one-event); read the upgrade notes of 0.6.0 in [CHANGELOG.md](./CHANGELOG.md). In short:
+
+1. **No migration.** The schema is unchanged, and there is no new Composer dependency.
+2. **Map the two new permissions** `webhook:event:read_payload` and `webhook:event:prune` (see [Permissions](#permissions)) in the same change as the upgrade. An application whose permission map must name every announced permission does not build its container until both are mapped; with a voter over `WebhookPermissions::ALL` they are covered already, so check that they reach only the intended roles. `webhook:event:read` grants neither.
+3. **Optionally set the retention** with `dmstr_webhook.retention.days` (default 90).
+4. **Route and schedule `PruneWebhookEvents`** (see [Scheduling and routing the message](#scheduling-and-routing-the-message)), or run `webhook:event:prune` from a cron.
+5. **Nothing is deleted until the application runs a prune.** Before the first run, read [First run on a large table](#first-run-on-a-large-table) and the [consequences](#consequences-of-deleting-events) for re-deliveries and for process instances that still wait at the answer task.
+
 ## Upgrade from 0.4.x
 
 0.5.0 adds the optional [answer worker](#answer-worker); read the upgrade notes of 0.5.0 in [CHANGELOG.md](./CHANGELOG.md) before deploying it. In short:
@@ -1431,8 +1643,8 @@ Rules for an adapter:
 - A setting that keeps the bundle's answer handlers out of the container while an agent and a reply port exist.
 - Ending the event of a process other than the answer process: such an event stays `started`.
 - A way to start a `failed` event again, to answer it again, or to resolve a `routed` or `started` event by hand.
-- A detail view of an event with its payload.
-- A retention purge of old events.
+- A retention per endpoint or per status: a prune deletes by age only, every event before the cutoff.
+- A guard against a re-delivery after its event was deleted: such a delivery is a new event (see [Consequences of deleting events](#consequences-of-deleting-events)).
 - Re-delivery of events that stayed `received` (a lost hand-over or a missing handler).
 
 ## Tests
@@ -1440,7 +1652,7 @@ Rules for an adapter:
 The PHPUnit suites live in this repository (configuration `./phpunit.dist.xml`, PHPUnit 12 or 13):
 
 - `unit` (`./tests/Unit`): no kernel, no database; the intake, the filters, the limiters, the router, the adapters, the console twins, the answer handlers, the sanitizer, the GitLab reply port and the container wiring against stubs and in-memory doubles (`./tests/Support`; the answer handlers' state tables over the in-memory doubles in `./tests/Unit/Answer/Handler/`).
-- `integration` (`./tests/Integration`): boots the test kernel `./tests/Kernel/TestKernel.php`, a minimal host application with the dependency bundles, header-based test authentication (`X-Test-User`, `X-Test-Roles`) with neutral test roles (`./tests/Kernel/TestRoles.php`, `ROLE_WEBHOOK_ADMIN`) and a test permission voter that maps the bundle's permissions to them, a frozen `clock` (`MockClock`) for the Standard Webhooks replay window, test adapters with an event context, and the log channels `webhook` and `request` in a test log file. Kernel variants cover a host without the `clock` service, without a lock factory, MonologBundle and `http_client`, and the GitLab reply client without its library (simulated by building the bundle with `new OptionalLibraries([Gitlab\Client::class])`), with the adapter `gitlab` disabled, enabled, and with the host's own reply transport; for the process start, a host with FlowableBundle registered (the Flowable engine port), the in-memory engine `./tests/Support/FakeProcessEngine.php` as the host's engine, the bundle's default transport, and a catch-up window other than the default; for the answer worker, the complete worker with the host's own agent `./tests/Support/FakeAnswerAgent.php`, the GitLab reply port and a recording GitLab transport, and the same without the adapter `gitlab` and without the GitLab library (no reply port, so no handler). No variant installs `dmstr/neuron-ai-bundle`; the unit test of the registration stands in for its bundle class with `./tests/Support/NeuronAiBundleStandIn.php`, so the Neuron agent itself is not run in this repository. The test kernel's transport `webhook` is in memory; `./tests/Support/TransportDrain.php` runs its messages through a real Messenger worker with the retry and failure listeners, and `./tests/Support/RecordingMessageBus.php` records the dispatches of the intake without kernel. Tests in the group `database` need PostgreSQL or MySQL 8 from `DATABASE_URL` (PostgreSQL by default in `phpunit.dist.xml`; the database name must end with `_test`, because one test drops every table); `./tests/Kernel/TestDatabase.php` creates the schema once per process by running all registered migrations, the bundle's own ones included, and one test runs them on an empty database to prove their order. The same tests run on both platforms; the few statements that cannot be portable branch on the DBAL platform.
+- `integration` (`./tests/Integration`): boots the test kernel `./tests/Kernel/TestKernel.php`, a minimal host application with the dependency bundles, header-based test authentication (`X-Test-User`, `X-Test-Roles`) with neutral test roles (`./tests/Kernel/TestRoles.php`, `ROLE_WEBHOOK_ADMIN` with every permission of the bundle and `ROLE_WEBHOOK_EVENT_READER` with `webhook:event:read` only) and a test permission voter that maps the bundle's permissions to them, a frozen `clock` (`MockClock`) for the Standard Webhooks replay window, test adapters with an event context, and the log channels `webhook` and `request` in a test log file. Kernel variants cover a host without the `clock` service, without a lock factory, MonologBundle and `http_client`, and the GitLab reply client without its library (simulated by building the bundle with `new OptionalLibraries([Gitlab\Client::class])`), with the adapter `gitlab` disabled, enabled, and with the host's own reply transport; for the process start, a host with FlowableBundle registered (the Flowable engine port), the in-memory engine `./tests/Support/FakeProcessEngine.php` as the host's engine, the bundle's default transport, and a catch-up window other than the default; for the answer worker, the complete worker with the host's own agent `./tests/Support/FakeAnswerAgent.php`, the GitLab reply port and a recording GitLab transport, and the same without the adapter `gitlab` and without the GitLab library (no reply port, so no handler). No variant installs `dmstr/neuron-ai-bundle`; the unit test of the registration stands in for its bundle class with `./tests/Support/NeuronAiBundleStandIn.php`, so the Neuron agent itself is not run in this repository. The test kernel's transport `webhook` is in memory; `./tests/Support/TransportDrain.php` runs its messages through a real Messenger worker with the retry and failure listeners, and `./tests/Support/RecordingMessageBus.php` records the dispatches of the intake without kernel. Tests in the group `database` need PostgreSQL or MySQL 8 from `DATABASE_URL` (PostgreSQL by default in `phpunit.dist.xml`; the database name must end with `_test`, because one test drops every table); `./tests/Kernel/TestDatabase.php` creates the schema once per process by running all registered migrations, the bundle's own ones included, and one test runs them on an empty database to prove their order. The retention runs against the database in `./tests/Integration/Retention/WebhookEventPrunerDatabaseTest.php`, and `./tests/Integration/Answer/AnswerWorkerDatabaseTest.php` records that the jobs of a deleted event complete without a post or a retry. The same tests run on both platforms; the few statements that cannot be portable branch on the DBAL platform.
 
 The intake is covered by a data-driven matrix: each row (`./tests/Support/IntakeCase.php`) is an endpoint configuration, one request and the expected status, reason, route and hand-over in each mode (`./tests/Support/IntakeExpectation.php`). `./tests/Support/IntakeHarness.php` runs a row without kernel and database (the real intake over an in-memory store), the group `database` runs the same rows against the database. The source-neutral rows (`./tests/Support/IntakeMatrix.php`) use the test adapters `./tests/Kernel/ContextTestAdapter.php` (context from the JSON body), `./tests/Kernel/ActorlessTestAdapter.php` (a source without actor and facts) and `./tests/Kernel/FilterAttributesTestAdapter.php` (one declared attribute of each kind). A source adapter with fixtures adds its rows in its own data provider with the same row shape. Its fixtures are YAML files under `./tests/Fixtures/<source>/`, one delivery per file with `origin`, `headers` and `body`, loaded through `./tests/Support/FixtureSet.php`; `origin` is `captured` (a recorded delivery with neutral values), `documented (<source of the shape>)` (built from the source's documentation, every value invented, for a source without recorded deliveries) or `derived from <fixture> (<what changed>)` (single values of another fixture of the same source changed). `./tests/Support/FixtureMatrix.php` turns fixtures into rows with the source's default endpoint and, for a path secret source, the secret path segment of every request; the traits `./tests/Support/FixtureSequenceTests.php` and `./tests/Support/IntakeHarnessSequences.php` run a source's sequences (several deliveries to one endpoint, then the event rows in order) without database, and `./tests/Integration/Intake/IntakeMatrixDatabaseTestCase.php` runs them against the database. Two sources have fixtures: GitLab (`./tests/Support/GitlabFixtures.php`, `./tests/Support/GitlabMatrix.php`), whose fixtures are captured GitLab 15.11 deliveries with neutral values or derived from them, and Basecamp 4 (`./tests/Support/Basecamp4Fixtures.php`, `./tests/Support/Basecamp4Matrix.php`), whose fixtures are all documented or derived, none captured. `./tests/Unit/Fixtures/FixtureAnonymisationTest.php` guards the anonymisation with one definition per source: structural rules on every fixture (only the source's `example.com` hosts, no redaction placeholders, no avatar service, ASCII only, a valid `origin`, the source's headers with fixture values only), and, when the source's environment variable points to a local directory of raw captures (never committed; `WEBHOOK_RAW_CAPTURES_DIR` for GitLab, `WEBHOOK_RAW_CAPTURES_DIR_BASECAMP4` for Basecamp 4), a check that no value of those captures occurs in any fixture of any source; without the variable that check is skipped. `./tests/Unit/Intake/Basecamp4LogTest.php` runs Basecamp 4 deliveries through the intake with a logger without the redaction processor and fails if a raw log record carries the secret path segment, the request path or any text of the payload; a deliberately leaking test adapter proves that the check detects a leak.
 
@@ -1471,3 +1683,4 @@ MIT, see [LICENSE](LICENSE).
 <!-- - revised 2026-12-04 (GitLab reply client: section, optional packages, registration, transport, connection contract, errors; not built yet, tests) -->
 <!-- - revised 2026-12-06 (0.4.0: process start of routed events, transport and FlowableBundle wiring, process variables, reason categories, engine port, answer process, catch-up, process commands, event references, upgrade from 0.3.x, CI matrix over the flowable-bundle bounds) -->
 <!-- - revised 2026-12-07 (answer worker, 0.5.0) -->
+<!-- - revised 2026-12-08 (0.6.0: retention and prune, payload operation, five permissions, quick start for a standalone application, upgrade from 0.5.x) -->

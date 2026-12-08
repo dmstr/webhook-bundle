@@ -4,6 +4,36 @@
 
 All notable changes to this bundle. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/) and come from the Git tags.
 
+## [0.6.0] - Unreleased
+
+Events can be deleted after a retention, and the raw payload of one event can be read: a prune deletes every event received before now minus the retention (`dmstr_webhook.retention.days`, default 90), whatever its status and endpoint, in small batches, through an admin operation, a console command or a Messenger message that the application schedules; a new operation and its console twin deliver the payload of one event, behind a permission of its own. The bundle deletes nothing by itself. Action is needed on upgrade: the two new permissions must be mapped. No migration, no new Composer dependency, no public API breaks.
+
+Upgrade notes:
+
+- No migration: the schema is unchanged.
+- Map the new permissions `webhook:event:read_payload` and `webhook:event:prune` in the same change as the upgrade. A host application whose permission map must name every permission announced at the tag `za7_core.permission` does not build its container until both are mapped. `webhook:event:read` grants neither, so readers of the event list do not see payloads or delete events.
+- Optional: set `dmstr_webhook.retention.days` (1 to 36500, default 90).
+- Nothing is deleted until the application runs a prune. Route `Dmstr\Webhook\Retention\PruneWebhookEvents` to a transport of the application and schedule it (e.g. a daily `RecurringMessage` of Symfony Scheduler; a recurring message is handled in the scheduler's worker, where the Messenger routing does not apply, so wrap it in `RedispatchMessage` to move the run to another transport), or run `webhook:event:prune` from a cron.
+- Before the first prune of a large table: dry run first, then staggered runs with a decreasing retention (e.g. 365, 180, 90 days), watching the binary log and the disk, on a worker rather than in an HTTP request. On MySQL a row-based binlog records every deleted row with its payload (up to 1 MiB).
+- After its event is deleted, a re-delivery of the same delivery is a new event: in the mode `handler` it is handed to the delivery handlers again, in the mode `process` it is routed and queued for a process start again. A prune also deletes `started` events whose process instance still waits at the answer task; the answer worker then completes those jobs without a post or a retry. Keep the retention above both windows.
+
+### Added
+
+- `Retention\WebhookEventPruner` (`prune(?int $days = null, bool $dryRun = false): WebhookEventPruneResult`, `cutoff()`, `defaultDays()`; `DEFAULT_DAYS` 90, `MAX_DAYS` 36500, `BATCH_SIZE` 100): deletes every event with `received_at` strictly before the cutoff, now (the optional `clock` service) minus the retention, in batches of 100 ids, each `DELETE` its own autocommit statement; the dry run counts with the same cutoff and deletes nothing. DBAL query builder, ids bound as `uuid`, portable between PostgreSQL and MySQL 8. One `info` line per run on the channel `webhook` with counts only.
+- `Retention\WebhookEventPruneResult` (`days`, `before`, `deleted`, `dryRun`).
+- The message `Retention\PruneWebhookEvents` (`?int $days = null`) with its handler `Retention\PruneWebhookEventsHandler`; the bundle neither routes nor schedules it.
+- The operation `POST /api/admin/webhook_events/prune` (`webhook_event_prune`, permission `webhook:event:prune`, status 200), input `Dto\WebhookEventPruneInput` (`days` 1 to 36500, `dryRun`; unknown keys and wrong types 400, `days` out of range 422), output `WebhookEventPruneResult`, run synchronously in the request (`State\WebhookEventPruneProcessor`).
+- The operation `GET /api/admin/webhook_events/{id}/payload` (`webhook_event_payload`, permission `webhook:event:read_payload`, its own security checked before the read), output `Dto\WebhookEventPayload` (`id`, `payload` as the raw string, up to 1 MiB, not necessarily JSON) through `State\WebhookEventPayloadProvider`; an unknown or invalid id is 404 without payload text. List and detail of `webhook_events` and the OpenAPI schema of `WebhookEvent` stay without the payload.
+- The console commands `webhook:event:payload <id>` (the raw payload alone on stdout; an unknown or invalid id on stderr, exit code 1) and `webhook:event:prune [--days=N] [--dry-run] [--async]` (`--async` dispatches `PruneWebhookEvents`; `--async --dry-run` is rejected).
+- The permissions `WebhookPermissions::EVENT_READ_PAYLOAD` (`webhook:event:read_payload`) and `WebhookPermissions::EVENT_PRUNE` (`webhook:event:prune`), announced at the tag `za7_core.permission`; `WebhookPermissions::ALL` has five entries.
+- The configuration key `dmstr_webhook.retention.days` (1 to 36500, default 90) and the container parameter of the same name.
+- Tests: the pruner against the database on both platforms and without database, the operations' permission gates and input validation, the console twins, and a database test that the answer jobs of a deleted event complete without a post or a retry. The test roles gain `ROLE_WEBHOOK_EVENT_READER` (`webhook:event:read` only).
+- README sections on the retention (operation, command, message, scheduling, consequences, first run on a large table) and on the payload of one event, a quick start for a standalone application with its own permission voter, and the upgrade from 0.5.x.
+
+### Changed
+
+- `config/services.yaml` excludes `src/Dto/` and the value objects `Retention\PruneWebhookEvents` and `Retention\WebhookEventPruneResult` from resource discovery.
+
 ## [0.5.0] - 2026-12-07
 
 Started events can be answered: the optional answer worker serves the two external worker tasks of the shipped answer process, runs the route's agent on the note that triggered the event, posts the sanitized answer to GitLab and ends the event `completed` with the reference of the posted note, or posts a short error answer and ends it `failed` with a reason category. It is registered only where an agent and a reply port exist; without them nothing changes. Action is needed on upgrade: a migration, and, to answer, an agent, the tool map, the worker process and a check of the instances that already wait at the answer task. No public API breaks; an application that serves the answer topics with a handler of its own has to remove it before the bundle's handlers are registered (see Upgrade notes).
@@ -256,3 +286,4 @@ Initial public release.
 <!-- - revised 2026-12-06 (0.4.0: release date) -->
 <!-- - revised 2026-12-07 (answer worker, 0.5.0) -->
 <!-- - revised 2026-12-07 (0.5.0: release date) -->
+<!-- - revised 2026-12-08 (0.6.0, unreleased: retention and prune, payload operation, two permissions) -->
