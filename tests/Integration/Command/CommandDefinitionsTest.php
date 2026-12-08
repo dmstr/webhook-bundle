@@ -27,6 +27,8 @@ final class CommandDefinitionsTest extends KernelTestCase
         'webhook:endpoint:show',
         'webhook:endpoint:update',
         'webhook:event:list',
+        'webhook:event:payload',
+        'webhook:event:prune',
         'webhook:event:show',
         'webhook:process:catch-up',
         'webhook:process:deploy',
@@ -88,6 +90,22 @@ final class CommandDefinitionsTest extends KernelTestCase
         self::assertNull($definition->getOption('dry-run')->getShortcut());
     }
 
+    public function testTheOptionsOfThePruneCommand(): void
+    {
+        $command = new Application(self::bootKernel())->find('webhook:event:prune');
+        $command->mergeApplicationDefinition();
+        $definition = $command->getDefinition();
+
+        self::assertTrue($definition->getOption('days')->isValueRequired());
+        self::assertNull($definition->getOption('days')->getDefault());
+        foreach (['days', 'dry-run', 'async'] as $option) {
+            self::assertNull($definition->getOption($option)->getShortcut(), $option);
+        }
+        self::assertFalse($definition->getOption('dry-run')->acceptValue());
+        self::assertFalse($definition->getOption('async')->acceptValue());
+        self::assertSame(['id'], array_keys(new Application(self::bootKernel())->find('webhook:event:payload')->getDefinition()->getArguments()));
+    }
+
     public function testEndpointOptionOfTheRouteAndDeployCommandsIsLongOnly(): void
     {
         $application = new Application(self::bootKernel());
@@ -104,3 +122,4 @@ final class CommandDefinitionsTest extends KernelTestCase
 // - revised 2026-12-03 (webhook:route:* console twins)
 // - revised 2026-12-05 (webhook:process:deploy)
 // - revised 2026-12-06 (webhook:process:catch-up)
+// - revised 2026-12-08 (webhook:event:payload and webhook:event:prune)

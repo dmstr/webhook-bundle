@@ -12,9 +12,15 @@ use ApiPlatform\Metadata\ApiProperty;
 use ApiPlatform\Metadata\ApiResource;
 use ApiPlatform\Metadata\Get;
 use ApiPlatform\Metadata\GetCollection;
+use ApiPlatform\Metadata\Post;
 use ApiPlatform\OpenApi\Model\Operation as OpenApiOperation;
+use Dmstr\Webhook\Dto\WebhookEventPayload;
+use Dmstr\Webhook\Dto\WebhookEventPruneInput;
 use Dmstr\Webhook\OpenApi\OpenApiTag;
+use Dmstr\Webhook\Retention\WebhookEventPruneResult;
 use Dmstr\Webhook\Security\WebhookPermissions;
+use Dmstr\Webhook\State\WebhookEventPayloadProvider;
+use Dmstr\Webhook\State\WebhookEventPruneProcessor;
 use Doctrine\DBAL\Types\Types;
 use Doctrine\ORM\Mapping as ORM;
 use Symfony\Component\Serializer\Attribute\Groups;
@@ -39,7 +45,18 @@ use Symfony\Component\Uid\Uuid;
  *
  * The raw payload is in no serialization group: neither the list nor the
  * item response contains it. Events are not audited, they are the trail
- * themselves. Read-only; all operations require `webhook:event:read`.
+ * themselves. Read-only; list and item require `webhook:event:read`.
+ *
+ * Two operations with their own security, normalization context and
+ * input/output objects (operation security replaces the resource's):
+ *  - `GET /webhook_events/{id}/payload` (`webhook_event_payload`,
+ *    permission `webhook:event:read_payload`): the raw payload of one event
+ *    as {@see WebhookEventPayload}, through {@see WebhookEventPayloadProvider};
+ *  - `POST /webhook_events/prune` (`webhook_event_prune`, permission
+ *    `webhook:event:prune`): deletes the events beyond the retention
+ *    ({@see \Dmstr\Webhook\Retention\WebhookEventPruner}), input
+ *    {@see WebhookEventPruneInput} (unknown keys rejected), output
+ *    {@see WebhookEventPruneResult}, status 200.
  */
 #[ORM\Entity]
 #[ORM\Table(name: self::TABLE)]
@@ -50,6 +67,36 @@ use Symfony\Component\Uid\Uuid;
     operations: [
         new GetCollection(),
         new Get(),
+        // After the plain Get, which stays the item operation of the IRI.
+        new Get(
+            uriTemplate: '/webhook_events/{id}/payload',
+            openapi: new OpenApiOperation(
+                tags: [OpenApiTag::WEBHOOKS],
+                summary: 'The raw payload of one webhook event.',
+                description: 'The request body of the delivery as received, as a string (up to 1 MiB, not necessarily JSON). Needs the permission `webhook:event:read_payload`; the list and the detail of the events never contain it.',
+            ),
+            normalizationContext: ['groups' => [WebhookEventPayload::GROUP]],
+            security: "is_granted('".WebhookPermissions::EVENT_READ_PAYLOAD."')",
+            output: WebhookEventPayload::class,
+            name: 'webhook_event_payload',
+            provider: WebhookEventPayloadProvider::class,
+        ),
+        new Post(
+            uriTemplate: '/webhook_events/prune',
+            status: 200,
+            openapi: new OpenApiOperation(
+                tags: [OpenApiTag::WEBHOOKS],
+                summary: 'Deletes the webhook events beyond the retention.',
+                description: 'Deletes every event received before now minus `days` days (default: the configured retention), whatever its status and endpoint, in batches; an event received exactly at the cutoff stays. With `dryRun` nothing is deleted and `deleted` is the number a run would delete. Needs the permission `webhook:event:prune`.',
+            ),
+            normalizationContext: ['groups' => [WebhookEventPruneResult::GROUP]],
+            denormalizationContext: ['allow_extra_attributes' => false],
+            security: "is_granted('".WebhookPermissions::EVENT_PRUNE."')",
+            input: WebhookEventPruneInput::class,
+            output: WebhookEventPruneResult::class,
+            name: 'webhook_event_prune',
+            processor: WebhookEventPruneProcessor::class,
+        ),
     ],
     routePrefix: '/admin',
     description: <<<'MD'
@@ -434,7 +481,12 @@ class WebhookEvent
         return $this;
     }
 
-    /** The raw body; for the detail view of a later stage and for the processing, never for lists. */
+    /**
+     * The raw body; for the processing and for the payload operation
+     * (`GET /api/admin/webhook_events/{id}/payload`, permission
+     * `webhook:event:read_payload`, console twin `webhook:event:payload`),
+     * never for the list or the detail.
+     */
     public function getPayload(): string
     {
         return $this->payload;
@@ -449,3 +501,4 @@ class WebhookEvent
 // - revised 2026-12-03 (status handled, route holds the id of the matching route)
 // - revised 2026-12-05 (target reference of the event context and start claim timestamp)
 // - revised 2026-12-07 (answer claim timestamp and answer attempt counter)
+// - revised 2026-12-08 (payload and prune operations)
