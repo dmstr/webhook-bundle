@@ -11,6 +11,9 @@ use Dmstr\Webhook\Answer\ErrorAnswerHandler;
 use Dmstr\Webhook\Process\Start\ProcessStartCatchUp;
 use Dmstr\Webhook\Process\Start\ProcessStartCatchUpResult;
 use Dmstr\Webhook\Process\Start\ProcessStarter;
+use Dmstr\Webhook\Retention\PruneWebhookEvents;
+use Dmstr\Webhook\Retention\WebhookEventPruneResult;
+use Dmstr\Webhook\Retention\WebhookEventPruner;
 use Dmstr\Webhook\WebhookBundle;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
@@ -28,7 +31,9 @@ use Symfony\Component\DependencyInjection\Reference;
  * the minimum age and the lease of a start claim. The settings of the answer
  * worker (`answer`) default to the handlers' defaults with an empty tool map,
  * arrive at the handlers' arguments with tool names kept verbatim, and
- * reject an invalid lease, attempt limit, retry delay or tool map. Loads the
+ * reject an invalid lease, attempt limit, retry delay or tool map. The
+ * retention of events (`retention.days`) defaults to 90 days, arrives at
+ * the pruner and is rejected outside 1 to 36500. Loads the
  * extension into a bare ContainerBuilder; no kernel, no database.
  */
 final class WebhookBundleConfigurationTest extends TestCase
@@ -45,6 +50,51 @@ final class WebhookBundleConfigurationTest extends TestCase
         self::assertSame(86400, $container->getParameter('dmstr_webhook.catch_up.max_age'));
         self::assertSame(300, ProcessStartCatchUp::DEFAULT_MIN_AGE);
         self::assertSame(86400, ProcessStartCatchUp::DEFAULT_MAX_AGE);
+        self::assertSame(90, $container->getParameter('dmstr_webhook.retention.days'));
+    }
+
+    public function testTheRetentionArrivesAtThePruner(): void
+    {
+        $container = self::load(['retention' => ['days' => 30]]);
+
+        self::assertSame(30, $container->getParameter('dmstr_webhook.retention.days'));
+        $definition = $container->getDefinition(WebhookEventPruner::class);
+        self::assertSame('%dmstr_webhook.retention.days%', $definition->getArgument('$defaultDays'));
+        $clock = $definition->getArgument('$clock');
+        self::assertInstanceOf(Reference::class, $clock);
+        self::assertSame('clock', (string) $clock);
+        self::assertSame(ContainerInterface::IGNORE_ON_INVALID_REFERENCE, $clock->getInvalidBehavior());
+        self::assertTrue($definition->isAutowired());
+        self::assertFalse($definition->hasTag('container.excluded'));
+
+        // The message and the result are value objects: no definition, or
+        // only the abstract `container.excluded` marker.
+        foreach ([PruneWebhookEvents::class, WebhookEventPruneResult::class] as $class) {
+            $valueObject = $container->hasDefinition($class) ? $container->getDefinition($class) : null;
+            self::assertTrue(null === $valueObject || ($valueObject->isAbstract() && $valueObject->hasTag('container.excluded')), $class);
+        }
+    }
+
+    public function testTheRetentionAcceptsItsBounds(): void
+    {
+        self::assertSame(1, self::load(['retention' => ['days' => 1]])->getParameter('dmstr_webhook.retention.days'));
+        self::assertSame(WebhookEventPruner::MAX_DAYS, self::load(['retention' => ['days' => WebhookEventPruner::MAX_DAYS]])->getParameter('dmstr_webhook.retention.days'));
+    }
+
+    /** @return iterable<string, array{mixed}> */
+    public static function invalidRetentions(): iterable
+    {
+        yield 'zero' => [0];
+        yield 'negative' => [-1];
+        yield 'beyond the maximum' => [WebhookEventPruner::MAX_DAYS + 1];
+        yield 'not an integer' => ['90 days'];
+    }
+
+    #[DataProvider('invalidRetentions')]
+    public function testAnInvalidRetentionIsRejected(mixed $days): void
+    {
+        $this->expectException(InvalidConfigurationException::class);
+        self::load(['retention' => ['days' => $days]]);
     }
 
     public function testTheCatchUpServiceGetsTheWindowFromTheConfiguration(): void
@@ -208,3 +258,4 @@ final class WebhookBundleConfigurationTest extends TestCase
 
 // - revised 2026-12-06 (window of the process start catch-up)
 // - revised 2026-12-07 (settings of the answer worker)
+// - revised 2026-12-08 (retention of events)

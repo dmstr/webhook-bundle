@@ -7,18 +7,28 @@ declare(strict_types=1);
 namespace Dmstr\Webhook\Tests\Integration\Api;
 
 use ApiPlatform\Symfony\Bundle\Test\ApiTestCase;
+use Dmstr\Webhook\Entity\WebhookEvent;
 use Dmstr\Webhook\Tests\Kernel\TestDatabase;
+use Dmstr\Webhook\Tests\Kernel\TestKernel;
+use Dmstr\Webhook\Tests\Kernel\TestRoles;
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\Exception\UniqueConstraintViolationException;
+use Doctrine\DBAL\Types\Types;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Group;
+use Symfony\Component\Uid\Uuid;
 use Symfony\Contracts\HttpClient\ResponseInterface;
 
 /**
  * The event table and its read-only admin API against the database (group `database`):
  * rows inserted through DBAL as the intake will insert them, the unique
  * index on (endpoint, dedupe key), the list and item responses without the
- * payload, the CloudEvents-aligned fields, and the permission gate.
+ * payload, the CloudEvents-aligned fields, and the permission gate. The
+ * payload operation delivers the raw payload with
+ * `webhook:event:read_payload` only, 404 for an unknown event; the prune
+ * operation deletes the events beyond the retention, or counts them in a
+ * dry run. The gates and the input validation of both operations without
+ * rows are in {@see WebhookEventOperationsGateTest}.
  *
  * The endpoint carries the slug prefix {@see PREFIX}; its events go with it
  * (ON DELETE CASCADE).
@@ -171,6 +181,141 @@ final class WebhookEventApiTest extends ApiTestCase
         self::assertSame($expected, self::request('GET', self::EVENTS.'/'.$eventId, null, $headers)->getStatusCode());
     }
 
+    public function testThePayloadOperationDeliversTheRawPayload(): void
+    {
+        $endpointId = self::endpoint('payload');
+        $raw = "not json: <b>&amp;</b>\nsecond line";
+        $eventId = TestDatabase::insertEvent(self::dbal(), $endpointId, 'delivery-raw', $raw);
+        $jsonId = self::insertEvent($endpointId, 'delivery-json');
+
+        $response = self::request('GET', self::EVENTS.'/'.$eventId.'/payload');
+
+        self::assertSame(200, $response->getStatusCode(), $response->getContent(false));
+        $body = $response->toArray();
+        self::assertSame($eventId, $body['id']);
+        self::assertSame($raw, $body['payload']);
+        // Only the id and the payload, no field of the event.
+        self::assertSame([], array_diff(array_keys($body), ['@context', '@id', '@type', 'id', 'payload', 'hydra:operation']));
+
+        // A JSON payload is a string as well, not decoded.
+        $json = self::request('GET', self::EVENTS.'/'.$jsonId.'/payload', null, ['X-Test-Roles' => TestRoles::WEBHOOK_ADMIN])->toArray();
+        self::assertSame(self::PAYLOAD, $json['payload']);
+
+        // The list and the detail still never contain it.
+        self::assertStringNotContainsString('payload-must-not-be-listed', self::request('GET', self::EVENTS.'?endpoint=/api/admin/webhook_endpoints/'.$endpointId)->getContent());
+        self::assertStringNotContainsString('second line', self::request('GET', self::EVENTS.'/'.$eventId)->getContent());
+    }
+
+    /**
+     * @return iterable<string, array{array<string, string>, int}>
+     */
+    public static function payloadGate(): iterable
+    {
+        yield 'anonymous' => [['X-Test-Auth' => 'anonymous'], 401];
+        yield 'user' => [['X-Test-Roles' => TestRoles::USER], 403];
+        yield 'event reader (webhook:event:read only)' => [['X-Test-Roles' => TestRoles::EVENT_READER], 403];
+        yield 'webhook admin' => [['X-Test-Roles' => TestRoles::WEBHOOK_ADMIN], 200];
+        yield 'admin' => [[], 200];
+    }
+
+    /**
+     * @param array<string, string> $headers
+     */
+    #[DataProvider('payloadGate')]
+    public function testThePayloadNeedsItsOwnPermission(array $headers, int $expected): void
+    {
+        $eventId = self::insertEvent(self::endpoint('payload-gate'), 'delivery-1');
+
+        $response = self::request('GET', self::EVENTS.'/'.$eventId.'/payload', null, $headers);
+
+        self::assertSame($expected, $response->getStatusCode(), $response->getContent(false));
+        if (200 !== $expected) {
+            self::assertStringNotContainsString('payload-must-not-be-listed', $response->getContent(false));
+        }
+        // The event reader still lists and reads the event, without payload.
+        if (TestRoles::EVENT_READER === ($headers['X-Test-Roles'] ?? null)) {
+            $item = self::request('GET', self::EVENTS.'/'.$eventId, null, $headers);
+            self::assertSame(200, $item->getStatusCode());
+            self::assertStringNotContainsString('payload-must-not-be-listed', $item->getContent());
+        }
+    }
+
+    public function testThePayloadOfAnUnknownEventIs404WithoutPayloadText(): void
+    {
+        self::insertEvent(self::endpoint('payload-unknown'), 'delivery-1');
+
+        foreach ([Uuid::v7()->toRfc4122(), 'not-a-uuid'] as $id) {
+            $response = self::request('GET', self::EVENTS.'/'.$id.'/payload');
+
+            self::assertSame(404, $response->getStatusCode(), $id);
+            self::assertStringNotContainsString('payload-must-not-be-listed', $response->getContent(false));
+        }
+    }
+
+    public function testThePruneOperationDryRunsAndDeletesBeyondTheRetention(): void
+    {
+        $endpointId = self::endpoint('prune');
+        // Far before every other test's events (received at the real time)
+        // and before the cutoff of 3650 days before the kernel's frozen clock.
+        $old = [self::insertEvent($endpointId, 'old-1'), self::insertEvent($endpointId, 'old-2')];
+        self::setEventStatus($old[1], WebhookEvent::STATUS_FAILED);
+        foreach ($old as $index => $id) {
+            self::setReceivedAt($id, new \DateTimeImmutable('2010-01-01 00:00:00 UTC')->modify('+'.$index.' days'));
+        }
+        $young = self::insertEvent($endpointId, 'young');
+        $cutoff = new \DateTimeImmutable(TestKernel::FROZEN_NOW)->modify('-3650 days');
+
+        $dryRun = self::request('POST', self::EVENTS.'/prune', ['days' => 3650, 'dryRun' => true]);
+
+        self::assertSame(200, $dryRun->getStatusCode(), $dryRun->getContent(false));
+        $result = $dryRun->toArray();
+        self::assertSame(3650, $result['days']);
+        self::assertSame($cutoff->getTimestamp(), new \DateTimeImmutable($result['before'])->getTimestamp());
+        self::assertSame(2, $result['deleted']);
+        self::assertTrue($result['dryRun']);
+        self::assertSame(3, TestDatabase::eventCount(self::dbal(), $endpointId), 'the dry run deleted nothing');
+
+        $run = self::request('POST', self::EVENTS.'/prune', ['days' => 3650]);
+
+        self::assertSame(200, $run->getStatusCode(), $run->getContent(false));
+        self::assertSame(2, $run->toArray()['deleted']);
+        self::assertFalse($run->toArray()['dryRun']);
+        self::assertSame(1, TestDatabase::eventCount(self::dbal(), $endpointId));
+        self::assertSame(1, (int) self::dbal()->fetchOne('SELECT count(*) FROM webhook_event WHERE id = ?', [Uuid::fromString($young)], ['uuid']));
+        self::assertStringNotContainsString('payload-must-not-be-listed', $run->getContent());
+
+        // A second run has nothing left beyond the retention.
+        self::assertSame(0, self::request('POST', self::EVENTS.'/prune', ['days' => 3650])->toArray()['deleted']);
+    }
+
+    /**
+     * @return iterable<string, array{array<string, string>, int}>
+     */
+    public static function pruneGate(): iterable
+    {
+        yield 'anonymous' => [['X-Test-Auth' => 'anonymous'], 401];
+        yield 'event reader' => [['X-Test-Roles' => TestRoles::EVENT_READER], 403];
+        yield 'developer' => [['X-Test-Roles' => TestRoles::DEVELOPER], 403];
+    }
+
+    /**
+     * @param array<string, string> $headers
+     */
+    #[DataProvider('pruneGate')]
+    public function testThePruneNeedsItsPermissionAndValidInput(array $headers, int $expected): void
+    {
+        $endpointId = self::endpoint('prune-gate');
+        $old = self::insertEvent($endpointId, 'old');
+        self::setReceivedAt($old, new \DateTimeImmutable('2010-01-01 00:00:00 UTC'));
+
+        self::assertSame($expected, self::request('POST', self::EVENTS.'/prune', ['days' => 3650], $headers)->getStatusCode());
+        foreach ([['days' => 0], ['days' => -3650], ['days' => 3650, 'before' => '2020-01-01']] as $input) {
+            self::assertContains(self::request('POST', self::EVENTS.'/prune', $input)->getStatusCode(), [400, 422], json_encode($input, \JSON_THROW_ON_ERROR));
+        }
+
+        self::assertSame(1, TestDatabase::eventCount(self::dbal(), $endpointId), 'nothing was deleted');
+    }
+
     /** An endpoint created through the API; its id. */
     private static function endpoint(string $slug): string
     {
@@ -189,6 +334,22 @@ final class WebhookEventApiTest extends ApiTestCase
     private static function insertEvent(string $endpointId, string $dedupeKey): string
     {
         return TestDatabase::insertEvent(self::dbal(), $endpointId, $dedupeKey, self::PAYLOAD);
+    }
+
+    private static function setEventStatus(string $eventId, string $status): void
+    {
+        self::dbal()->update(WebhookEvent::TABLE, ['status' => $status], ['id' => Uuid::fromString($eventId)], ['id' => 'uuid']);
+    }
+
+    /** Sets `received_at`, in PHP's default time zone as the intake writes it. */
+    private static function setReceivedAt(string $eventId, \DateTimeImmutable $receivedAt): void
+    {
+        self::dbal()->update(
+            WebhookEvent::TABLE,
+            ['received_at' => $receivedAt->setTimezone(new \DateTimeZone(date_default_timezone_get()))],
+            ['id' => Uuid::fromString($eventId)],
+            ['id' => 'uuid', 'received_at' => Types::DATETIMETZ_IMMUTABLE],
+        );
     }
 
     /**
@@ -230,3 +391,4 @@ final class WebhookEventApiTest extends ApiTestCase
 }
 
 // - revised 2026-12-03 (endpoints in mode handler)
+// - revised 2026-12-08 (payload and prune operations)
