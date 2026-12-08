@@ -39,7 +39,7 @@
         <env name="DATABASE_URL" value="postgresql://app:app@127.0.0.1:5432/webhook_test?serverVersion=16&amp;charset=utf8"/>
     </php>
     <!-- Notices and warnings count only when PHP raises them in src/ -->
-    <source restrictNotices="true" restrictWarnings="true">
+    <source restrictNotices="true" restrictWarnings="true" ignoreIndirectDeprecations="true">
         <include>
             <directory>src</directory>
         </include>
