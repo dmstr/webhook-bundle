@@ -18,10 +18,10 @@ jobs:
         php: ["8.5"]
         database: [postgresql, mysql]
         # Both bounds of the constraint of dmstr/flowable-bundle in
-        # composer.json (>=0.12.1 <0.15), as exact versions: the step "Pin"
-        # installs this version and the step after it fails the job when
-        # another one is installed.
-        flowable_bundle: ["0.12.1", "0.14.0"]
+        # composer.json (^0.18.0 || ^0.19.0), as exact versions: the step
+        # "Pin" installs this version and the step after it fails the job
+        # when another one is installed.
+        flowable_bundle: ["0.18.0", "0.19.0"]
         include:
           - database: postgresql
             database_url: "postgresql://app:app@127.0.0.1:5432/webhook_test?serverVersion=16&charset=utf8"
