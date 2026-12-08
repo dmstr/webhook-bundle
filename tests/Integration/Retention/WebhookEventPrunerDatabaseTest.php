@@ -145,8 +145,11 @@ final class WebhookEventPrunerDatabaseTest extends KernelTestCase
         $endpoint = $this->endpoint('batches');
         $old = [];
         for ($i = 0; $i < 10; ++$i) {
-            // Some share a second: the batches are cut by id within it.
-            $old[] = $this->event($endpoint, 'old-'.$i, self::at(self::CUTOFF, '-'.intdiv($i, 3).' days'));
+            // 1, 1, 1, 2, 2, 2, 3, 3, 3 and 4 days before the cutoff, all
+            // strictly before it (an event at the cutoff stays). Some share a
+            // second: oldest first, the batches 1+2, 1+2, 1+2 and 1 are cut by
+            // id within it.
+            $old[] = $this->event($endpoint, 'old-'.$i, self::at(self::CUTOFF, '-'.(intdiv($i, 3) + 1).' days'));
         }
         $young = [$this->event($endpoint, 'young-1', self::at(self::NOW)), $this->event($endpoint, 'young-2', self::at(self::CUTOFF))];
         $logger = new RecordingLogger();
@@ -301,3 +304,4 @@ final class WebhookEventPrunerDatabaseTest extends KernelTestCase
         static::ensureKernelShutdown();
     }
 }
+// - revised 2026-12-08 (old events of the batch test strictly before the cutoff)
