@@ -137,6 +137,7 @@ abstract class AbstractEndpointCommand extends Command
             ['flowableConnection', self::formatConnection($endpoint->getFlowableConnection())],
             ['replyConnection', self::formatConnection($endpoint->getReplyConnection())],
             ['classifierAgent', $endpoint->getClassifierAgent() ?? '-'],
+            ['classifierRateLimit', (string) $endpoint->getClassifierRateLimit()],
             ['bodyCap', self::formatLimit($endpoint->getBodyCap(), $endpoint->effectiveBodyCap($defaultBodyCap))],
             ['rateLimit', self::formatLimit($endpoint->getRateLimit(), $endpoint->effectiveRateLimit($defaultRateLimit))],
             ['createdAt', self::formatTime($endpoint->getCreatedAt())],
@@ -199,3 +200,4 @@ abstract class AbstractEndpointCommand extends Command
 }
 
 // - revised 2026-12-03 (mode in the detail rows)
+// - revised 2026-12-08 (classifierRateLimit in the detail rows)

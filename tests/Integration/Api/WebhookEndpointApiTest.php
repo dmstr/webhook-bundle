@@ -63,6 +63,7 @@ final class WebhookEndpointApiTest extends ApiTestCase
         self::assertSame(['192.0.2.0/24', '2001:db8::/32'], $data['ipAllowlist']);
         self::assertSame(['42'], $data['allowedActorIds']);
         self::assertSame(20, $data['actorRateLimit']);
+        self::assertSame(20, $data['classifierRateLimit']);
         // Null values may be skipped by the serializer.
         self::assertNull($data['bodyCap'] ?? null);
         self::assertNull($data['rateLimit'] ?? null);
@@ -83,12 +84,13 @@ final class WebhookEndpointApiTest extends ApiTestCase
         self::assertSame(WebhookEndpoint::MASK, $members[0]['secret']);
         self::assertSecretAbsent($list);
 
-        $patched = self::request('PATCH', self::ENDPOINTS.'/'.$id, ['active' => false, 'bodyCap' => 4096, 'rateLimit' => 5]);
+        $patched = self::request('PATCH', self::ENDPOINTS.'/'.$id, ['active' => false, 'bodyCap' => 4096, 'rateLimit' => 5, 'classifierRateLimit' => 7]);
         self::assertSame(200, $patched->getStatusCode(), $patched->getContent(false));
         self::assertSame('process', $patched->toArray()['mode']);
         self::assertSame(WebhookEndpoint::MASK, $patched->toArray()['secret']);
         self::assertFalse($patched->toArray()['active']);
         self::assertSame(4096, $patched->toArray()['bodyCap']);
+        self::assertSame(7, $patched->toArray()['classifierRateLimit']);
         self::assertSecretAbsent($patched);
 
         self::assertSame(204, self::request('DELETE', self::ENDPOINTS.'/'.$id)->getStatusCode());
@@ -410,3 +412,4 @@ final class WebhookEndpointApiTest extends ApiTestCase
 // - revised 2026-12-03 (endpoint mode: required on POST, PATCH, validation, audit)
 // - revised 2026-12-03 (POST with explicit null mode: 422)
 // - revised 2026-12-03 (a source that is never enabled for the disabled-adapter case, gitlab is a shipped adapter now)
+// - revised 2026-12-08 (classifier rate limit: default and update)

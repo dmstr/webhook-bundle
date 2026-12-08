@@ -16,6 +16,7 @@ use Dmstr\Webhook\Adapter\WebhookAdapterRegistry;
 use Dmstr\Webhook\Entity\WebhookEndpoint;
 use Dmstr\Webhook\Entity\WebhookEvent;
 use Dmstr\Webhook\Intake\ActorRateLimiter;
+use Dmstr\Webhook\Intake\ClassifierRateLimiter;
 use Dmstr\Webhook\Intake\DeliveryHandlerInterface;
 use Dmstr\Webhook\Intake\DeliveryHandOff;
 use Dmstr\Webhook\Intake\EndpointRateLimiter;
@@ -40,7 +41,6 @@ use PHPUnit\Framework\TestCase;
 use Symfony\Component\Clock\MockClock;
 use Symfony\Component\DependencyInjection\ServiceLocator;
 use Symfony\Component\HttpFoundation\Request;
-use Symfony\Component\RateLimiter\Storage\InMemoryStorage;
 use Symfony\Component\Uid\Uuid;
 
 /**
@@ -50,16 +50,26 @@ use Symfony\Component\Uid\Uuid;
  * actor rate limits (in-memory storage), filter, event store, router, the
  * hand-off with one {@see RecordingDeliveryHandler} (plus any given), the
  * status transition service, the message bus as a {@see RecordingMessageBus}
- * ({@see self::$bus}: the start messages of routed events, nothing handled),
- * and the log channel `webhook` as a Monolog {@see TestHandler} behind the
- * redaction processor.
+ * ({@see self::$bus}: the start messages of routed events and the classify
+ * messages of classifying events, nothing handled), and the log channel
+ * `webhook` as a Monolog {@see TestHandler} behind the redaction processor.
+ *
+ * The endpoint, actor and classifier limits share one
+ * {@see TravellingLimiterStorage} ({@see self::$limiterStorage}; their
+ * limiter ids keep the counters apart), so a test can let an hour pass.
+ * The intake runs without a classifier available unless the constructor
+ * says otherwise; {@see self::receive()}, {@see self::deliver()} and
+ * {@see self::check()} (from {@see IntakeCase::$classifierAvailable}) can
+ * choose per request, both intakes sharing every collaborator.
  *
  * {@see self::deliver()} does what the HTTP path does: the intake, then the
  * hand-off of {@see IntakeOutcome::$accepted} (the controller and
  * `kernel.terminate`). {@see self::check()} runs one {@see IntakeCase} in
  * one mode and asserts status, reason, route, writes, hand-over, the start
- * message (exactly one for a routed event, none otherwise) and the
- * duplicate of the same request.
+ * message (exactly one for a routed event, none otherwise), the classify
+ * message (exactly one for a classifying event, none otherwise), the stored
+ * filter attributes (none in mode `handler`) and the duplicate of the same
+ * request.
  *
  * The caller sets the trusted proxies of {@see Request} if it needs them.
  */
@@ -77,15 +87,22 @@ final class IntakeHarness
     public readonly EventStore $events;
     public readonly EventStatusTransition $transition;
     public readonly ActorRateLimiter $actorRateLimiter;
+    public readonly ClassifierRateLimiter $classifierRateLimiter;
+    public readonly TravellingLimiterStorage $limiterStorage;
     public readonly RecordingMessageBus $bus;
+    /** The intake with the classifier availability of the constructor. */
     public readonly WebhookIntake $intake;
     public readonly DeliveryHandOff $handOff;
 
+    /** @var array<int, WebhookIntake> the intake by classifier availability (1 with, 0 without) */
+    private readonly array $intakes;
+
     /**
      * @param list<DeliveryHandlerInterface>                    $handlers further handlers after the recording one
-     * @param array<string, \Closure(): WebhookAdapterInterface> $adapters further adapters by source
+     * @param array<string, \Closure(): WebhookAdapterInterface> $adapters            further adapters by source
+     * @param bool                                              $classifierAvailable whether {@see self::$intake} runs with a classifier available
      */
-    public function __construct(TestCase $test, array $handlers = [], array $adapters = [])
+    public function __construct(TestCase $test, array $handlers = [], array $adapters = [], bool $classifierAvailable = false)
     {
         RecordingDeliveryHandler::reset();
         $this->store = new InMemoryWebhookStore();
@@ -96,23 +113,36 @@ final class IntakeHarness
 
         $this->events = new EventStore($this->entityManager);
         $this->transition = new EventStatusTransition($this->events);
-        $this->actorRateLimiter = new ActorRateLimiter(new SlidingWindowLimiter(new InMemoryStorage()));
+        $this->limiterStorage = new TravellingLimiterStorage();
+        $window = new SlidingWindowLimiter($this->limiterStorage);
+        $this->actorRateLimiter = new ActorRateLimiter($window);
+        $this->classifierRateLimiter = new ClassifierRateLimiter($window);
         $this->bus = new RecordingMessageBus();
-        $this->intake = new WebhookIntake(
-            $this->entityManager,
-            new WebhookAdapterRegistry(new ServiceLocator($adapters + self::adapters($this->clock))),
-            $this->store->secrets,
-            new IpAllowlistMatcher(),
-            new EndpointRateLimiter(new SlidingWindowLimiter(new InMemoryStorage())),
-            $this->events,
-            new EventFilter(),
-            $this->actorRateLimiter,
-            new EventRouter($this->entityManager, new RouteMatcher()),
-            $this->bus,
-            $logger,
-            self::BODY_CAP,
-            self::RATE_LIMIT,
-        );
+        $registry = new WebhookAdapterRegistry(new ServiceLocator($adapters + self::adapters($this->clock)));
+        $endpointRateLimiter = new EndpointRateLimiter($window);
+        $router = new EventRouter($this->entityManager, new RouteMatcher());
+        $intakes = [];
+        foreach ([0, 1] as $available) {
+            $intakes[$available] = new WebhookIntake(
+                $this->entityManager,
+                $registry,
+                $this->store->secrets,
+                new IpAllowlistMatcher(),
+                $endpointRateLimiter,
+                $this->events,
+                new EventFilter(),
+                $this->actorRateLimiter,
+                $this->classifierRateLimiter,
+                $router,
+                $this->bus,
+                $logger,
+                self::BODY_CAP,
+                self::RATE_LIMIT,
+                1 === $available,
+            );
+        }
+        $this->intakes = $intakes;
+        $this->intake = $intakes[$classifierAvailable ? 1 : 0];
         $this->handOff = new DeliveryHandOff([new RecordingDeliveryHandler($this->transition), ...$handlers], $this->transition, $logger);
     }
 
@@ -169,18 +199,21 @@ final class IntakeHarness
     }
 
     /**
-     * The intake alone (no hand-off).
+     * The intake alone (no hand-off); $classifierAvailable chooses the
+     * intake, null the one of the constructor.
      *
      * @param array<string, string> $headers
      */
-    public function receive(string $slug, array $headers, string $body, ?string $pathSecret = null, string $ip = '127.0.0.1'): IntakeOutcome
+    public function receive(string $slug, array $headers, string $body, ?string $pathSecret = null, string $ip = '127.0.0.1', ?bool $classifierAvailable = null): IntakeOutcome
     {
         $request = Request::create('/webhook/'.$slug, 'POST', server: ['REMOTE_ADDR' => $ip], content: $body);
         foreach ($headers as $name => $value) {
             $request->headers->set($name, $value);
         }
 
-        return $this->intake->receive($request, $slug, $pathSecret);
+        $intake = null === $classifierAvailable ? $this->intake : $this->intakes[$classifierAvailable ? 1 : 0];
+
+        return $intake->receive($request, $slug, $pathSecret);
     }
 
     /**
@@ -189,9 +222,9 @@ final class IntakeHarness
      *
      * @param array<string, string> $headers
      */
-    public function deliver(string $slug, array $headers, string $body, ?string $pathSecret = null, string $ip = '127.0.0.1'): IntakeOutcome
+    public function deliver(string $slug, array $headers, string $body, ?string $pathSecret = null, string $ip = '127.0.0.1', ?bool $classifierAvailable = null): IntakeOutcome
     {
-        $outcome = $this->receive($slug, $headers, $body, $pathSecret, $ip);
+        $outcome = $this->receive($slug, $headers, $body, $pathSecret, $ip, $classifierAvailable);
         $this->handOff->handOff($outcome->accepted);
 
         return $outcome;
@@ -212,10 +245,11 @@ final class IntakeHarness
 
     /**
      * Runs a case in a mode on a fresh endpoint and asserts the HTTP status,
-     * the one event row (status, reason, route, raw payload) or none, the
-     * number of writes, the hand-over (exactly once, payload unchanged) or
-     * none; then sends the same request again and asserts that the
-     * duplicate writes nothing and hands nothing over.
+     * the one event row (status, reason, route, raw payload, stored filter
+     * attributes) or none, the number of writes, the hand-over (exactly
+     * once, payload unchanged) or none, the start and classify messages;
+     * then sends the same request again and asserts that the duplicate
+     * writes nothing, hands nothing over and dispatches nothing.
      */
     public function check(IntakeCase $case, EndpointMode $mode, string $label = ''): void
     {
@@ -224,9 +258,11 @@ final class IntakeHarness
         $slug = 'case-'.$mode->value.'-'.bin2hex(random_bytes(4));
         [$endpoint, $routes] = $this->endpointFor($case, $mode, $slug);
         $before = \count($this->bus->startEventIds());
+        $beforeClassify = \count($this->bus->classifyEventIds());
 
-        $outcome = $this->deliver($slug, $case->headers, $case->body, $case->pathSecret);
+        $outcome = $this->deliver($slug, $case->headers, $case->body, $case->pathSecret, classifierAvailable: $case->classifierAvailable);
         $started = \array_slice($this->bus->startEventIds(), $before);
+        $classified = \array_slice($this->bus->classifyEventIds(), $beforeClassify);
 
         Assert::assertSame($expected->httpStatus, $outcome->statusCode(), $label.': HTTP status');
         if (202 === $expected->httpStatus) {
@@ -238,6 +274,7 @@ final class IntakeHarness
             Assert::assertSame([], $rows, $label.': no event row');
             Assert::assertSame([], $delivered, $label.': nothing handed over');
             Assert::assertSame([], $started, $label.': no start message');
+            Assert::assertSame([], $classified, $label.': no classify message');
 
             return;
         }
@@ -251,6 +288,16 @@ final class IntakeHarness
         Assert::assertCount($expected->writes(), $this->store->writesOf((string) $row['id']), $label.': writes');
         // Exactly one start message for a routed event, with its id only.
         Assert::assertSame(WebhookEvent::STATUS_ROUTED === $expected->status ? [(string) $row['id']] : [], $started, $label.': start message');
+        // A route chosen here is always chosen by a rule.
+        Assert::assertSame(null === $expected->route ? null : WebhookEvent::ROUTE_ORIGIN_RULE, $row['route_origin'] ?? null, $label.': route origin');
+        // Exactly one classify message for a classifying event, with its id only.
+        Assert::assertSame(WebhookEvent::STATUS_CLASSIFYING === $expected->status ? [(string) $row['id']] : [], $classified, $label.': classify message');
+        $attributes = $row['attributes'] ?? null;
+        if (EndpointMode::Handler === $mode) {
+            Assert::assertNull($attributes, $label.': no attributes in mode handler');
+        } elseif (null !== $expected->attributes) {
+            Assert::assertSame(self::sorted($expected->attributes), \is_array($attributes) ? self::sorted($attributes) : $attributes, $label.': stored attributes');
+        }
 
         if ($expected->handedOver) {
             Assert::assertCount(1, $delivered, $label.': handed over once');
@@ -264,13 +311,27 @@ final class IntakeHarness
         // over, no start message.
         $writes = \count($this->store->writes);
         $messages = \count($this->bus->messages);
-        $again = $this->deliver($slug, $case->headers, $case->body, $case->pathSecret);
+        $again = $this->deliver($slug, $case->headers, $case->body, $case->pathSecret, classifierAvailable: $case->classifierAvailable);
         Assert::assertSame(202, $again->statusCode(), $label.': duplicate');
         Assert::assertCount(1, $this->store->rowsOf($endpoint), $label.': duplicate, no second row');
         Assert::assertCount($writes, $this->store->writes, $label.': duplicate, no write');
         Assert::assertCount($expected->handedOver ? 1 : 0, RecordingDeliveryHandler::deliveriesOf($slug), $label.': duplicate, no second hand-over');
         Assert::assertTrue($again->events[0]->isDuplicate(), $label.': duplicate disposition');
-        Assert::assertCount($messages, $this->bus->messages, $label.': duplicate, no start message');
+        Assert::assertCount($messages, $this->bus->messages, $label.': duplicate, no start or classify message');
+    }
+
+    /**
+     * Attributes sorted by name, for a comparison regardless of key order.
+     *
+     * @param array<mixed> $attributes
+     *
+     * @return array<mixed>
+     */
+    public static function sorted(array $attributes): array
+    {
+        ksort($attributes);
+
+        return $attributes;
     }
 
     /**
@@ -293,3 +354,4 @@ final class IntakeHarness
 // - revised 2026-12-03 (GitLab adapter registered)
 // - revised 2026-12-03 (Basecamp 4 adapter registered)
 // - revised 2026-12-05 (recording message bus, start message per routed event in check())
+// - revised 2026-12-08 (classifier fallback: intake with and without classifier, classifier limiter, shared travelling limiter storage, classify messages and stored attributes in check())

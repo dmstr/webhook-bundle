@@ -73,22 +73,15 @@ final class ResolveAnswerWorkerPass implements CompilerPassInterface
     public function process(ContainerBuilder $container): void
     {
         foreach (self::REPLY_PORT_CLIENTS as $port => $client) {
-            if (self::resolves($container, $port) && !self::resolves($container, $client)) {
-                self::remove($container, [$port]);
+            if (ServiceResolution::resolves($container, $port) && !ServiceResolution::resolves($container, $client)) {
+                ServiceResolution::remove($container, [$port]);
             }
         }
 
-        if (self::resolves($container, NeuronAnswerAgent::class)) {
-            foreach (self::NEURON_SERVICES as $id) {
-                if (!self::resolves($container, $id)) {
-                    self::remove($container, [NeuronAnswerAgent::class]);
-                    break;
-                }
-            }
-        }
+        ServiceResolution::removeUnlessDependenciesResolve($container, NeuronAnswerAgent::class, self::NEURON_SERVICES);
 
-        if (!self::resolves($container, AnswerAgentInterface::class) || !self::hasReplyPort($container)) {
-            self::remove($container, self::WORKER_SERVICES);
+        if (!ServiceResolution::resolves($container, AnswerAgentInterface::class) || !self::hasReplyPort($container)) {
+            ServiceResolution::remove($container, self::WORKER_SERVICES);
         }
     }
 
@@ -102,49 +95,6 @@ final class ResolveAnswerWorkerPass implements CompilerPassInterface
 
         return false;
     }
-
-    /**
-     * Removes the definitions and every alias that leads to one of them,
-     * also through other aliases.
-     *
-     * @param list<string> $ids
-     */
-    private static function remove(ContainerBuilder $container, array $ids): void
-    {
-        $removed = [];
-        foreach ($ids as $id) {
-            if ($container->hasDefinition($id)) {
-                $container->removeDefinition($id);
-                $removed[$id] = true;
-            }
-        }
-
-        do {
-            $changed = false;
-            foreach ($container->getAliases() as $aliasId => $alias) {
-                if (isset($removed[(string) $alias])) {
-                    $container->removeAlias($aliasId);
-                    $removed[$aliasId] = true;
-                    $changed = true;
-                }
-            }
-        } while ($changed);
-    }
-
-    /**
-     * Whether $id is a service: a concrete definition, or an alias (chain)
-     * that ends at one. Not the abstract marker Symfony keeps for a class
-     * excluded from resource discovery (e.g. everything under `src/Answer/`
-     * and `src/Reply/` that is not registered).
-     */
-    private static function resolves(ContainerBuilder $container, string $id): bool
-    {
-        $seen = [];
-        while ($container->hasAlias($id) && !isset($seen[$id])) {
-            $seen[$id] = true;
-            $id = (string) $container->getAlias($id);
-        }
-
-        return $container->hasDefinition($id) && !$container->getDefinition($id)->isAbstract();
-    }
 }
+
+// - revised 2026-12-08 (shared ServiceResolution helper)

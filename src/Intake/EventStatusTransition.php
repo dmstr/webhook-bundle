@@ -27,10 +27,25 @@ use Symfony\Component\Uid\Uuid;
  * one conditional `UPDATE … WHERE id = ? AND status = 'received'`
  * ({@see EventStore::transition()} with its default origin `received`; this
  * class never names another origin): race-free, it never leaves a terminal
- * status or `routed`, and the first transition wins. The return value says whether the
+ * status, `routed` or `classifying`, and the first transition wins. The return value says whether the
  * call changed the event; false when the event does not exist or is no
  * longer `received` (e.g. a second transition, or an event the intake
- * already ignored or routed).
+ * already ignored, routed or handed to the classifier).
+ *
+ * The other steps belong to the bundle and go through {@see EventStore}
+ * only, each one conditional update from its origin status:
+ *
+ *  - `received` → `ignored` or `routed` (route origin `rule`): the intake
+ *    ({@see EventStore::transition()});
+ *  - `received` → `classifying`: the intake, for an event no route rule
+ *    matches at an endpoint with a classifier
+ *    ({@see EventStore::markClassifying()});
+ *  - `classifying` → `routed` (route origin `classifier`) or `ignored`
+ *    (a classifier reason of {@see \Dmstr\Webhook\Model\IgnoreReason}):
+ *    the classification ({@see EventStore::routeClassified()},
+ *    {@see EventStore::ignoreClassified()});
+ *  - `routed` → `started` or `failed`, `started` → `completed` or `failed`:
+ *    the process start and the answer worker.
  *
  * The id is the {@see AcceptedDelivery::$eventId} as a {@see Uuid} or its
  * string form (as a message carries it); an invalid string throws
@@ -62,3 +77,5 @@ final readonly class EventStatusTransition
         return $eventId instanceof Uuid ? $eventId : Uuid::fromString($eventId);
     }
 }
+
+// - revised 2026-12-08 (status classifying and the bundle's own steps)

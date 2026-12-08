@@ -77,6 +77,7 @@ abstract class AbstractEndpointWriteCommand extends AbstractEndpointCommand
             ->addOption('flowable-connection', null, InputOption::VALUE_REQUIRED, 'Connection of the processes: UUID, IRI or name of an api configuration (empty clears)')
             ->addOption('reply-connection', null, InputOption::VALUE_REQUIRED, 'Connection answers are posted with: UUID, IRI or name (empty clears)')
             ->addOption('classifier-agent', null, InputOption::VALUE_REQUIRED, 'Id or IRI of the classifier agent (empty clears)')
+            ->addOption('classifier-rate-limit', null, InputOption::VALUE_REQUIRED, 'Classifier runs per hour for this endpoint')
             ->addOption('body-cap', null, InputOption::VALUE_REQUIRED, 'Maximum request body in bytes, at most 1048576; "default" uses the bundle default')
             ->addOption('rate-limit', null, InputOption::VALUE_REQUIRED, 'Deliveries per minute; "default" uses the bundle default');
     }
@@ -122,6 +123,11 @@ abstract class AbstractEndpointWriteCommand extends AbstractEndpointCommand
         $actorRateLimit = self::stringOption($input, 'actor-rate-limit');
         if (null !== $actorRateLimit) {
             $endpoint->setActorRateLimit(self::parseInt($actorRateLimit, 'actor-rate-limit'));
+        }
+
+        $classifierRateLimit = self::stringOption($input, 'classifier-rate-limit');
+        if (null !== $classifierRateLimit) {
+            $endpoint->setClassifierRateLimit(self::parseInt($classifierRateLimit, 'classifier-rate-limit'));
         }
 
         $ipAllowlist = self::stringOption($input, 'ip-allowlist');
@@ -251,3 +257,4 @@ abstract class AbstractEndpointWriteCommand extends AbstractEndpointCommand
 }
 
 // - revised 2026-12-03 (option --mode)
+// - revised 2026-12-08 (option --classifier-rate-limit)

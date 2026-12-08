@@ -24,6 +24,7 @@ use Dmstr\Webhook\Tests\Kernel\ContextTestAdapter;
  *    carries, e.g. the `X-Gitlab-Token` of a fixture),
  *  - `actorId`, `actorHandle`, `allowedActorIds` (list of strings),
  *    `actorRateLimit`, `rateLimit`, `ipAllowlist`, `active`,
+ *    `classifierAgent`, `classifierRateLimit`,
  *  - `routes`: list of `['name' => …, 'eventType' => …|null, 'filters' =>
  *    [...], 'priority' => int, 'active' => bool]`; the expectation names
  *    the route.
@@ -34,6 +35,10 @@ use Dmstr\Webhook\Tests\Kernel\ContextTestAdapter;
  * `new IntakeCase(['sourceType' => 'gitlab', 'secret' => $token, …],
  * $headers, $rawBody, process: IntakeExpectation::…, handler:
  * IntakeExpectation::…)` from a static data provider.
+ *
+ * {@see self::$classifierAvailable} says whether the intake runs with a
+ * classifier available in the container (the classifier fallback of the
+ * mode `process`); the default is without, as in a container without one.
  */
 final readonly class IntakeCase
 {
@@ -52,6 +57,7 @@ final readonly class IntakeCase
         public IntakeExpectation $process,
         public IntakeExpectation $handler,
         public ?string $pathSecret = null,
+        public bool $classifierAvailable = false,
     ) {
     }
 
@@ -60,9 +66,9 @@ final readonly class IntakeCase
      *
      * @param array<string, mixed> $endpoint
      */
-    public static function context(array $endpoint, string $body, IntakeExpectation $process, IntakeExpectation $handler): self
+    public static function context(array $endpoint, string $body, IntakeExpectation $process, IntakeExpectation $handler, bool $classifierAvailable = false): self
     {
-        return new self($endpoint, self::headers(), $body, $process, $handler);
+        return new self($endpoint, self::headers(), $body, $process, $handler, classifierAvailable: $classifierAvailable);
     }
 
     /**
@@ -124,3 +130,5 @@ final readonly class IntakeCase
         return array_diff_key($this->endpoint, array_flip(['sourceType', 'secret', 'routes', 'mode', 'slug']));
     }
 }
+
+// - revised 2026-12-08 (classifier keys and availability of a case)

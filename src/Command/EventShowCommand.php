@@ -16,7 +16,9 @@ use Symfony\Component\Uid\Uuid;
 
 /**
  * Console twin of `GET /api/admin/webhook_events/{id}`: the fields of one
- * event, without the payload (as the API item response).
+ * event, without the payload (as the API item response); the route with
+ * its origin (`rule` or `classifier`) and the stored filter attributes as
+ * one JSON line (item only, as in the API).
  */
 #[AsCommand(name: 'webhook:event:show', description: 'Show a webhook event without payload (console twin of GET /api/admin/webhook_events/{id})')]
 final class EventShowCommand extends AbstractEndpointCommand
@@ -49,12 +51,27 @@ final class EventShowCommand extends AbstractEndpointCommand
             ['reason', $event->getReason() ?? '-'],
             ['dedupeKey', $event->getDedupeKey()],
             ['route', $event->getRoute() ?? '-'],
+            ['routeOrigin', $event->getRouteOrigin() ?? '-'],
             ['processInstanceId', $event->getProcessInstanceId() ?? '-'],
             ['replyReference', $event->getReplyReference() ?? '-'],
+            ['attributes', self::formatAttributes($event->getAttributes())],
             ['error', $event->getError() ?? '-'],
             ['receivedAt', self::formatTime($event->getReceivedAt())],
         ]);
 
         return self::SUCCESS;
     }
+
+    /**
+     * The stored filter attributes as one JSON object line (as the API item
+     * response has them), or `-` when none were stored.
+     *
+     * @param array<string, string|int|bool>|null $attributes
+     */
+    private static function formatAttributes(?array $attributes): string
+    {
+        return null === $attributes ? '-' : json_encode((object) $attributes, \JSON_THROW_ON_ERROR | \JSON_UNESCAPED_SLASHES | \JSON_UNESCAPED_UNICODE);
+    }
 }
+
+// - revised 2026-12-08 (routeOrigin and attributes)

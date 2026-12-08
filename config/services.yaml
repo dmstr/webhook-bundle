@@ -48,6 +48,9 @@ services:
             # Answer ports (agent, reply) and their implementations; optional,
             # registered explicitly by WebhookBundle.
             - '../src/Answer/'
+            # Classifier fallback of the mode `process`: the message and the
+            # worker side; registered explicitly by WebhookBundle.
+            - '../src/Classifier/'
             # Process engine port: value objects, enums, the exception and the
             # guard, and the two implementations, of which WebhookBundle
             # registers one (FlowableProcessEngine only with FlowableBundle);
@@ -150,3 +153,4 @@ services:
 # - revised 2026-12-06 (process start catch-up: result excluded from discovery, clock and window of the service)
 # - revised 2026-12-07 (answer ports: src/Answer/ excluded from discovery)
 # - revised 2026-12-08 (retention: pruner, excluded value objects and DTOs, permissions of the payload and prune operations)
+# - revised 2026-12-08 (classifier: src/Classifier/ excluded from discovery)

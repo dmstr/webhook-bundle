@@ -6,6 +6,7 @@ declare(strict_types=1);
 
 namespace Dmstr\Webhook\Tests\Support;
 
+use Dmstr\Webhook\Classifier\ClassifyEvent;
 use Dmstr\Webhook\Process\Start\StartProcess;
 use Symfony\Component\Messenger\Envelope;
 use Symfony\Component\Messenger\MessageBusInterface;
@@ -62,4 +63,23 @@ final class RecordingMessageBus implements MessageBusInterface
 
         return $ids;
     }
+
+    /**
+     * The event ids of the dispatched classify messages, in order.
+     *
+     * @return list<string>
+     */
+    public function classifyEventIds(): array
+    {
+        $ids = [];
+        foreach ($this->messages as $message) {
+            if ($message instanceof ClassifyEvent) {
+                $ids[] = $message->eventId;
+            }
+        }
+
+        return $ids;
+    }
 }
+
+// - revised 2026-12-08 (event ids of the classify messages)

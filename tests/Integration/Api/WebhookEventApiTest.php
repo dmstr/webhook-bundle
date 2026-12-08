@@ -23,7 +23,8 @@ use Symfony\Contracts\HttpClient\ResponseInterface;
  * The event table and its read-only admin API against the database (group `database`):
  * rows inserted through DBAL as the intake will insert them, the unique
  * index on (endpoint, dedupe key), the list and item responses without the
- * payload, the CloudEvents-aligned fields, and the permission gate. The
+ * payload, the CloudEvents-aligned fields, the route origin in both and the
+ * filter attributes in the item only, and the permission gate. The
  * payload operation delivers the raw payload with
  * `webhook:event:read_payload` only, 404 for an unknown event; the prune
  * operation deletes the events beyond the retention, or counts them in a
@@ -90,6 +91,35 @@ final class WebhookEventApiTest extends ApiTestCase
         self::assertSame('webhook.passthrough', $event['type']);
         // Item responses keep the plain IRI (`relation_labels` is collection-only).
         self::assertSame($endpointIri, $event['endpoint']);
+    }
+
+    public function testTheRouteOriginIsListedAndTheAttributesAreInTheItemOnly(): void
+    {
+        $endpointId = self::endpoint('classified');
+        $eventId = self::insertEvent($endpointId, 'delivery-1');
+        // Keys in the order MySQL keeps them in a JSON column (by length, then by name).
+        $attributes = ['count' => 3, 'draft' => false, 'label' => 'bug'];
+        self::dbal()->update('webhook_event', [
+            'status' => 'routed',
+            'route' => 'route-id',
+            'route_origin' => 'classifier',
+            'attributes' => $attributes,
+        ], ['id' => Uuid::fromString($eventId)], ['id' => 'uuid', 'attributes' => Types::JSON]);
+
+        $list = self::request('GET', self::EVENTS.'?endpoint=/api/admin/webhook_endpoints/'.$endpointId);
+        self::assertSame(200, $list->getStatusCode(), $list->getContent(false));
+        $members = $list->toArray()['hydra:member'];
+        self::assertCount(1, $members);
+        self::assertSame('classifier', $members[0]['routeOrigin']);
+        self::assertArrayNotHasKey('attributes', $members[0]);
+        self::assertStringNotContainsString('"label"', $list->getContent());
+
+        $item = self::request('GET', self::EVENTS.'/'.$eventId);
+        self::assertSame(200, $item->getStatusCode(), $item->getContent(false));
+        $event = $item->toArray();
+        self::assertSame('classifier', $event['routeOrigin']);
+        self::assertSame($attributes, $event['attributes']);
+        self::assertArrayNotHasKey('payload', $event);
     }
 
     public function testTheEventsAreReadOnly(): void
@@ -392,3 +422,4 @@ final class WebhookEventApiTest extends ApiTestCase
 
 // - revised 2026-12-03 (endpoints in mode handler)
 // - revised 2026-12-08 (payload and prune operations)
+// - revised 2026-12-08 (route origin in list and item, filter attributes in the item only)
