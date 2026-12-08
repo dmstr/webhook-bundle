@@ -4,7 +4,7 @@
 
 All notable changes to this bundle. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/) and come from the Git tags.
 
-## [0.7.0] - Unreleased
+## [0.7.0] - 2026-12-08
 
 Events no route rule matches can be routed by a classifier: in the mode `process`, an event that no active route rule matches, on an endpoint that names a classifier agent (`classifierAgent`, a field that existed since 0.1.0 without effect), becomes `classifying` instead of `ignored` with `no_route` when a classifier is available in the container. The intake consumes the endpoint's classifier budget and queues one message; a worker on the transport `webhook` asks the agent once, with one delimited user message, which of the endpoint's active routes fits, and then routes the event (`routed`, `routeOrigin` `classifier`, the unchanged process start follows) or ignores it with a reason of its own. Rules keep precedence. Without a classifier, without an agent on the endpoint, and in the mode `handler`, behaviour is as in 0.6.0. Action is needed on upgrade: a migration, and a check of the endpoints whose `classifierAgent` is already set. No public API breaks, but the event status and the ignore reason have new values (see Upgrade notes).
 
@@ -344,3 +344,4 @@ Initial public release.
 <!-- - revised 2026-12-08 (classifier failure listener leaves an event with a live claim to that attempt) -->
 <!-- - revised 2026-12-08 (0.6.0: release date) -->
 <!-- - revised 2026-12-08 (classifier fallback moved to 0.7.0, on top of 0.6.0) -->
+<!-- - revised 2026-12-08 (0.7.0: release date) -->
