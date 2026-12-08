@@ -88,6 +88,22 @@ final class CommandDefinitionsTest extends KernelTestCase
         self::assertNull($definition->getOption('dry-run')->getShortcut());
     }
 
+    public function testTheClassifierOptionsOfTheEndpointWriteCommandsAreLongOnly(): void
+    {
+        $application = new Application(self::bootKernel());
+
+        foreach (['webhook:endpoint:create', 'webhook:endpoint:update'] as $name) {
+            $command = $application->find($name);
+            $command->mergeApplicationDefinition();
+            foreach (['classifier-agent', 'classifier-rate-limit'] as $option) {
+                $definition = $command->getDefinition()->getOption($option);
+                self::assertTrue($definition->isValueRequired(), $name.' --'.$option);
+                self::assertNull($definition->getShortcut(), $name.' --'.$option);
+                self::assertNull($definition->getDefault(), $name.' --'.$option);
+            }
+        }
+    }
+
     public function testEndpointOptionOfTheRouteAndDeployCommandsIsLongOnly(): void
     {
         $application = new Application(self::bootKernel());
@@ -104,3 +120,4 @@ final class CommandDefinitionsTest extends KernelTestCase
 // - revised 2026-12-03 (webhook:route:* console twins)
 // - revised 2026-12-05 (webhook:process:deploy)
 // - revised 2026-12-06 (webhook:process:catch-up)
+// - revised 2026-12-08 (classifier options of the endpoint write commands)
