@@ -43,15 +43,15 @@ Symfony bundle for incoming webhooks. Each source gets an endpoint under its own
 - `psr/clock`; with `symfony/clock` (optional) FrameworkBundle registers the service `clock`, which the Standard Webhooks adapter then uses for its replay window (system time without it)
 - `symfony/console` for the console commands
 - `symfony/messenger` 7.4 for the asynchronous [process start](#process-start), with a durable transport `webhook` and a worker of the application (e.g. a Doctrine transport through `symfony/doctrine-messenger`, suggested)
-- `dmstr/flowable-bundle` `>=0.12.1 <0.15` (tested with 0.12.1 and 0.14.0) for the Flowable implementation of the process engine port; installed with the bundle, but it only takes effect when `Dmstr\Flowable\FlowableBundle` is registered in the kernel (see [Messenger transport and FlowableBundle](#messenger-transport-and-flowablebundle)). It also brings `symfony/http-client` and `symfony/security-bundle`
+- `dmstr/flowable-bundle` `^0.18.0 || ^0.19.0` (tested with 0.18.0 and 0.19.0) for the Flowable implementation of the process engine port; installed with the bundle, but it only takes effect when `Dmstr\Flowable\FlowableBundle` is registered in the kernel (see [Messenger transport and FlowableBundle](#messenger-transport-and-flowablebundle)). It also brings `symfony/http-client` and `symfony/security-bundle`
 - `monolog/monolog` 3 with `symfony/monolog-bundle` (recommended) for the log channel `webhook` and the secret redaction processor
-- `dmstr/api-platform-utils-bundle` for the encryption of the secret (`Dmstr\ApiPlatformUtils\Service\CredentialEncryption`, key `CREDENTIALS_ENCRYPTION_KEY`)
-- `dmstr/api-configuration-bundle` for the connections an endpoint references (`flowableConnection`, `replyConnection`)
+- `dmstr/api-platform-utils-bundle` `^0.11.0` for the encryption of the secret (`Dmstr\ApiPlatformUtils\Service\CredentialEncryption`, key `CREDENTIALS_ENCRYPTION_KEY`); its per-caller discovery filter, on by default, needs `api_platform.serializer.hydra_prefix: true` in the application (see its changelog for 0.10.0)
+- `dmstr/api-configuration-bundle` `^0.9.0` for the connections an endpoint references (`flowableConnection`, `replyConnection`); it brings `dmstr/openapi-json-schema-bundle` 0.6
 - `gedmo/doctrine-extensions` (endpoints and routes are `Loggable`); changes are audited when the application registers a loggable listener, for example through `dmstr/doctrine-audit-log-bundle`
 - `symfony/security-bundle` (installed with `dmstr/flowable-bundle`) for the firewall of the intake and the `is_granted()` checks of the admin API
 - a permission voter that decides the permission strings of the bundle (see [Permissions](#permissions))
 - optional, for the [GitLab reply client](#gitlab-reply-client) and the GitLab reply port of the [answer worker](#answer-worker): `m4tthumphrey/php-gitlab-api` (`^12.1.1`) and a PSR-17 implementation such as `nyholm/psr7`, both suggestions, not requirements, and `symfony/http-client` (installed with `dmstr/flowable-bundle`)
-- optional, for the default agent of the [answer worker](#answer-worker) only: `dmstr/neuron-ai-bundle` 0.3, a suggestion, not a requirement, registered in the kernel; an application may provide its own agent instead
+- optional, for the default agent of the [answer worker](#answer-worker) only: `dmstr/neuron-ai-bundle` 0.3 or later, in a release that installs next to the versions above, a suggestion, not a requirement, registered in the kernel; an application may provide its own agent instead
 - optional, for the answer worker as a long-running process: `ext-pcntl`, so that `flowable:external-worker:run` of `dmstr/flowable-bundle` reacts to SIGTERM (see [Running the worker](#running-the-worker))
 
 The process engine is reached only through the bundle's engine port `Dmstr\Webhook\Process\ProcessEngineInterface` (see [Engine port](#engine-port)); the shipped implementation needs FlowableBundle registered, and an application may supply another implementation. A Flowable engine is addressed through a connection record (`flowableConnection` of an endpoint), and a route names its process by a definition key.
@@ -1567,6 +1567,15 @@ Rules for an adapter:
 - Do no processing in the parser; the request path ends with storing and deciding on the event, and source-specific work belongs in a [delivery handler](#delivery-handlers).
 - Add the header that carries the credential to the access-log filter of the reverse proxy and, unless it is one the shipped processor knows, to a redaction processor of the application (see [Log redaction](#log-redaction)).
 
+## Upgrade from 0.6.x
+
+0.7.0 follows the dmstr bundles it depends on to their current releases and marks the two custom operations of 0.6.0 for them; no public name, configuration key, permission or table changes. Read the upgrade notes of 0.7.0 in [CHANGELOG.md](./CHANGELOG.md). In short:
+
+1. **Raise the dependencies with the bundle**: `dmstr/api-configuration-bundle` `^0.9.0`, `dmstr/api-platform-utils-bundle` `^0.11.0`, `dmstr/flowable-bundle` `^0.18.0 || ^0.19.0` and, through api-configuration-bundle, `dmstr/openapi-json-schema-bundle` `^0.6.0`. Applications that stay on flowable-bundle 0.17 or older, or on the older utils or api-configuration bundles, stay on 0.6.x, which keeps the old dependency lines.
+2. **Apply the consumer actions of those releases**; the bundle adds none of its own. Above all: set `api_platform.serializer.hydra_prefix: true` (or switch the discovery filter of utils off), expect the discovery documents (`/api/docs.*`, `/api`, `/api/contexts/Entrypoint`) to be filtered per caller, which hides each webhook operation from callers without its permission (the payload and prune operations from a holder of `webhook:event:read` only), and clear `cache.app` after the upgrade.
+3. **No migration, no redeploy** of the process definition.
+4. Coming from 0.5.x: apply the [upgrade from 0.5.x](#upgrade-from-05x) first, in particular the mapping of `webhook:event:read_payload` and `webhook:event:prune`.
+
 ## Upgrade from 0.5.x
 
 0.6.0 adds the [retention](#retention) of events and the [payload operation](#payload-of-one-event); read the upgrade notes of 0.6.0 in [CHANGELOG.md](./CHANGELOG.md). In short:
@@ -1667,7 +1676,7 @@ DATABASE_URL='postgresql://app:app@127.0.0.1:5432/webhook_test?serverVersion=16&
 DATABASE_URL='mysql://app:app@127.0.0.1:3306/webhook_test?serverVersion=8.0.40&charset=utf8mb4' vendor/bin/phpunit
 ```
 
-`composer install` needs both `pdo_pgsql` and `pdo_mysql` (development requirements). CI is the GitHub Action `./.github/workflows/tests.yml` (PHP 8.5 with `pdo_pgsql` and `pdo_mysql`), a matrix of four jobs that run both suites including the group `database`: against the service container `postgres:16` and against `mysql:8.0` with the character set and collation above, each with both bounds of `dmstr/flowable-bundle`, 0.12.1 and 0.14.0. Without a `composer.lock` in the repository the install resolves the highest allowed versions; a partial `composer update dmstr/flowable-bundle --with dmstr/flowable-bundle:<version>` then pins the version of the job, and the job fails when `composer show` reports another one.
+`composer install` needs both `pdo_pgsql` and `pdo_mysql` (development requirements). The integration suite needs more than PHP's default `memory_limit` of 128 MB (the container build of a kernel variant serialises its builder); run it with `php -d memory_limit=-1 vendor/bin/phpunit …` where the CLI keeps the default. CI is the GitHub Action `./.github/workflows/tests.yml` (PHP 8.5 with `pdo_pgsql` and `pdo_mysql`), a matrix of four jobs that run both suites including the group `database`: against the service container `postgres:16` and against `mysql:8.0` with the character set and collation above, each with both bounds of `dmstr/flowable-bundle`, 0.18.0 and 0.19.0. Without a `composer.lock` in the repository the install resolves the highest allowed versions; a partial `composer update dmstr/flowable-bundle --with dmstr/flowable-bundle:<version>` then pins the version of the job, and the job fails when `composer show` reports another one.
 
 ## License
 

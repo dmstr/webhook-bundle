@@ -4,6 +4,31 @@
 
 All notable changes to this bundle. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/) and come from the Git tags.
 
+## [0.7.0] - 2026-12-08
+
+The bundle follows its dmstr dependencies to their current releases: `dmstr/api-configuration-bundle` 0.9, `dmstr/api-platform-utils-bundle` 0.11, `dmstr/flowable-bundle` 0.18 and 0.19 and, through api-configuration-bundle, `dmstr/openapi-json-schema-bundle` 0.6. The two custom operations of 0.6.0 are marked for the Hydra documentation of utils 0.8 and later. No public name, configuration key, permission, route, table or migration changes; the process definition is unchanged. It is a minor release because the raised minimums drop the older dependency lines and bring their behaviour changes into the application; 0.6.x stays the release for applications on the old lines.
+
+Upgrade notes (from 0.6.x):
+
+- Raise the dependencies together with the bundle. An application that stays on `dmstr/flowable-bundle` 0.17 or older, `dmstr/api-platform-utils-bundle` below 0.11 or `dmstr/api-configuration-bundle` below 0.9 stays on webhook-bundle 0.6.x.
+- Coming from 0.5.x: apply the upgrade notes of 0.6.0 first, above all the mapping of the permissions `webhook:event:read_payload` and `webhook:event:prune`.
+- The bundle adds no upgrade action of its own; the actions come from the raised dependencies (see their changelogs). Those that concern every application:
+  - Set `api_platform.serializer.hydra_prefix: true`, or switch the discovery filter off with `dmstr_api_platform_utils.discovery.filter_operations_by_security: false` (utils 0.10.0). Without either, `/api/docs.jsonld` is answered with a document without classes.
+  - The discovery documents (the OpenAPI document, `/api/docs.jsonld`, the entrypoint `/api` and `/api/contexts/Entrypoint`) are filtered per caller (utils 0.9.0 to 0.11.0). Each webhook operation appears only for callers whose permission its `security` grants: a holder of `webhook:event:read` only sees the events but neither the payload nor the prune operation. Calling the operations is unchanged. Clients that read the documents must read them after login.
+  - Custom actions are classified by `extraProperties: ['custom_action' => true]` only (utils 0.8.0). The bundle marks its own (see Changed); operations of the application need the marker as well.
+  - Clear the pool `cache.app` after the upgrade (api-configuration 0.8.0, openapi-json-schema 0.6.0).
+  - Flowable: engine errors carry a generic message with a correlation id (0.14.0, already allowed by 0.5.0, whose reason categories never carried the text); the external worker releases the unfinished jobs of a batch at once on stop or a failed report instead of leaving them locked until `lockDuration` (0.16.0). A released answer job that is delivered again while the claim of its attempt is still held is deferred as `answer_claimed` with a retry after the lease, as before; an answer is still never posted twice.
+- `dmstr/neuron-ai-bundle` stays a suggestion. Its released versions up to 0.4.0 still require `dmstr/api-platform-utils-bundle` `^0.6` and `dmstr/api-configuration-bundle` `^0.7`, so none installs next to this release yet; until one does, provide the agent of the answer worker as a service `Dmstr\Webhook\Answer\Agent\AnswerAgentInterface` of the application, or keep the answer worker off. The classes of neuron-ai-bundle that `NeuronAnswerAgent` uses are unchanged from 0.3.0 to 0.4.0.
+
+### Changed
+
+- Requirements: `dmstr/api-configuration-bundle` `^0.9.0` (was `^0.7`), `dmstr/api-platform-utils-bundle` `^0.11.0` (was `^0.6`), `dmstr/flowable-bundle` `^0.18.0 || ^0.19.0` (was `>=0.12.1 <0.15`; 0.18.0 is the first release on utils 0.11). Development requirement `dmstr/openapi-json-schema-bundle` `^0.6.0` (was `^0.5`).
+- `GET /api/admin/webhook_events/{id}/payload` (`webhook_event_payload`) and `POST /api/admin/webhook_events/prune` (`webhook_event_prune`) carry `extraProperties: [CustomAction::MARKER => true]`, so utils 0.8 and later keep announcing them as `schema:Action` with their name as `hydra:title` in `/api/docs.jsonld`; without the marker they would lose that entry and the actions menu of admin UIs built on it. Behaviour, security and output of both operations are unchanged, the prune input validation included (unknown keys and wrong types 400, `days` out of range 422).
+- The suggestion of `dmstr/neuron-ai-bundle` names version 0.3 or later, in a release that installs next to the dmstr bundles required here.
+- CI runs the matrix over the new bounds of `dmstr/flowable-bundle`, 0.18.0 and 0.19.0.
+- Tests: `phpunit.dist.xml` ignores indirect deprecations (raised and called inside a dependency). utils 0.11.0 calls `SplObjectStorage::contains()` and `attach()`, deprecated in PHP 8.5, while it filters the OpenAPI document, which failed the integration suite under `failOnDeprecation`. Deprecations that `src/` or the tests trigger, or cause by calling deprecated code, still fail it.
+- Tests: `tests/Unit/Metadata/CustomActionMarkerTest.php` fails when an operation outside `/resource` and `/resource/{id}` has no marker, when a CRUD operation or a resource carries one, or when the marked set changes; `tests/Integration/Api/CustomActionDiscoveryTest.php` checks the actions of the Hydra documentation and that an event reader sees neither custom operation in the Hydra or the OpenAPI document.
+
 ## [0.6.0] - 2026-12-08
 
 Events can be deleted after a retention, and the raw payload of one event can be read: a prune deletes every event received before now minus the retention (`dmstr_webhook.retention.days`, default 90), whatever its status and endpoint, in small batches, through an admin operation, a console command or a Messenger message that the application schedules; a new operation and its console twin deliver the payload of one event, behind a permission of its own. The bundle deletes nothing by itself. Action is needed on upgrade: the two new permissions must be mapped. No migration, no new Composer dependency, no public API breaks.
