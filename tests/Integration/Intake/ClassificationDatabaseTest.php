@@ -31,7 +31,8 @@ use Symfony\Component\Uid\Uuid;
  * lease is claimed again, the time zone of the caller does not matter), the
  * release of the own claim only, the conditional ends `classifying` →
  * `routed` (origin `classifier`, then started like a rule-routed event) and
- * `classifying` → `ignored`, nothing from another status, and the two
+ * `classifying` → `ignored`, the latter also only without a live claim
+ * (the failure listener's end), nothing from another status, and the two
  * catch-up selections. Two claims are issued one after the other in one
  * process, as two workers would race: the conditional UPDATE decides.
  *
@@ -206,6 +207,45 @@ final class ClassificationDatabaseTest extends KernelTestCase
         self::assertSame(WebhookEvent::ROUTE_ORIGIN_CLASSIFIER, $this->row($event)['route_origin']);
     }
 
+    public function testAnUnclaimedIgnoreLeavesAnEventWithALiveClaimUntouched(): void
+    {
+        $now = new \DateTimeImmutable(self::NOW);
+        $unclaimed = $this->event(WebhookEvent::STATUS_CLASSIFYING);
+        $live = $this->event(WebhookEvent::STATUS_CLASSIFYING);
+        $atLease = $this->event(WebhookEvent::STATUS_CLASSIFYING);
+        $expired = $this->event(WebhookEvent::STATUS_CLASSIFYING);
+        $routed = $this->event(WebhookEvent::STATUS_ROUTED);
+        self::assertTrue($this->events->claimClassification($live, $now->modify('-10 seconds'), self::LEASE));
+        self::assertTrue($this->events->claimClassification($atLease, $now->modify('-'.self::LEASE.' seconds'), self::LEASE));
+        self::assertTrue($this->events->claimClassification($expired, $now->modify('-'.(self::LEASE + 1).' seconds'), self::LEASE));
+
+        // Every match changes the status, so it counts on MySQL as on PostgreSQL.
+        self::assertTrue($this->events->ignoreUnclaimedClassification($unclaimed, IgnoreReason::ClassifierFailed, $now, self::LEASE), 'no claim');
+        self::assertFalse($this->events->ignoreUnclaimedClassification($live, IgnoreReason::ClassifierFailed, $now, self::LEASE), 'a live claim');
+        self::assertFalse($this->events->ignoreUnclaimedClassification($atLease, IgnoreReason::ClassifierFailed, $now->setTimezone(new \DateTimeZone('Asia/Tokyo')), self::LEASE), 'a claim exactly one lease old');
+        self::assertTrue($this->events->ignoreUnclaimedClassification($expired, IgnoreReason::ClassifierFailed, $now->setTimezone(new \DateTimeZone('America/New_York')), self::LEASE), 'an expired claim');
+        self::assertFalse($this->events->ignoreUnclaimedClassification($unclaimed, IgnoreReason::ClassifierFailed, $now, self::LEASE), 'only once');
+        self::assertFalse($this->events->ignoreUnclaimedClassification($routed, IgnoreReason::ClassifierFailed, $now, self::LEASE), 'another status');
+
+        foreach ([$unclaimed, $expired] as $eventId) {
+            $row = $this->row($eventId);
+            self::assertSame(WebhookEvent::STATUS_IGNORED, $row['status']);
+            self::assertSame('classifier_failed', $row['reason']);
+        }
+        foreach ([$live, $atLease] as $eventId) {
+            $row = $this->row($eventId);
+            self::assertSame(WebhookEvent::STATUS_CLASSIFYING, $row['status']);
+            self::assertNull($row['reason']);
+            self::assertNotNull($row['classify_claimed_at']);
+        }
+        self::assertSame(WebhookEvent::STATUS_ROUTED, $this->row($routed)['status']);
+        self::assertNull($this->row($routed)['reason']);
+
+        // The attempt that holds the claim still ends the event.
+        self::assertTrue($this->events->ignoreClassified($live, IgnoreReason::ClassifierNoRoute, $now->modify('-10 seconds')));
+        self::assertSame('classifier_no_route', $this->row($live)['reason']);
+    }
+
     public function testAClassificationIgnoresWithItsReasonOnceAndNothingFromAnotherStatus(): void
     {
         $event = $this->event(WebhookEvent::STATUS_CLASSIFYING);
@@ -370,3 +410,5 @@ final class ClassificationDatabaseTest extends KernelTestCase
         static::ensureKernelShutdown();
     }
 }
+
+// - revised 2026-12-08 (end of a classification only without a live claim)

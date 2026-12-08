@@ -50,7 +50,9 @@ use Symfony\Component\Uid\Uuid;
  * will be retried ({@see self::releaseClassification()}), and ends it as
  * `routed` with the route and the origin `classifier`
  * ({@see self::routeClassified()}) or as `ignored` with a reason
- * ({@see self::ignoreClassified()}); each write is one conditional update
+ * ({@see self::ignoreClassified()}, or
+ * {@see self::ignoreUnclaimedClassification()} when no attempt may hold a
+ * live claim); each write is one conditional update
  * from `classifying`. The catch-up selects the classifying events that no
  * attempt holds within its window ({@see self::classifyCatchUpCandidates()})
  * and those older than the window ({@see self::expiredClassifications()}).
@@ -590,6 +592,40 @@ final readonly class EventStore
     }
 
     /**
+     * Ends a classification without a route, unless an attempt holds a live
+     * claim: `classifying` → `ignored` with the reason. One conditional
+     * update:
+     *
+     *     UPDATE webhook_event SET status = 'ignored', reason = :reason
+     *     WHERE id = :id AND status = 'classifying'
+     *       AND (classify_claimed_at IS NULL OR classify_claimed_at < :expired)
+     *
+     * with `:expired` = $now minus $leaseSeconds, the condition of
+     * {@see self::claimClassification()}: an event whose claim is not yet
+     * expired belongs to a running attempt, which finishes it itself (e.g.
+     * the failure listener after the last retry of one message, while a
+     * second message of the catch-up holds the event). The claim stays as a
+     * trace. The status always changes, so the affected rows are the
+     * matched rows on MySQL too; the claim is compared in UTC with second
+     * precision, as there.
+     *
+     * @param int $leaseSeconds how long a claim blocks other attempts; at least 1
+     *
+     * @return bool whether this call ignored the event (false: not `classifying`, or held by a live claim)
+     */
+    public function ignoreUnclaimedClassification(Uuid $eventId, IgnoreReason $reason, \DateTimeImmutable $now, int $leaseSeconds): bool
+    {
+        if ($leaseSeconds < 1) {
+            throw new \InvalidArgumentException('The lease of a classification claim must be at least one second.');
+        }
+
+        return $this->finishClassification($eventId, 'status = :target, reason = :reason', [
+            'target' => WebhookEvent::STATUS_IGNORED,
+            'reason' => $reason->value,
+        ], null, self::utc($now)->modify(\sprintf('-%d seconds', $leaseSeconds)));
+    }
+
+    /**
      * The classifying events that the catch-up of the classification may
      * classify, oldest first, in one SELECT:
      *
@@ -953,12 +989,13 @@ final readonly class EventStore
 
     /**
      * Ends a classifying event in one conditional update from `classifying`
-     * (with $claimedAt: held by that claim).
+     * (with $claimedAt: held by that claim; with $expired: held by no claim
+     * newer than $expired).
      *
      * @param string                $set        the SET clause, its values as named parameters
      * @param array<string, string> $parameters the values of $set (strings, bound without a type)
      */
-    private function finishClassification(Uuid $eventId, string $set, array $parameters, ?\DateTimeImmutable $claimedAt): bool
+    private function finishClassification(Uuid $eventId, string $set, array $parameters, ?\DateTimeImmutable $claimedAt, ?\DateTimeImmutable $expired = null): bool
     {
         $where = 'id = :id AND status = :classifying';
         $parameters += ['id' => $eventId, 'classifying' => WebhookEvent::STATUS_CLASSIFYING];
@@ -967,6 +1004,11 @@ final readonly class EventStore
             $where .= ' AND classify_claimed_at = :claimedAt';
             $parameters['claimedAt'] = self::utc($claimedAt);
             $types['claimedAt'] = Types::DATETIMETZ_IMMUTABLE;
+        }
+        if (null !== $expired) {
+            $where .= ' AND (classify_claimed_at IS NULL OR classify_claimed_at < :expired)';
+            $parameters['expired'] = self::utc($expired);
+            $types['expired'] = Types::DATETIMETZ_IMMUTABLE;
         }
 
         $changed = $this->entityManager->getConnection()->executeStatement(
@@ -1079,3 +1121,4 @@ final readonly class EventStore
 // - revised 2026-12-07 (answer of a started event: claim with attempt counter, release, record and fail)
 // - revised 2026-12-08 (classifier fallback: route origin, filter attributes, classifying, claim, release, route, ignore, catch-up selections)
 // - revised 2026-12-08 (classifier worker: read of a classification candidate)
+// - revised 2026-12-08 (classifier failure: ignore only an event without a live claim)

@@ -47,8 +47,10 @@ use Symfony\Component\Uid\Uuid;
  * asks the agent once and routes (origin `classifier`), after which the
  * unchanged start path starts the process; a failing agent is retried by
  * the transport's retry strategy and ends `ignored` (`classifier_failed`)
- * with no note text in an exception, a stamp or the log file; the catch-up
- * dispatches a lost classification again and expires an old one.
+ * with no note text in an exception, a stamp or the log file, unless
+ * another attempt holds a live claim when the last retry fails (then the
+ * event stays `classifying` for that attempt); the catch-up dispatches a
+ * lost classification again and expires an old one.
  *
  * Endpoints carry the slug prefix {@see self::PREFIX} and are removed by SQL
  * with their routes and events; the connections carry the name prefix
@@ -173,6 +175,48 @@ final class ClassifierWorkerDatabaseTest extends KernelTestCase
         self::assertSame(WebhookEvent::STATUS_IGNORED, $row['status']);
         self::assertSame(IgnoreReason::ClassifierFailed->value, $row['reason']);
         $this->assertNoMarker();
+    }
+
+    public function testTheLastFailureLeavesAnEventToAnotherAttemptWithALiveClaim(): void
+    {
+        $this->endpoint('taken-over');
+        $this->route('taken-over', 'bugs', 0);
+        $eventId = $this->receive('taken-over', '@'.GitlabFixtures::BOT_HANDLE.' hello');
+        for ($i = 0; $i < 4; ++$i) {
+            $this->agent->throwNext(new \RuntimeException('agent down'));
+        }
+        $store = self::getContainer()->get(EventStore::class);
+        self::assertInstanceOf(EventStore::class, $store);
+        $secondClaim = null;
+        $this->agent->onCall = function () use ($store, $eventId, &$secondClaim): void {
+            if (4 !== $this->agent->calls()) {
+                return;
+            }
+            // During the last attempt a second attempt (a message of the
+            // catch-up) takes the event over: the last attempt's claim
+            // released, the second one's claim one second later.
+            self::assertTrue($store->releaseClassification(Uuid::fromString($eventId), $this->clock()->now()));
+            $this->clock()->sleep(1);
+            $secondClaim = $this->clock()->now();
+            self::assertTrue($store->claimClassification(Uuid::fromString($eventId), $secondClaim, 300));
+        };
+
+        for ($attempt = 0; $attempt < 6 && \count($this->drain->failures) < 4; ++$attempt) {
+            $this->drain->run();
+            $this->drain->advance(60);
+        }
+
+        self::assertSame(4, $this->agent->calls());
+        self::assertCount(4, $this->drain->failures);
+        self::assertFalse($this->drain->failures[3]['willRetry'], 'the last retry failed');
+        $row = $this->event($eventId);
+        self::assertSame(WebhookEvent::STATUS_CLASSIFYING, $row['status'], 'left to the attempt that holds the claim');
+        self::assertNull($row['reason']);
+
+        // The second attempt finishes the event with its own claim.
+        self::assertInstanceOf(\DateTimeImmutable::class, $secondClaim);
+        self::assertTrue($store->ignoreClassified(Uuid::fromString($eventId), IgnoreReason::ClassifierNoRoute, $secondClaim));
+        self::assertSame(IgnoreReason::ClassifierNoRoute->value, $this->event($eventId)['reason']);
     }
 
     public function testTheCatchUpDispatchesALostClassificationAgainAndExpiresAnOldOne(): void
@@ -424,3 +468,5 @@ final class ClassifierWorkerDatabaseTest extends KernelTestCase
         static::ensureKernelShutdown();
     }
 }
+
+// - revised 2026-12-08 (the last failure leaves an event with a live claim to that attempt)

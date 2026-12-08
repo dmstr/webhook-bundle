@@ -38,7 +38,8 @@ use Symfony\Component\DependencyInjection\Reference;
  * - With a host's alias or definition of the port they stay and both flags
  *   are true; the host's service is never touched.
  * - `dmstr_webhook.classifier.claim_lease` (default 300, at least 1, below
- *   `catch_up.max_age`) goes to the classifier and the catch-up.
+ *   `catch_up.max_age`) goes to the classifier, the failure listener and
+ *   the catch-up.
  */
 final class ClassifierRegistrationTest extends TestCase
 {
@@ -110,6 +111,9 @@ final class ClassifierRegistrationTest extends TestCase
         self::assertTrue($classifier->isAutowired());
         self::assertTrue($container->getDefinition(ClassifyEventHandler::class)->isAutoconfigured());
         self::assertTrue($container->getDefinition(ClassificationFailureListener::class)->isAutoconfigured());
+        $listener = $container->getDefinition(ClassificationFailureListener::class);
+        self::assertSame(EventClassifier::DEFAULT_CLAIM_LEASE, $listener->getArgument('$claimLease'));
+        self::assertEquals(new Reference('clock', ContainerBuilder::IGNORE_ON_INVALID_REFERENCE), $listener->getArgument('$clock'));
     }
 
     public function testAConfiguredLease(): void
@@ -118,6 +122,7 @@ final class ClassifierRegistrationTest extends TestCase
 
         self::assertSame(120, $container->getDefinition(EventClassifier::class)->getArgument('$claimLease'));
         self::assertSame(120, $container->getDefinition(ClassificationCatchUp::class)->getArgument('$leaseSeconds'));
+        self::assertSame(120, $container->getDefinition(ClassificationFailureListener::class)->getArgument('$claimLease'));
     }
 
     /** @return iterable<string, array{array<string, mixed>}> */
@@ -183,3 +188,5 @@ final class ClassifierRegistrationTest extends TestCase
         return $container;
     }
 }
+
+// - revised 2026-12-08 (clock and claim lease of the failure listener)

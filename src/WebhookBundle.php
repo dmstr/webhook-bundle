@@ -541,7 +541,10 @@ final class WebhookBundle extends AbstractBundle
             ->arg('$clock', service('clock')->ignoreOnInvalid())
             ->arg('$claimLease', $classifier['claim_lease']);
         $services->set(ClassifyEventHandler::class);
-        $services->set(ClassificationFailureListener::class);
+        // The same clock and lease: it ends only an event without a live claim.
+        $services->set(ClassificationFailureListener::class)
+            ->arg('$clock', service('clock')->ignoreOnInvalid())
+            ->arg('$claimLease', $classifier['claim_lease']);
         // Its classifier flag is set by ResolveClassifierPass.
         $services->set(ClassificationCatchUp::class)
             ->arg('$clock', service('clock')->ignoreOnInvalid())
@@ -661,3 +664,4 @@ final class WebhookBundle extends AbstractBundle
 // - revised 2026-12-07 (answer worker: configuration node, conditional registration of handlers, reply port and Neuron agent)
 // - revised 2026-12-08 (classifier worker: configuration node, Messenger routing of the classify message, conditional registration, catch-up)
 // - revised 2026-12-08 (Neuron classifier agent as the default classifier port)
+// - revised 2026-12-08 (classifier failure listener: clock and claim lease)

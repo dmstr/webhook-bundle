@@ -25,7 +25,8 @@ use Symfony\Component\Uid\Uuid;
  * `received` → `classifying`, the claim with its lease and a second
  * claimant, the release of the own claim only, the conditional ends
  * `classifying` → `routed` (origin `classifier`) and `classifying` →
- * `ignored`, both from the wrong status, and the two catch-up selections.
+ * `ignored`, both from the wrong status, the end `classifying` → `ignored`
+ * only without a live claim, and the two catch-up selections.
  * The same against the database:
  * {@see \Dmstr\Webhook\Tests\Integration\Intake\ClassificationDatabaseTest}.
  */
@@ -221,6 +222,42 @@ final class EventStoreClassificationTest extends TestCase
         self::assertNull($row['route_origin'] ?? null);
     }
 
+    public function testAnUnclaimedIgnoreLeavesAnEventWithALiveClaimUntouched(): void
+    {
+        $now = new \DateTimeImmutable(self::NOW);
+        $unclaimed = $this->event(WebhookEvent::STATUS_CLASSIFYING);
+        $released = $this->event(WebhookEvent::STATUS_CLASSIFYING);
+        $live = $this->event(WebhookEvent::STATUS_CLASSIFYING);
+        $atLease = $this->event(WebhookEvent::STATUS_CLASSIFYING);
+        $expired = $this->event(WebhookEvent::STATUS_CLASSIFYING);
+        self::assertTrue($this->harness->events->claimClassification($released, $now->modify('-10 seconds'), self::LEASE));
+        self::assertTrue($this->harness->events->releaseClassification($released, $now->modify('-10 seconds')));
+        self::assertTrue($this->harness->events->claimClassification($live, $now->modify('-10 seconds'), self::LEASE));
+        self::assertTrue($this->harness->events->claimClassification($atLease, $now->modify('-'.self::LEASE.' seconds'), self::LEASE));
+        self::assertTrue($this->harness->events->claimClassification($expired, $now->modify('-'.(self::LEASE + 1).' seconds'), self::LEASE));
+        $before = $this->harness->row($live);
+
+        self::assertTrue($this->harness->events->ignoreUnclaimedClassification($unclaimed, IgnoreReason::ClassifierFailed, $now, self::LEASE), 'no claim');
+        self::assertTrue($this->harness->events->ignoreUnclaimedClassification($released, IgnoreReason::ClassifierFailed, $now, self::LEASE), 'a released claim');
+        self::assertFalse($this->harness->events->ignoreUnclaimedClassification($live, IgnoreReason::ClassifierFailed, $now, self::LEASE), 'a live claim');
+        self::assertFalse($this->harness->events->ignoreUnclaimedClassification($atLease, IgnoreReason::ClassifierFailed, $now, self::LEASE), 'a claim exactly one lease old');
+        self::assertTrue($this->harness->events->ignoreUnclaimedClassification($expired, IgnoreReason::ClassifierFailed, $now, self::LEASE), 'an expired claim');
+        self::assertFalse($this->harness->events->ignoreUnclaimedClassification($unclaimed, IgnoreReason::ClassifierFailed, $now, self::LEASE), 'only once');
+
+        foreach ([$unclaimed, $released, $expired] as $eventId) {
+            $row = $this->harness->row($eventId);
+            self::assertSame(WebhookEvent::STATUS_IGNORED, $row['status']);
+            self::assertSame('classifier_failed', $row['reason']);
+        }
+        self::assertSame($before, $this->harness->row($live));
+        self::assertSame(['insert', 'update'], $this->harness->store->writesOf($live), 'only the claim');
+
+        // The time zone of the caller does not matter; the attempt itself still ends it.
+        self::assertFalse($this->harness->events->ignoreUnclaimedClassification($live, IgnoreReason::ClassifierFailed, $now->setTimezone(new \DateTimeZone('Asia/Tokyo')), self::LEASE));
+        self::assertTrue($this->harness->events->ignoreUnclaimedClassification($live, IgnoreReason::ClassifierFailed, $now->setTimezone(new \DateTimeZone('America/New_York'))->modify('+'.(self::LEASE - 9).' seconds'), self::LEASE), 'after the lease');
+        self::assertSame(WebhookEvent::STATUS_IGNORED, $this->harness->row($live)['status']);
+    }
+
     /**
      * @return iterable<string, array{string}>
      */
@@ -240,6 +277,7 @@ final class EventStoreClassificationTest extends TestCase
 
         self::assertFalse($this->harness->events->routeClassified($eventId, self::ROUTE));
         self::assertFalse($this->harness->events->ignoreClassified($eventId, IgnoreReason::ClassifierFailed));
+        self::assertFalse($this->harness->events->ignoreUnclaimedClassification($eventId, IgnoreReason::ClassifierFailed, $now, self::LEASE));
         self::assertFalse($this->harness->events->claimClassification($eventId, $now, self::LEASE));
         self::assertFalse($this->harness->events->releaseClassification($eventId, $now));
         self::assertSame($before, $this->harness->row($eventId));
@@ -330,6 +368,7 @@ final class EventStoreClassificationTest extends TestCase
         $now = new \DateTimeImmutable(self::NOW);
 
         yield 'claim without lease' => [static fn ($events, Uuid $id) => $events->claimClassification($id, $now, 0), 'The lease of a classification claim must be at least one second.'];
+        yield 'unclaimed ignore without lease' => [static fn ($events, Uuid $id) => $events->ignoreUnclaimedClassification($id, IgnoreReason::ClassifierFailed, $now, 0), 'The lease of a classification claim must be at least one second.'];
         yield 'empty route' => [static fn ($events, Uuid $id) => $events->routeClassified($id, ''), 'A route id must have 1 to 255 characters.'];
         yield 'long route' => [static fn ($events, Uuid $id) => $events->routeClassified($id, str_repeat('r', WebhookEvent::MAX_REFERENCE_LENGTH + 1)), 'A route id must have 1 to 255 characters.'];
         yield 'window without minimum' => [static fn ($events) => $events->classifyCatchUpCandidates($now, 0, 10, 1, 1), 'The minimum age must be at least one second and below the age limit.'];
@@ -385,3 +424,5 @@ final class EventStoreClassificationTest extends TestCase
         return array_map(static fn (Uuid $id): string => $id->toRfc4122(), $ids);
     }
 }
+
+// - revised 2026-12-08 (end of a classification only without a live claim)
