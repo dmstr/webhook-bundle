@@ -62,7 +62,7 @@ final class WebhookCommandsDatabaseTest extends KernelTestCase
     {
         $application = new Application(self::bootKernel());
 
-        foreach (['webhook:endpoint:list', 'webhook:endpoint:show', 'webhook:endpoint:create', 'webhook:endpoint:update', 'webhook:endpoint:delete', 'webhook:event:list', 'webhook:event:show', 'webhook:route:list', 'webhook:route:show', 'webhook:route:create', 'webhook:route:update', 'webhook:route:delete'] as $name) {
+        foreach (['webhook:endpoint:list', 'webhook:endpoint:show', 'webhook:endpoint:create', 'webhook:endpoint:update', 'webhook:endpoint:delete', 'webhook:event:list', 'webhook:event:show', 'webhook:event:payload', 'webhook:event:prune', 'webhook:route:list', 'webhook:route:show', 'webhook:route:create', 'webhook:route:update', 'webhook:route:delete'] as $name) {
             self::assertTrue($application->has($name), $name);
         }
     }
@@ -436,4 +436,5 @@ final class WebhookCommandsDatabaseTest extends KernelTestCase
 // - revised 2026-12-03 (webhook:route:* console twins against the database)
 // - revised 2026-12-03 (route maps compared with both sides sorted)
 // - revised 2026-12-03 (a source that is never enabled for the disabled-adapter case, gitlab is a shipped adapter now)
+// - revised 2026-12-08 (webhook:event:payload and webhook:event:prune registered)
 // - revised 2026-12-08 (classifier rate limit, route origin, attributes and status classifying in the console twins)

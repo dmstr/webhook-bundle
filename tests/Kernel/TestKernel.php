@@ -30,6 +30,7 @@ use Dmstr\Webhook\Process\ProcessEngineInterface;
 use Dmstr\Webhook\Process\Start\ProcessStartCatchUp;
 use Dmstr\Webhook\Process\Start\ProcessStarter;
 use Dmstr\Webhook\Reply\Gitlab\GitlabReplyClient;
+use Dmstr\Webhook\Retention\WebhookEventPruner;
 use Dmstr\Webhook\Tests\Support\FakeAnswerAgent;
 use Dmstr\Webhook\Tests\Support\FakeClassifierAgent;
 use Dmstr\Webhook\Tests\Support\FakeProcessEngine;
@@ -402,14 +403,14 @@ final class TestKernel extends Kernel implements CompilerPassInterface
             $container->getDefinition(GitlabReplyClient::class)->setPublic(true);
         }
         // The engine port, the starter (used by the message handler only),
-        // the catch-up (used by its command only) and the transports, so
-        // the tests can fetch them.
+        // the catch-up (used by its command only), the pruner and the
+        // transports, so the tests can fetch them.
         if ($container->hasAlias(ProcessEngineInterface::class)) {
             $container->getAlias(ProcessEngineInterface::class)->setPublic(true);
         }
         // The same for the answer worker, where it is registered, and the
         // handler registry of FlowableBundle's runner.
-        foreach ([ProcessStarter::class, ProcessStartCatchUp::class, self::TRANSPORT_SERVICE, self::HOST_TRANSPORT_SERVICE, AnswerHandler::class, ErrorAnswerHandler::class, AnswerJobSteps::class, GitlabAnswerReplyPort::class, ExternalWorkerHandlerRegistry::class, EventClassifier::class, ClassificationCatchUp::class] as $id) {
+        foreach ([ProcessStarter::class, ProcessStartCatchUp::class, WebhookEventPruner::class, self::TRANSPORT_SERVICE, self::HOST_TRANSPORT_SERVICE, AnswerHandler::class, ErrorAnswerHandler::class, AnswerJobSteps::class, GitlabAnswerReplyPort::class, ExternalWorkerHandlerRegistry::class, EventClassifier::class, ClassificationCatchUp::class] as $id) {
             if ($container->hasDefinition($id)) {
                 $container->getDefinition($id)->setPublic(true);
             }
@@ -706,4 +707,5 @@ final class TestKernel extends Kernel implements CompilerPassInterface
 // - revised 2026-12-05 (process start: variant with the bundle's default transport, public starter and transports)
 // - revised 2026-12-06 (process start catch-up: variant with a non-default window, public catch-up service)
 // - revised 2026-12-07 (answer worker: variants with the host's agent, with the adapter off and without the GitLab library; public answer services)
+// - revised 2026-12-08 (public pruner)
 // - revised 2026-12-08 (classifier worker: variant with the host's classifier agent, public classifier services)

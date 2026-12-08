@@ -6,8 +6,13 @@ declare(strict_types=1);
 
 namespace Dmstr\Webhook\Tests\Integration;
 
+use Dmstr\Webhook\Classifier\ClassifyEvent;
 use Dmstr\Webhook\Entity\WebhookEndpoint;
 use Dmstr\Webhook\Entity\WebhookRoute;
+use Dmstr\Webhook\Process\Start\StartProcess;
+use Dmstr\Webhook\Retention\PruneWebhookEvents;
+use Dmstr\Webhook\Retention\PruneWebhookEventsHandler;
+use Dmstr\Webhook\Retention\WebhookEventPruner;
 use Dmstr\Webhook\Secret\WebhookEndpointSecrets;
 use Dmstr\Webhook\Security\WebhookPermissions;
 use Dmstr\Webhook\Tests\Kernel\FilterAttributesTestAdapter;
@@ -39,7 +44,7 @@ use Symfony\Component\Validator\Validator\ValidatorInterface;
  * webhook controller, the log channel, the secret service, and the property
  * validation of an endpoint (secret format, IP allowlist, body cap, source
  * type), the route admin resource and the check of route filters against
- * the adapter declaration; exactly three permissions of the bundle.
+ * the adapter declaration; exactly five permissions of the bundle.
  */
 final class WebhookWiringTest extends KernelTestCase
 {
@@ -63,10 +68,31 @@ final class WebhookWiringTest extends KernelTestCase
         self::assertSame(60, $container->getParameter('dmstr_webhook.rate_limit'));
     }
 
+    /**
+     * The retention: the pruner with the configured default, a handler of
+     * {@see PruneWebhookEvents}, and no routing of that message by the
+     * bundle (the application routes it).
+     */
+    public function testTheRetentionIsWired(): void
+    {
+        $container = self::getContainer();
+
+        self::assertSame(WebhookEventPruner::DEFAULT_DAYS, $container->getParameter('dmstr_webhook.retention.days'));
+        $pruner = $container->get(WebhookEventPruner::class);
+        self::assertInstanceOf(WebhookEventPruner::class, $pruner);
+        self::assertSame(WebhookEventPruner::DEFAULT_DAYS, $pruner->defaultDays());
+        // The kernel's frozen clock: 90 days before 2026-11-27 10:00 UTC.
+        self::assertSame('2026-08-29T10:00:00+00:00', $pruner->cutoff()->format(\DATE_ATOM));
+        self::assertTrue($container->has(PruneWebhookEventsHandler::class));
+        // Only the bundle's own asynchronous messages are routed.
+        self::assertSame([StartProcess::class => WebhookBundle::TRANSPORT, ClassifyEvent::class => WebhookBundle::TRANSPORT], WebhookBundle::messengerConfig([])['routing']);
+        self::assertArrayNotHasKey(PruneWebhookEvents::class, WebhookBundle::messengerConfig([])['routing']);
+    }
+
     public function testPermissionsAreRegisteredAtTheTag(): void
     {
         self::assertSame('za7_core.permission', TestKernel::PERMISSION_TAG);
-        self::assertSame(['webhook:endpoint:manage', 'webhook:route:manage', 'webhook:event:read'], WebhookPermissions::ALL);
+        self::assertSame(['webhook:endpoint:manage', 'webhook:route:manage', 'webhook:event:read', 'webhook:event:read_payload', 'webhook:event:prune'], WebhookPermissions::ALL);
 
         $container = self::getContainer();
         $registered = $container->getParameter(TestKernel::PERMISSIONS_REGISTERED_PARAMETER);
@@ -74,10 +100,10 @@ final class WebhookWiringTest extends KernelTestCase
         foreach (WebhookPermissions::ALL as $permission) {
             self::assertContains($permission, $registered);
         }
-        // Exactly these three: the route resource brings no permission of
-        // its own.
+        // Exactly these five: the route resource brings no permission of
+        // its own; the payload and the prune operation have one each.
         self::assertSame(
-            ['webhook:endpoint:manage', 'webhook:event:read', 'webhook:route:manage'],
+            ['webhook:endpoint:manage', 'webhook:event:prune', 'webhook:event:read', 'webhook:event:read_payload', 'webhook:route:manage'],
             array_values(array_filter($registered, static fn (mixed $permission): bool => \is_string($permission) && str_starts_with($permission, 'webhook:'))),
         );
         self::assertSame(TestRoles::PERMISSIONS, $container->getParameter(TestKernel::PERMISSION_MAP_PARAMETER));
@@ -95,6 +121,9 @@ final class WebhookWiringTest extends KernelTestCase
             yield $permission.' editor' => [[TestRoles::EDITOR], $permission, false];
             yield $permission.' developer' => [[TestRoles::DEVELOPER], $permission, false];
             yield $permission.' webhook admin' => [[TestRoles::WEBHOOK_ADMIN], $permission, true];
+            // The event reader holds the list and the detail only: no
+            // payload, no prune.
+            yield $permission.' event reader' => [[TestRoles::EVENT_READER], $permission, WebhookPermissions::EVENT_READ === $permission];
             yield $permission.' admin' => [[TestRoles::ADMIN], $permission, true];
         }
     }
@@ -145,6 +174,9 @@ final class WebhookWiringTest extends KernelTestCase
         self::assertContains('/api/admin/webhook_endpoints/{id}.{_format}', $paths);
         self::assertContains('/api/admin/webhook_events.{_format}', $paths);
         self::assertContains('/api/admin/webhook_events/{id}.{_format}', $paths);
+        // The custom operations: route name = operation name, no format suffix.
+        self::assertSame('/api/admin/webhook_events/{id}/payload', $paths['webhook_event_payload'] ?? null);
+        self::assertSame('/api/admin/webhook_events/prune', $paths['webhook_event_prune'] ?? null);
         self::assertContains('/api/admin/webhook_routes.{_format}', $paths);
         self::assertContains('/api/admin/webhook_routes/{id}.{_format}', $paths);
         foreach ($routes as $name => $route) {
@@ -152,12 +184,14 @@ final class WebhookWiringTest extends KernelTestCase
             self::assertStringNotContainsString('WebhookController', (string) $route->getDefault('_controller'), $name);
         }
 
-        // The event resource is read-only; the route resource has the
-        // same operations as the endpoint resource.
+        // The event resource is read-only except for the prune operation;
+        // the route resource has the same operations as the endpoint
+        // resource.
         $routeMethods = [];
         foreach ($routes as $name => $route) {
             if (str_starts_with($route->getPath(), '/api/admin/webhook_events')) {
-                self::assertSame(['GET'], $route->getMethods(), $name);
+                $prune = 'webhook_event_prune' === $name;
+                self::assertSame([$prune ? 'POST' : 'GET'], $route->getMethods(), $name);
             }
             if (str_starts_with($route->getPath(), '/api/admin/webhook_routes')) {
                 $routeMethods = [...$routeMethods, ...$route->getMethods()];
@@ -363,3 +397,5 @@ final class WebhookWiringTest extends KernelTestCase
 // - revised 2026-12-03 (GitLab adapter enabled in the test kernel)
 // - revised 2026-12-03 (a source that is never enabled for the disabled-adapter case, gitlab is a shipped adapter now)
 // - revised 2026-12-03 (Basecamp 4 adapter enabled in the test kernel)
+// - revised 2026-12-08 (five permissions, event reader, payload and prune routes)
+// - revised 2026-12-08 (the bundle routes ClassifyEvent besides StartProcess, never PruneWebhookEvents)

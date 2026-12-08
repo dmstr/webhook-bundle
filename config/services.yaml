@@ -75,6 +75,12 @@ services:
             - '../src/Process/Start/ProcessStartVariables.php'
             - '../src/Process/Start/ProcessStartOutcome.php'
             - '../src/Process/Start/ProcessStartCatchUpResult.php'
+            # Retention: the message and the result of a prune run; services
+            # are the pruner and the message handler.
+            - '../src/Retention/PruneWebhookEvents.php'
+            - '../src/Retention/WebhookEventPruneResult.php'
+            # Input and output objects of the API operations.
+            - '../src/Dto/'
 
     # Sliding-window counters of the endpoint rate limit, in the cache pool
     # `cache.rate_limiter` of FrameworkBundle (configure a shared adapter such
@@ -115,6 +121,15 @@ services:
             $minAgeSeconds: '%dmstr_webhook.catch_up.min_age%'
             $maxAgeSeconds: '%dmstr_webhook.catch_up.max_age%'
 
+    # The deletion of events beyond the retention (public API, the
+    # application schedules it through the message PruneWebhookEvents): the
+    # clock as for the starter, the default retention from the
+    # configuration `dmstr_webhook.retention.days`.
+    Dmstr\Webhook\Retention\WebhookEventPruner:
+        arguments:
+            $clock: '@?clock'
+            $defaultDays: '%dmstr_webhook.retention.days%'
+
     # Announces the permissions this bundle checks to the permission voter of
     # the host application (container tag, plain strings; the application maps
     # them to roles).
@@ -123,6 +138,8 @@ services:
             - { name: za7_core.permission, permission: !php/const Dmstr\Webhook\Security\WebhookPermissions::ENDPOINT_MANAGE }
             - { name: za7_core.permission, permission: !php/const Dmstr\Webhook\Security\WebhookPermissions::ROUTE_MANAGE }
             - { name: za7_core.permission, permission: !php/const Dmstr\Webhook\Security\WebhookPermissions::EVENT_READ }
+            - { name: za7_core.permission, permission: !php/const Dmstr\Webhook\Security\WebhookPermissions::EVENT_READ_PAYLOAD }
+            - { name: za7_core.permission, permission: !php/const Dmstr\Webhook\Security\WebhookPermissions::EVENT_PRUNE }
 # - revised 2026-11-27 (intake: value object excludes, rate limiter storage)
 # - revised 2026-11-30 (clock of the Standard Webhooks parser)
 # - revised 2026-12-03 (rate limiter: shared SlidingWindowLimiter service)
@@ -135,4 +152,5 @@ services:
 # - revised 2026-12-05 (process start: value objects excluded from discovery, clock of the starter)
 # - revised 2026-12-06 (process start catch-up: result excluded from discovery, clock and window of the service)
 # - revised 2026-12-07 (answer ports: src/Answer/ excluded from discovery)
+# - revised 2026-12-08 (retention: pruner, excluded value objects and DTOs, permissions of the payload and prune operations)
 # - revised 2026-12-08 (classifier: src/Classifier/ excluded from discovery)

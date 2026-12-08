@@ -9,8 +9,10 @@ namespace Dmstr\Webhook\Tests\Unit\Entity;
 use ApiPlatform\Metadata\ApiResource;
 use ApiPlatform\Metadata\Get;
 use ApiPlatform\Metadata\GetCollection;
+use Dmstr\Webhook\Dto\WebhookEventPayload;
 use Dmstr\Webhook\Entity\WebhookEndpoint;
 use Dmstr\Webhook\Entity\WebhookEvent;
+use Dmstr\Webhook\Retention\WebhookEventPruneResult;
 use Dmstr\Webhook\Tests\Support\InMemoryWebhookStore;
 use Doctrine\DBAL\Types\Types;
 use Doctrine\ORM\Mapping\Column;
@@ -99,7 +101,9 @@ final class WebhookEventClassifierTest extends TestCase
 
     /**
      * The list uses the resource's groups (list only), the item adds the
-     * item group: `attributes` appears in the item response only.
+     * item group: `attributes` appears in the item response only. The
+     * payload and the prune operation keep their own groups, without the
+     * item group.
      */
     public function testOnlyTheItemOperationAddsTheItemGroup(): void
     {
@@ -108,16 +112,17 @@ final class WebhookEventClassifierTest extends TestCase
         $resource = $attributes[0]->newInstance();
         self::assertSame(['groups' => [WebhookEvent::GROUP_LIST]], $resource->getNormalizationContext());
 
-        $operations = iterator_to_array($resource->getOperations() ?? []);
-        self::assertCount(2, $operations);
-        foreach ($operations as $operation) {
-            if ($operation instanceof GetCollection) {
-                self::assertNull($operation->getNormalizationContext(), 'the list keeps the resource groups');
-            } else {
-                self::assertInstanceOf(Get::class, $operation);
-                self::assertSame(['groups' => [WebhookEvent::GROUP_LIST, WebhookEvent::GROUP_ITEM]], $operation->getNormalizationContext());
-            }
+        $contexts = [];
+        foreach ($resource->getOperations() ?? [] as $operation) {
+            $key = $operation instanceof GetCollection ? 'list' : ($operation->getName() ?? ($operation instanceof Get ? 'item' : get_debug_type($operation)));
+            $contexts[$key] = $operation->getNormalizationContext();
         }
+        self::assertSame([
+            'list' => null,
+            'item' => ['groups' => [WebhookEvent::GROUP_LIST, WebhookEvent::GROUP_ITEM]],
+            'webhook_event_payload' => ['groups' => [WebhookEventPayload::GROUP]],
+            'webhook_event_prune' => ['groups' => [WebhookEventPruneResult::GROUP]],
+        ], $contexts, 'the list keeps the resource groups, only the item adds the item group');
     }
 
     public function testTheClassifierRateLimitIsModelledLikeTheActorRateLimit(): void
@@ -191,3 +196,5 @@ final class WebhookEventClassifierTest extends TestCase
         return [] === $attributes ? null : $attributes[0]->newInstance()->groups;
     }
 }
+
+// - revised 2026-12-08 (the payload and prune operations of 0.6.0 keep their own groups)

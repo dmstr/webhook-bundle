@@ -42,7 +42,7 @@ use Symfony\Component\DependencyInjection\ContainerBuilder;
  *  - {@see ClassificationCatchUp} gets `$classifierAvailable: true`, so the
  *    catch-up dispatches `classifying` events again.
  * Otherwise the worker services are removed and both flags stay false: the
- * intake ignores such an event with `no_route` (as in 0.5.0), and the
+ * intake ignores such an event with `no_route` (as before 0.7.0), and the
  * catch-up only expires old `classifying` events. A host's own definition
  * or alias of {@see ClassifierAgentInterface} is never touched.
  *

@@ -34,7 +34,7 @@ use Symfony\Component\DependencyInjection\Reference;
  * - Without a {@see ClassifierAgentInterface} service the worker services
  *   are removed and the intake and the catch-up keep
  *   `$classifierAvailable: false` (an endpoint with an agent ignores with
- *   `no_route`, as in 0.5.0); the catch-up of the classification stays.
+ *   `no_route`, as before 0.7.0); the catch-up of the classification stays.
  * - With a host's alias or definition of the port they stay and both flags
  *   are true; the host's service is never touched.
  * - `dmstr_webhook.classifier.claim_lease` (default 300, at least 1, below

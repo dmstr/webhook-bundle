@@ -48,6 +48,10 @@ use Symfony\Component\Uid\Uuid;
  *   BPMN error at it with the category in `error`; the error answer then
  *   posts one note and ends the event `failed` with the category in `reason`
  *   and `error`.
+ * - The event of a waiting process instance was deleted (e.g. by the
+ *   retention, {@see \Dmstr\Webhook\Retention\WebhookEventPruner}): the
+ *   answer task and the error answer both end with `complete`, without a
+ *   post, an agent run or a retry, so the instance ends instead of waiting.
  *
  * Endpoints carry the slug prefix {@see self::PREFIX} and are removed by SQL
  * with their events ({@see TestDatabase::removeEndpoints()}); the reply
@@ -207,6 +211,28 @@ final class AnswerWorkerDatabaseTest extends KernelTestCase
         self::assertNull($row['answer_claimed_at']);
     }
 
+    public function testTheJobsOfADeletedEventCompleteWithoutPostOrRetry(): void
+    {
+        $eventId = $this->startedEvent();
+        $this->dbal()->delete(WebhookEvent::TABLE, ['id' => Uuid::fromString($eventId)], ['id' => 'uuid']);
+        self::assertFalse($this->dbal()->fetchOne('SELECT 1 FROM webhook_event WHERE id = ?', [Uuid::fromString($eventId)], ['uuid']));
+
+        $answer = $this->handler()->handle(self::job(AnswerProcess::ANSWER_TOPIC, $eventId));
+
+        self::assertSame(ExternalWorkerOutcome::KIND_COMPLETE, $answer->kind);
+        self::assertSame([], $answer->variables);
+        self::assertSame([], $this->agent->requests, 'no agent run');
+        self::assertSame([], $this->gitlab->requests, 'nothing posted');
+
+        $errorAnswer = $this->errorHandler()->handle(self::job(AnswerProcess::ERROR_ANSWER_TOPIC, $eventId));
+
+        self::assertSame(ExternalWorkerOutcome::KIND_COMPLETE, $errorAnswer->kind);
+        self::assertSame([], $errorAnswer->variables);
+        self::assertSame([], $this->agent->requests, 'no agent run');
+        self::assertSame([], $this->gitlab->requests, 'nothing posted');
+        self::assertFalse($this->dbal()->fetchOne('SELECT 1 FROM webhook_event WHERE id = ?', [Uuid::fromString($eventId)], ['uuid']), 'nothing written back');
+    }
+
     private function handler(): AnswerHandler
     {
         $handler = self::getContainer()->get(AnswerHandler::class);
@@ -297,3 +323,5 @@ final class AnswerWorkerDatabaseTest extends KernelTestCase
         static::ensureKernelShutdown();
     }
 }
+
+// - revised 2026-12-08 (jobs of a deleted event)

@@ -40,6 +40,7 @@ use Dmstr\Webhook\Process\Start\ProcessStartCatchUp;
 use Dmstr\Webhook\Process\Start\ProcessStarter;
 use Dmstr\Webhook\Process\Start\StartProcess;
 use Dmstr\Webhook\Reply\Gitlab\GitlabReplyClient;
+use Dmstr\Webhook\Retention\WebhookEventPruner;
 use Gitlab\Client as GitlabClient;
 use Symfony\Component\Config\Definition\Configurator\DefinitionConfigurator;
 use Symfony\Component\DependencyInjection\ChildDefinition;
@@ -62,7 +63,16 @@ use function Symfony\Component\DependencyInjection\Loader\Configurator\tagged_it
  *    and masked in every response ({@see Secret\WebhookEndpointSecrets});
  *  - the event entity with its read-only admin list
  *    (`/api/admin/webhook_events`, permission `webhook:event:read`), the
- *    payload excluded from every serialization group;
+ *    payload excluded from every serialization group; the payload of one
+ *    event only through its own operation
+ *    (`GET /api/admin/webhook_events/{id}/payload`, permission
+ *    `webhook:event:read_payload`, console twin `webhook:event:payload`);
+ *  - the retention of events ({@see WebhookEventPruner}): the deletion of
+ *    events received before the retention, through
+ *    `POST /api/admin/webhook_events/prune` (permission
+ *    `webhook:event:prune`), the console twin `webhook:event:prune` and the
+ *    message {@see Retention\PruneWebhookEvents}, which the bundle does not
+ *    route (the application routes and schedules it);
  *  - the migrations of both tables (namespace `Dmstr\Webhook\Migrations`);
  *  - the permissions of {@see Security\WebhookPermissions}, announced at the
  *    container tag `za7_core.permission`;
@@ -150,6 +160,10 @@ use function Symfony\Component\DependencyInjection\Loader\Configurator\tagged_it
  *    The bundle ships no schedule: the application runs
  *    {@see ProcessStartCatchUp::run()} itself (e.g. from a Scheduler
  *    message handler).
+ *  - `retention.days`: how many days events are kept by default
+ *    ({@see WebhookEventPruner}), at least 1 and at most
+ *    {@see WebhookEventPruner::MAX_DAYS}, 90 by default. Parameter
+ *    `dmstr_webhook.retention.days`.
  *  - `answer.claim_lease`, `answer.max_attempts`, `answer.retry_delay`,
  *    `answer.tool_project_arguments`: the settings of the answer worker,
  *    bound to the arguments of the same name of {@see AnswerHandler} (and
@@ -278,6 +292,18 @@ final class WebhookBundle extends AbstractBundle
                         ->end()
                     ->end()
                 ->end()
+                ->arrayNode('retention')
+                    ->info('Retention of webhook events (WebhookEventPruner, command webhook:event:prune, message PruneWebhookEvents).')
+                    ->addDefaultsIfNotSet()
+                    ->children()
+                        ->integerNode('days')
+                            ->info('Default retention in days: a prune run deletes every event received before now minus this many days, whatever its status and endpoint.')
+                            ->min(1)
+                            ->max(WebhookEventPruner::MAX_DAYS)
+                            ->defaultValue(WebhookEventPruner::DEFAULT_DAYS)
+                        ->end()
+                    ->end()
+                ->end()
                 ->arrayNode('answer')
                     ->info('Settings of the answer worker (external worker handlers of the topics webhook-answer and webhook-error-answer).')
                     ->addDefaultsIfNotSet()
@@ -380,7 +406,7 @@ final class WebhookBundle extends AbstractBundle
     }
 
     /**
-     * @param array{adapters: array<string, bool>, body_cap: int, rate_limit: int, catch_up: array{min_age: int, max_age: int}, classifier: array{claim_lease: int}, answer: array{claim_lease: int, max_attempts: int, retry_delay: int, tool_project_arguments: array<string, string>}} $config
+     * @param array{adapters: array<string, bool>, body_cap: int, rate_limit: int, catch_up: array{min_age: int, max_age: int}, classifier: array{claim_lease: int}, retention: array{days: int}, answer: array{claim_lease: int, max_attempts: int, retry_delay: int, tool_project_arguments: array<string, string>}} $config
      */
     public function loadExtension(array $config, ContainerConfigurator $container, ContainerBuilder $builder): void
     {
@@ -394,7 +420,8 @@ final class WebhookBundle extends AbstractBundle
             ->set('dmstr_webhook.body_cap', $config['body_cap'])
             ->set('dmstr_webhook.rate_limit', $config['rate_limit'])
             ->set('dmstr_webhook.catch_up.min_age', $config['catch_up']['min_age'])
-            ->set('dmstr_webhook.catch_up.max_age', $config['catch_up']['max_age']);
+            ->set('dmstr_webhook.catch_up.max_age', $config['catch_up']['max_age'])
+            ->set('dmstr_webhook.retention.days', $config['retention']['days']);
 
         $builder->registerAttributeForAutoconfiguration(
             AsWebhookAdapter::class,
@@ -662,6 +689,7 @@ final class WebhookBundle extends AbstractBundle
 // - revised 2026-12-05 (process start: Messenger transport and routing prepended, class doc)
 // - revised 2026-12-06 (process start catch-up: configuration of its window)
 // - revised 2026-12-07 (answer worker: configuration node, conditional registration of handlers, reply port and Neuron agent)
+// - revised 2026-12-08 (retention: configuration of the default retention, class doc of the payload and prune operations)
 // - revised 2026-12-08 (classifier worker: configuration node, Messenger routing of the classify message, conditional registration, catch-up)
 // - revised 2026-12-08 (Neuron classifier agent as the default classifier port)
 // - revised 2026-12-08 (classifier failure listener: clock and claim lease)

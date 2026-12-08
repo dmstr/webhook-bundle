@@ -22,13 +22,23 @@ final class WebhookPermissions
     /** The admin API of the routes (later stage). */
     public const string ROUTE_MANAGE = 'webhook:route:manage';
 
-    /** The read-only admin API `/api/admin/webhook_events`. */
+    /** The read-only admin API `/api/admin/webhook_events` (list and detail, never the payload). */
     public const string EVENT_READ = 'webhook:event:read';
+
+    /** The raw payload of one event, `GET /api/admin/webhook_events/{id}/payload`. */
+    public const string EVENT_READ_PAYLOAD = 'webhook:event:read_payload';
+
+    /** The deletion of events beyond the retention, `POST /api/admin/webhook_events/prune`. */
+    public const string EVENT_PRUNE = 'webhook:event:prune';
 
     /** @var list<string> */
     public const array ALL = [
         self::ENDPOINT_MANAGE,
         self::ROUTE_MANAGE,
         self::EVENT_READ,
+        self::EVENT_READ_PAYLOAD,
+        self::EVENT_PRUNE,
     ];
 }
+
+// - revised 2026-12-08 (permissions of the payload operation and of the prune operation)

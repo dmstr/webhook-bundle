@@ -12,6 +12,7 @@ use Dmstr\Webhook\Classifier\ClassificationFailedException;
 use Dmstr\Webhook\Classifier\ClassificationFailureListener;
 use Dmstr\Webhook\Classifier\ClassifierMessageBuilder;
 use Dmstr\Webhook\Classifier\ClassifyEvent;
+use Dmstr\Webhook\Classifier\EventClassifier;
 use Dmstr\Webhook\Entity\WebhookEvent;
 use Dmstr\Webhook\Intake\EventStore;
 use Dmstr\Webhook\Intake\WebhookIntake;
@@ -50,7 +51,10 @@ use Symfony\Component\Uid\Uuid;
  * with no note text in an exception, a stamp or the log file, unless
  * another attempt holds a live claim when the last retry fails (then the
  * event stays `classifying` for that attempt); the catch-up dispatches a
- * lost classification again and expires an old one.
+ * lost classification again and expires an old one. An event deleted
+ * meanwhile (e.g. by the retention, {@see \Dmstr\Webhook\Retention\WebhookEventPruner})
+ * is nothing to do: before the claim, during the model call and in the
+ * last failed attempt, without a retry, a start or a write.
  *
  * Endpoints carry the slug prefix {@see self::PREFIX} and are removed by SQL
  * with their routes and events; the connections carry the name prefix
@@ -270,6 +274,69 @@ final class ClassifierWorkerDatabaseTest extends KernelTestCase
         self::assertSame(WebhookEvent::STATUS_CLASSIFYING, $this->event($eventId)['status']);
     }
 
+    public function testAnEventDeletedBeforeOrDuringItsClassificationIsNothingToDo(): void
+    {
+        $this->endpoint('deleted');
+        $this->route('deleted', 'bugs', 0);
+        $before = $this->receive('deleted', '@'.GitlabFixtures::BOT_HANDLE.' first', 'note-merge-request-mention');
+        $during = $this->receive('deleted', '@'.GitlabFixtures::BOT_HANDLE.' second', 'note-issue-mention');
+        self::assertSame([$before, $during], $this->sentClassifications());
+        // Deleted before its message is handled.
+        $this->delete($before);
+        // Deleted while the agent answers.
+        $this->agent->onCall = function () use ($during): void {
+            $this->delete($during);
+        };
+        $this->agent->script(ClassifierAgentResult::chosen('bugs'));
+
+        $this->drain->run();
+
+        self::assertSame([], $this->drain->failures, 'no exception, so no retry');
+        self::assertSame(1, $this->agent->calls(), 'only the event that still existed reached the agent');
+        self::assertFalse($this->exists($before));
+        self::assertFalse($this->exists($during));
+        self::assertSame(0, $this->engine->calls(), 'no process start');
+        self::assertSame([], $this->drain->sentEventIds(), 'no start message');
+        self::assertSame([$before, $during], $this->sentClassifications(), 'no classification dispatched again');
+        $log = $this->log();
+        self::assertStringContainsString(EventClassifier::NOTHING_TO_DO_MESSAGE, $log);
+        self::assertStringContainsString(EventClassifier::NOT_RECORDED_MESSAGE, $log);
+
+        // The catch-up finds neither.
+        $this->drain->advance(600);
+        $result = $this->catchUp()->run();
+        self::assertSame(0, $result->classification->selected);
+        self::assertSame(0, $result->classification->expired);
+    }
+
+    public function testAnEventDeletedDuringItsLastFailedAttemptIsLeftAlone(): void
+    {
+        $this->endpoint('deleted-failing');
+        $this->route('deleted-failing', 'bugs', 0);
+        $eventId = $this->receive('deleted-failing', '@'.GitlabFixtures::BOT_HANDLE.' hello');
+        for ($i = 0; $i < 4; ++$i) {
+            $this->agent->throwNext(new \RuntimeException('agent down'));
+        }
+        $this->agent->onCall = function () use ($eventId): void {
+            if (4 === $this->agent->calls()) {
+                $this->delete($eventId);
+            }
+        };
+
+        for ($attempt = 0; $attempt < 6 && \count($this->drain->failures) < 4; ++$attempt) {
+            $this->drain->run();
+            $this->drain->advance(60);
+        }
+
+        self::assertSame(4, $this->agent->calls());
+        self::assertCount(4, $this->drain->failures);
+        self::assertFalse($this->drain->failures[3]['willRetry'], 'the last retry failed');
+        self::assertFalse($this->exists($eventId), 'nothing written back');
+        $log = $this->log();
+        self::assertStringNotContainsString(ClassificationFailureListener::NOT_SET_MESSAGE, $log);
+        self::assertStringNotContainsString('Webhook classification given up', $log, 'no event to give up');
+    }
+
     /** A GitLab endpoint in the mode `process` with the classifier agent and a Flowable connection. */
     private function endpoint(string $name): void
     {
@@ -393,6 +460,25 @@ final class ClassifierWorkerDatabaseTest extends KernelTestCase
         return $row;
     }
 
+    /** Deletes an event as a prune does. */
+    private function delete(string $eventId): void
+    {
+        $this->dbal()->delete(WebhookEvent::TABLE, ['id' => Uuid::fromString($eventId)], ['id' => 'uuid']);
+    }
+
+    private function exists(string $eventId): bool
+    {
+        return false !== $this->dbal()->fetchOne('SELECT 1 FROM webhook_event WHERE id = ?', [Uuid::fromString($eventId)], ['uuid']);
+    }
+
+    /** The log file written since the start of the test. */
+    private function log(): string
+    {
+        clearstatcache();
+
+        return is_file($this->logFile) ? (string) file_get_contents($this->logFile, false, null, $this->logOffset) : '';
+    }
+
     /** The marker of the note text is nowhere: not in an exception, a stamp of the transport or the log file. */
     private function assertNoMarker(): void
     {
@@ -470,3 +556,4 @@ final class ClassifierWorkerDatabaseTest extends KernelTestCase
 }
 
 // - revised 2026-12-08 (the last failure leaves an event with a live claim to that attempt)
+// - revised 2026-12-08 (an event deleted before, during and in the last failed attempt of its classification)

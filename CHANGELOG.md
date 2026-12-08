@@ -4,9 +4,9 @@
 
 All notable changes to this bundle. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/) and come from the Git tags.
 
-## [0.6.0] - Unreleased
+## [0.7.0] - Unreleased
 
-Events no route rule matches can be routed by a classifier: in the mode `process`, an event that no active route rule matches, on an endpoint that names a classifier agent (`classifierAgent`, a field that existed since 0.1.0 without effect), becomes `classifying` instead of `ignored` with `no_route` when a classifier is available in the container. The intake consumes the endpoint's classifier budget and queues one message; a worker on the transport `webhook` asks the agent once, with one delimited user message, which of the endpoint's active routes fits, and then routes the event (`routed`, `routeOrigin` `classifier`, the unchanged process start follows) or ignores it with a reason of its own. Rules keep precedence. Without a classifier, without an agent on the endpoint, and in the mode `handler`, behaviour is as in 0.5.0. Action is needed on upgrade: a migration, and a check of the endpoints whose `classifierAgent` is already set. No public API breaks, but the event status and the ignore reason have new values (see Upgrade notes).
+Events no route rule matches can be routed by a classifier: in the mode `process`, an event that no active route rule matches, on an endpoint that names a classifier agent (`classifierAgent`, a field that existed since 0.1.0 without effect), becomes `classifying` instead of `ignored` with `no_route` when a classifier is available in the container. The intake consumes the endpoint's classifier budget and queues one message; a worker on the transport `webhook` asks the agent once, with one delimited user message, which of the endpoint's active routes fits, and then routes the event (`routed`, `routeOrigin` `classifier`, the unchanged process start follows) or ignores it with a reason of its own. Rules keep precedence. Without a classifier, without an agent on the endpoint, and in the mode `handler`, behaviour is as in 0.6.0. Action is needed on upgrade: a migration, and a check of the endpoints whose `classifierAgent` is already set. No public API breaks, but the event status and the ignore reason have new values (see Upgrade notes).
 
 Upgrade notes:
 
@@ -21,10 +21,11 @@ Upgrade notes:
   ORDER BY slug;
   ```
 
-- `route_origin` is null for every event routed before 0.6.0; there is no backfill. Events routed from now on carry `rule` or `classifier`.
-- The intake now stores the adapter's filter attributes of every new event of an endpoint in the mode `process` (`attributes`, null in the mode `handler` and when the adapter reports none), once at the insert. They are identifiers and values of the source, never the note text, but they may contain personal data of the source (e.g. a project path that holds a user name). They are shown only in the item response of `/api/admin/webhook_events/{id}` (permission `webhook:event:read`) and in `webhook:event:show`, and are deleted with the event. Events stored before 0.6.0 have none.
+- `route_origin` is null for every event routed before 0.7.0; there is no backfill. Events routed from now on carry `rule` or `classifier`.
+- The intake now stores the adapter's filter attributes of every new event of an endpoint in the mode `process` (`attributes`, null in the mode `handler` and when the adapter reports none), once at the insert. They are identifiers and values of the source, never the note text, but they may contain personal data of the source (e.g. a project path that holds a user name). They are shown only in the item response of `/api/admin/webhook_events/{id}` (permission `webhook:event:read`) and in `webhook:event:show`, and are deleted with the event, also by the retention prune of 0.6.0. Events stored before 0.7.0 have none.
 - New configuration validation: `dmstr_webhook.classifier.claim_lease` (default 300 seconds) must be below `dmstr_webhook.catch_up.max_age`, or the container build fails. With the default lease no existing configuration is affected, because `catch_up.max_age` must already exceed 600 seconds; it matters only when the lease is raised.
 - An application that routes the bundle's Messenger messages itself (e.g. `StartProcess` to a transport other than `webhook`) must also route `Dmstr\Webhook\Classifier\ClassifyEvent`; the bundle prepends its routing to `webhook`. The classification shares the transport, its retry strategy and its workers with the process start, so a slow model provider delays the process starts consumed by the same worker.
+- The retention of 0.6.0 deletes `classifying` events like events of every other status. A `ClassifyEvent` message, a classification attempt, the failure listener and the catch-up of an event deleted meanwhile find no row and do nothing: no model call (or, during the call, no write and no process start), no exception, no retry.
 - Clients that switch over the event status or the ignore reason must know the new values: the status `classifying` (not terminal) and the reasons `classifier_no_route`, `classifier_unknown_route`, `classifier_invalid_answer`, `classifier_failed`, `classifier_unavailable`, `classifier_rate_limited` and `classifier_expired`.
 - The event has the new fields `routeOrigin` and `classifyClaimedAt` in the list and the item, and `attributes` in the item response only; the endpoint has `classifierRateLimit`.
 - Optional, to classify: provide a classifier. Either install `dmstr/neuron-ai-bundle` 0.3 (suggested, never required) and register its bundle in the kernel, so the bundle registers `Classifier\Agent\Neuron\NeuronClassifierAgent` (its agent needs a published version with the `responseSchema` documented in the README), or define or alias the service `Dmstr\Webhook\Classifier\Agent\ClassifierAgentInterface` yourself (it wins). Then set `classifierAgent` on the endpoints; the field is not checked when saved, and an unknown agent shows only as `classifier_unavailable`.
@@ -44,8 +45,8 @@ Upgrade notes:
 - The migration `Dmstr\Webhook\Migrations\Version20261208093500` (Schema API, portable) with the columns of these fields.
 - `EventStore` methods of the classification, each one conditional statement: `markClassifying()` (`received` → `classifying`), `claimClassification()`, `releaseClassification()`, `routeClassified()` (`classifying` → `routed`), `ignoreClassified()` (`classifying` → `ignored`), and the selections `classifyCatchUpCandidates()`, `expiredClassifications()` and `classificationCandidate()`.
 - Console: `--classifier-rate-limit` of `webhook:endpoint:create` and `webhook:endpoint:update`, the row `classifierRateLimit` of `webhook:endpoint:show`, the rows `routeOrigin` and `attributes` of `webhook:event:show`; `webhook:event:list --status=classifying`.
-- Kernel variant and test support for the classifier: the host's own classifier `tests/Support/FakeClassifierAgent.php` (variant `ENV_CLASSIFIER`), `ClassifierHarness` and `TravellingLimiterStorage`. `NeuronClassifierAgent` is not run in this repository's workflow, where `dmstr/neuron-ai-bundle` is not installed; only its answer mapping and its registration are tested.
-- README section on the classifier fallback: registration, endpoint setup, life cycle, user message, answer schema and mapping, reasons, rate limit, idempotence and catch-up, own classifier, logging and limits (prompt injection, shared transport, test gap); upgrade from 0.5.x.
+- Kernel variant and test support for the classifier: the host's own classifier `tests/Support/FakeClassifierAgent.php` (variant `ENV_CLASSIFIER`), `ClassifierHarness` and `TravellingLimiterStorage`; a database test that an event deleted before, during or in the last failed attempt of its classification is nothing to do. `NeuronClassifierAgent` is not run in this repository's workflow, where `dmstr/neuron-ai-bundle` is not installed; only its answer mapping and its registration are tested.
+- README section on the classifier fallback: registration, endpoint setup, life cycle, user message, answer schema and mapping, reasons, rate limit, idempotence and catch-up, own classifier, logging and limits (prompt injection, shared transport, test gap); upgrade from 0.6.x.
 
 ### Changed
 
@@ -57,6 +58,35 @@ Upgrade notes:
 - `config/services.yaml` excludes `src/Classifier/` from resource discovery; `WebhookBundle::loadClassifier()` registers its services explicitly.
 - `dmstr/neuron-ai-bundle` now also provides the default classifier.
 
+## [0.6.0] - 2026-12-08
+
+Events can be deleted after a retention, and the raw payload of one event can be read: a prune deletes every event received before now minus the retention (`dmstr_webhook.retention.days`, default 90), whatever its status and endpoint, in small batches, through an admin operation, a console command or a Messenger message that the application schedules; a new operation and its console twin deliver the payload of one event, behind a permission of its own. The bundle deletes nothing by itself. Action is needed on upgrade: the two new permissions must be mapped. No migration, no new Composer dependency, no public API breaks.
+
+Upgrade notes:
+
+- No migration: the schema is unchanged.
+- Map the new permissions `webhook:event:read_payload` and `webhook:event:prune` in the same change as the upgrade. A host application whose permission map must name every permission announced at the tag `za7_core.permission` does not build its container until both are mapped. `webhook:event:read` grants neither, so readers of the event list do not see payloads or delete events.
+- Optional: set `dmstr_webhook.retention.days` (1 to 36500, default 90).
+- Nothing is deleted until the application runs a prune. Route `Dmstr\Webhook\Retention\PruneWebhookEvents` to a transport of the application and schedule it (e.g. a daily `RecurringMessage` of Symfony Scheduler; a recurring message is handled in the scheduler's worker, where the Messenger routing does not apply, so wrap it in `RedispatchMessage` to move the run to another transport), or run `webhook:event:prune` from a cron.
+- Before the first prune of a large table: dry run first, then staggered runs with a decreasing retention (e.g. 365, 180, 90 days), watching the binary log and the disk, on a worker rather than in an HTTP request. On MySQL a row-based binlog records every deleted row with its payload (up to 1 MiB).
+- After its event is deleted, a re-delivery of the same delivery is a new event: in the mode `handler` it is handed to the delivery handlers again, in the mode `process` it is routed and queued for a process start again. A prune also deletes `started` events whose process instance still waits at the answer task; the answer worker then completes those jobs without a post or a retry. Keep the retention above both windows.
+
+### Added
+
+- `Retention\WebhookEventPruner` (`prune(?int $days = null, bool $dryRun = false): WebhookEventPruneResult`, `cutoff()`, `defaultDays()`; `DEFAULT_DAYS` 90, `MAX_DAYS` 36500, `BATCH_SIZE` 100): deletes every event with `received_at` strictly before the cutoff, now (the optional `clock` service) minus the retention, in batches of 100 ids, each `DELETE` its own autocommit statement; the dry run counts with the same cutoff and deletes nothing. DBAL query builder, ids bound as `uuid`, portable between PostgreSQL and MySQL 8. One `info` line per run on the channel `webhook` with counts only.
+- `Retention\WebhookEventPruneResult` (`days`, `before`, `deleted`, `dryRun`).
+- The message `Retention\PruneWebhookEvents` (`?int $days = null`) with its handler `Retention\PruneWebhookEventsHandler`; the bundle neither routes nor schedules it.
+- The operation `POST /api/admin/webhook_events/prune` (`webhook_event_prune`, permission `webhook:event:prune`, status 200), input `Dto\WebhookEventPruneInput` (`days` 1 to 36500, `dryRun`; unknown keys and wrong types 400, `days` out of range 422), output `WebhookEventPruneResult`, run synchronously in the request (`State\WebhookEventPruneProcessor`).
+- The operation `GET /api/admin/webhook_events/{id}/payload` (`webhook_event_payload`, permission `webhook:event:read_payload`, its own security checked before the read), output `Dto\WebhookEventPayload` (`id`, `payload` as the raw string, up to 1 MiB, not necessarily JSON) through `State\WebhookEventPayloadProvider`; an unknown or invalid id is 404 without payload text. List and detail of `webhook_events` and the OpenAPI schema of `WebhookEvent` stay without the payload.
+- The console commands `webhook:event:payload <id>` (the raw payload alone on stdout; an unknown or invalid id on stderr, exit code 1) and `webhook:event:prune [--days=N] [--dry-run] [--async]` (`--async` dispatches `PruneWebhookEvents`; `--async --dry-run` is rejected).
+- The permissions `WebhookPermissions::EVENT_READ_PAYLOAD` (`webhook:event:read_payload`) and `WebhookPermissions::EVENT_PRUNE` (`webhook:event:prune`), announced at the tag `za7_core.permission`; `WebhookPermissions::ALL` has five entries.
+- The configuration key `dmstr_webhook.retention.days` (1 to 36500, default 90) and the container parameter of the same name.
+- Tests: the pruner against the database on both platforms and without database, the operations' permission gates and input validation, the console twins, and a database test that the answer jobs of a deleted event complete without a post or a retry. The test roles gain `ROLE_WEBHOOK_EVENT_READER` (`webhook:event:read` only).
+- README sections on the retention (operation, command, message, scheduling, consequences, first run on a large table) and on the payload of one event, a quick start for a standalone application with its own permission voter, and the upgrade from 0.5.x.
+
+### Changed
+
+- `config/services.yaml` excludes `src/Dto/` and the value objects `Retention\PruneWebhookEvents` and `Retention\WebhookEventPruneResult` from resource discovery.
 ## [0.5.0] - 2026-12-07
 
 Started events can be answered: the optional answer worker serves the two external worker tasks of the shipped answer process, runs the route's agent on the note that triggered the event, posts the sanitized answer to GitLab and ends the event `completed` with the reference of the posted note, or posts a short error answer and ends it `failed` with a reason category. It is registered only where an agent and a reply port exist; without them nothing changes. Action is needed on upgrade: a migration, and, to answer, an agent, the tool map, the worker process and a check of the instances that already wait at the answer task. No public API breaks; an application that serves the answer topics with a handler of its own has to remove it before the bundle's handlers are registered (see Upgrade notes).
@@ -309,5 +339,8 @@ Initial public release.
 <!-- - revised 2026-12-06 (0.4.0: release date) -->
 <!-- - revised 2026-12-07 (answer worker, 0.5.0) -->
 <!-- - revised 2026-12-07 (0.5.0: release date) -->
+<!-- - revised 2026-12-08 (0.6.0, unreleased: retention and prune, payload operation, two permissions) -->
 <!-- - revised 2026-12-08 (classifier fallback, 0.6.0) -->
 <!-- - revised 2026-12-08 (classifier failure listener leaves an event with a live claim to that attempt) -->
+<!-- - revised 2026-12-08 (0.6.0: release date) -->
+<!-- - revised 2026-12-08 (classifier fallback moved to 0.7.0, on top of 0.6.0) -->
