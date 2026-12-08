@@ -4,7 +4,7 @@
 
 All notable changes to this bundle. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/) and come from the Git tags.
 
-## [0.6.0] - Unreleased
+## [0.6.0] - 2026-12-08
 
 Events can be deleted after a retention, and the raw payload of one event can be read: a prune deletes every event received before now minus the retention (`dmstr_webhook.retention.days`, default 90), whatever its status and endpoint, in small batches, through an admin operation, a console command or a Messenger message that the application schedules; a new operation and its console twin deliver the payload of one event, behind a permission of its own. The bundle deletes nothing by itself. Action is needed on upgrade: the two new permissions must be mapped. No migration, no new Composer dependency, no public API breaks.
 
@@ -287,3 +287,4 @@ Initial public release.
 <!-- - revised 2026-12-07 (answer worker, 0.5.0) -->
 <!-- - revised 2026-12-07 (0.5.0: release date) -->
 <!-- - revised 2026-12-08 (0.6.0, unreleased: retention and prune, payload operation, two permissions) -->
+<!-- - revised 2026-12-08 (0.6.0: release date) -->
