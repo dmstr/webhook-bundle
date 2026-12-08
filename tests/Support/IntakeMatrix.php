@@ -30,6 +30,12 @@ final class IntakeMatrix
     /** Not on the allowlist. */
     public const array STRANGER = ['id' => '77', 'name' => 'Mallory'];
 
+    /** The classifier agent of the classifier rows (an opaque id to the intake). */
+    public const string CLASSIFIER_AGENT = 'matrix-classifier';
+
+    /** The filter attributes of the classifier rows (declared by the context adapter). */
+    public const array CLASSIFIER_ATTRIBUTES = ['noteable_type' => 'Issue', 'project_id' => 7, 'confidential' => false];
+
     /** The facts of a note that mentions the endpoint and passes every filter. */
     public const array CLEAN = ['systemGenerated' => false, 'edit' => false, 'confidential' => false, 'mentionsEndpoint' => true];
 
@@ -150,6 +156,44 @@ final class IntakeMatrix
             IntakeExpectation::rejected(401),
             'wrong-path-secret-0123456789abcdefghijkl',
         )];
+        // Classifier fallback: only for an event no route rule matched, only
+        // with an agent on the endpoint and a classifier in the container;
+        // the mode handler is unchanged.
+        $noRule = ['routes' => [['name' => 'pushes', 'eventType' => 'push']], 'classifierAgent' => self::CLASSIFIER_AGENT];
+        yield 'classifier: no rule, agent, classifier available' => [IntakeCase::context(
+            self::endpoint($noRule),
+            self::note(attributes: self::CLASSIFIER_ATTRIBUTES),
+            IntakeExpectation::classifying()->withAttributes(self::CLASSIFIER_ATTRIBUTES),
+            $handed,
+            classifierAvailable: true,
+        )];
+        yield 'classifier: a rule matches first' => [IntakeCase::context(
+            self::endpoint(['classifierAgent' => self::CLASSIFIER_AGENT]),
+            self::note(attributes: self::CLASSIFIER_ATTRIBUTES),
+            $routed->withAttributes(self::CLASSIFIER_ATTRIBUTES),
+            $handed,
+            classifierAvailable: true,
+        )];
+        yield 'classifier: no rule, agent, no classifier available' => [IntakeCase::context(
+            self::endpoint($noRule),
+            self::note(attributes: self::CLASSIFIER_ATTRIBUTES),
+            $ignored(IgnoreReason::NoRoute)->withAttributes(self::CLASSIFIER_ATTRIBUTES),
+            $handed,
+        )];
+        yield 'classifier: no rule, no agent, classifier available' => [IntakeCase::context(
+            self::endpoint(['routes' => [['name' => 'pushes', 'eventType' => 'push']]]),
+            self::note(attributes: self::CLASSIFIER_ATTRIBUTES),
+            $ignored(IgnoreReason::NoRoute)->withAttributes(self::CLASSIFIER_ATTRIBUTES),
+            $handed,
+            classifierAvailable: true,
+        )];
+        yield 'classifier: a filtered event is not classified' => [IntakeCase::context(
+            self::endpoint($noRule),
+            self::note(facts: ['mentionsEndpoint' => false], attributes: self::CLASSIFIER_ATTRIBUTES),
+            $ignored(IgnoreReason::NotMentioned)->withAttributes(self::CLASSIFIER_ATTRIBUTES),
+            $handed,
+            classifierAvailable: true,
+        )];
         yield 'plain adapter without context' => [new IntakeCase(
             self::endpoint(['sourceType' => 'passthrough']),
             IntakeCase::headers(),
@@ -159,3 +203,5 @@ final class IntakeMatrix
         )];
     }
 }
+
+// - revised 2026-12-08 (rows of the classifier fallback)

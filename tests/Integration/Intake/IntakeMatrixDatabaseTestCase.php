@@ -8,6 +8,8 @@ namespace Dmstr\Webhook\Tests\Integration\Intake;
 
 use ApiPlatform\Symfony\Bundle\Test\ApiTestCase;
 use ApiPlatform\Symfony\Bundle\Test\Client;
+use Dmstr\Webhook\Classifier\ClassifyEvent;
+use Dmstr\Webhook\Intake\WebhookIntake;
 use Dmstr\Webhook\Model\EndpointMode;
 use Dmstr\Webhook\Tests\Kernel\TestDatabase;
 use Dmstr\Webhook\Tests\Kernel\TestKernel;
@@ -16,8 +18,10 @@ use Dmstr\Webhook\Tests\Support\IntakeHarness;
 use Dmstr\Webhook\Tests\Support\RecordingDeliveryHandler;
 use Dmstr\Webhook\Tests\Support\TransportDrain;
 use Doctrine\DBAL\Connection;
+use Doctrine\DBAL\Types\Types;
 use Symfony\Component\HttpFoundation\Response;
 use Symfony\Component\Messenger\Transport\InMemory\InMemoryTransport;
+use Symfony\Component\Uid\Uuid;
 
 /**
  * Base of the intake matrix tests against the database (CI only; a
@@ -38,6 +42,12 @@ use Symfony\Component\Messenger\Transport\InMemory\InMemoryTransport;
  * routes go with them (ON DELETE CASCADE, {@see TestDatabase::removeEndpoints()}).
  * Every query binds ids with the `uuid` type or joins on them, portable
  * between PostgreSQL and MySQL.
+ *
+ * A case of an endpoint with a classifier agent runs only when the
+ * kernel's intake has a classifier available exactly when the case says so
+ * ({@see IntakeCase::$classifierAvailable}); otherwise it is skipped with
+ * that reason (the bundle wires the availability, the test kernel decides
+ * whether there is a classifier).
  */
 abstract class IntakeMatrixDatabaseTestCase extends ApiTestCase
 {
@@ -73,6 +83,11 @@ abstract class IntakeMatrixDatabaseTestCase extends ApiTestCase
     {
         $label = '' === $label ? $mode->value : $label.' ['.$mode->value.']';
         $expected = $case->expectation($mode);
+        // The classifier availability is the kernel's; it matters only to an
+        // endpoint with a classifier agent.
+        if (null !== ($case->endpoint['classifierAgent'] ?? null) && $case->classifierAvailable !== $this->kernelHasClassifier()) {
+            self::markTestSkipped($case->classifierAvailable ? 'The intake of the test kernel has no classifier available.' : 'The intake of the test kernel has a classifier available.');
+        }
         [$slug, $routes] = $this->endpointFor($case, $mode);
 
         $response = $this->deliver($slug, $case->headers, $case->body, $case->pathSecret);
@@ -81,10 +96,12 @@ abstract class IntakeMatrixDatabaseTestCase extends ApiTestCase
         $rows = $this->eventRows($slug);
         $delivered = RecordingDeliveryHandler::deliveriesOf($slug);
         $queued = $this->queuedStarts();
+        $classifications = $this->queuedClassifications();
         if (null === $expected->status) {
             self::assertSame([], $rows, $label.': no event row');
             self::assertSame([], $delivered, $label.': nothing handed over');
             self::assertSame([], $queued, $label.': no start message');
+            self::assertSame([], $classifications, $label.': no classify message');
 
             return;
         }
@@ -98,6 +115,19 @@ abstract class IntakeMatrixDatabaseTestCase extends ApiTestCase
         // One start message on the transport `webhook` for a routed event,
         // none otherwise; nothing consumes it here.
         self::assertSame('routed' === $expected->status ? [TestDatabase::uuid($this->dbal(), $row['id'])] : [], $queued, $label.': start message');
+        // One classify message for a classifying event, none otherwise.
+        self::assertSame('classifying' === $expected->status ? [TestDatabase::uuid($this->dbal(), $row['id'])] : [], $classifications, $label.': classify message');
+        // The origin of a route chosen here is always a rule; the filter
+        // attributes are stored in mode `process` only (compared decoded,
+        // regardless of key order: MySQL re-sorts the keys of a JSON value).
+        [$origin, $attributes] = $this->classifierColumns($row['id']);
+        self::assertSame(null === $expected->route ? null : 'rule', $origin, $label.': route origin');
+        if (EndpointMode::Handler === $mode) {
+            self::assertNull($attributes, $label.': no attributes in mode handler');
+        } elseif (null !== $expected->attributes) {
+            self::assertIsArray($attributes, $label.': stored attributes');
+            self::assertSame(IntakeHarness::sorted($expected->attributes), IntakeHarness::sorted($attributes), $label.': stored attributes');
+        }
 
         if ($expected->handedOver) {
             self::assertCount(1, $delivered, $label.': handed over once');
@@ -126,6 +156,53 @@ abstract class IntakeMatrixDatabaseTestCase extends ApiTestCase
         self::assertInstanceOf(InMemoryTransport::class, $transport);
 
         return TransportDrain::eventIds($transport->getSent());
+    }
+
+    /**
+     * The event ids of the classify messages the last request sent to the
+     * transport `webhook` (in memory, as {@see self::queuedStarts()}).
+     *
+     * @return list<string>
+     */
+    protected function queuedClassifications(): array
+    {
+        $transport = $this->client->getContainer()->get(TestKernel::TRANSPORT_SERVICE);
+        self::assertInstanceOf(InMemoryTransport::class, $transport);
+
+        $ids = [];
+        foreach ($transport->getSent() as $envelope) {
+            $message = $envelope->getMessage();
+            if ($message instanceof ClassifyEvent) {
+                $ids[] = $message->eventId;
+            }
+        }
+
+        return $ids;
+    }
+
+    /** Whether the intake of the test kernel runs with a classifier available. */
+    protected function kernelHasClassifier(): bool
+    {
+        $intake = $this->client->getContainer()->get(WebhookIntake::class);
+        self::assertInstanceOf(WebhookIntake::class, $intake);
+
+        return true === new \ReflectionProperty(WebhookIntake::class, 'classifierAvailable')->getValue($intake);
+    }
+
+    /**
+     * `route_origin` and the decoded `attributes` of an event row.
+     *
+     * @param mixed $id the id as fetched by {@see self::eventRows()}
+     *
+     * @return array{string|null, array<mixed>|null}
+     */
+    protected function classifierColumns(mixed $id): array
+    {
+        $row = $this->dbal()->fetchAssociative('SELECT route_origin, attributes FROM webhook_event WHERE id = ?', [Uuid::fromString(TestDatabase::uuid($this->dbal(), $id))], ['uuid']);
+        self::assertIsArray($row);
+        $attributes = $this->dbal()->convertToPHPValue($row['attributes'], Types::JSON);
+
+        return [null === $row['route_origin'] ? null : (string) $row['route_origin'], \is_array($attributes) ? $attributes : null];
     }
 
     /**
@@ -265,3 +342,4 @@ abstract class IntakeMatrixDatabaseTestCase extends ApiTestCase
 
 // - revised 2026-12-03 (steps of the shared sequence runner FixtureSequenceTests)
 // - revised 2026-12-05 (one start message on the transport per routed event)
+// - revised 2026-12-08 (classifier fallback: classify message, route origin and stored attributes per row; classifier rows only with a classifier in the kernel)

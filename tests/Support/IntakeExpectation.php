@@ -12,8 +12,9 @@ use Dmstr\Webhook\Model\IgnoreReason;
 /**
  * The expected result of one {@see IntakeCase} in one endpoint mode: the
  * HTTP status, whether an event row exists, its status, reason and route
- * (by route name), and whether the event was handed to the delivery
- * handlers. Built with the named constructors.
+ * (by route name), whether the event was handed to the delivery handlers
+ * and, if given, the stored filter attributes. Built with the named
+ * constructors.
  */
 final readonly class IntakeExpectation
 {
@@ -25,13 +26,32 @@ final readonly class IntakeExpectation
         /** Name of the matching route (of the case's endpoint config), for `routed`. */
         public ?string $route = null,
         public bool $handedOver = false,
+        /** The filter attributes stored with the row; null: not checked. */
+        public ?array $attributes = null,
     ) {
+    }
+
+    /**
+     * The same expectation, plus the filter attributes the row stores
+     * (compared decoded and regardless of key order).
+     *
+     * @param array<string, string|int|bool> $attributes
+     */
+    public function withAttributes(array $attributes): self
+    {
+        return new self($this->httpStatus, $this->status, $this->reason, $this->route, $this->handedOver, $attributes);
     }
 
     /** Mode `process`: routed to the named route. */
     public static function routed(string $route): self
     {
         return new self(202, WebhookEvent::STATUS_ROUTED, route: $route);
+    }
+
+    /** Mode `process`: no route rule matched, handed to the classifier (`classifying`, one classify message). */
+    public static function classifying(): self
+    {
+        return new self(202, WebhookEvent::STATUS_CLASSIFYING);
     }
 
     /** Stored as `ignored` with the reason, not handed over. */
@@ -61,15 +81,19 @@ final readonly class IntakeExpectation
     /**
      * The writes of the event row the intake makes: one for an event ignored
      * by the filter or handed over, two (insert plus one update) for one the
-     * rate limit per actor or the routing decided on (handlers not counted).
+     * rate limit per actor, the routing or the classifier fallback decided on
+     * (handlers not counted).
      */
     public function writes(): int
     {
         return match (true) {
             null === $this->status => 0,
             WebhookEvent::STATUS_ROUTED === $this->status,
-            \in_array($this->reason, [IgnoreReason::ActorRateLimited->value, IgnoreReason::NoRoute->value], true) => 2,
+            WebhookEvent::STATUS_CLASSIFYING === $this->status,
+            \in_array($this->reason, [IgnoreReason::ActorRateLimited->value, IgnoreReason::NoRoute->value, IgnoreReason::ClassifierRateLimited->value], true) => 2,
             default => 1,
         };
     }
 }
+
+// - revised 2026-12-08 (classifying expectation, stored attributes)
