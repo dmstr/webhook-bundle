@@ -10,6 +10,7 @@ use Dmstr\Webhook\Adapter\VerificationStrategy;
 use Dmstr\Webhook\Adapter\WebhookRemoteEvent;
 use Dmstr\Webhook\Adapter\WebhookAdapterInterface;
 use Dmstr\Webhook\Adapter\WebhookAdapterRegistry;
+use Dmstr\Webhook\Classifier\ClassifyEvent;
 use Dmstr\Webhook\Entity\WebhookEndpoint;
 use Dmstr\Webhook\Entity\WebhookEvent;
 use Dmstr\Webhook\Model\EventDisposition;
@@ -61,25 +62,44 @@ use Symfony\Component\Webhook\Exception\RejectWebhookException;
  *     event goes on. {@see ActorRateLimiter::consume()}: over the budget it
  *     becomes `ignored` (`actor_rate_limited`); else
  *     {@see EventRouter::route()}: `routed` with the route id, or `ignored`
- *     (`no_route`, the budget is used). One conditional update after the
- *     insert ({@see EventStore::transition()}), so at most two writes.
+ *     (`no_route`, the budget is used), unless the classifier takes over
+ *     (d). One conditional update after the insert
+ *     ({@see EventStore::transition()}, {@see EventStore::markClassifying()}),
+ *     so at most two writes. The insert stores the adapter's filter
+ *     attributes of the event ({@see \Dmstr\Webhook\Model\EventContext::$attributes},
+ *     the values the route rules filter on; never text of a source object;
+ *     null without any); mode `handler` stores none.
  *     An event that became `routed` is queued for its process start: one
  *     {@see StartProcess} message (the event id only) on the message bus,
  *     routed to the transport {@see \Dmstr\Webhook\WebhookBundle::TRANSPORT},
  *     which is never synchronous; the process engine is never called here.
  *     Nothing of this mode reaches a delivery handler.
+ *  d. Classifier fallback of the mode `process`: when no route rule matched,
+ *     the endpoint names a classifier agent
+ *     ({@see WebhookEndpoint::getClassifierAgent()}) and a classifier is
+ *     available in the container ($classifierAvailable), the event is not
+ *     ignored with `no_route`. {@see ClassifierRateLimiter::consume()} first:
+ *     over the endpoint's hourly budget it becomes `ignored`
+ *     (`classifier_rate_limited`); else it becomes `classifying` and one
+ *     {@see ClassifyEvent} message (the event id only) goes on the message
+ *     bus, like the start message. No model is called here. Without an
+ *     agent or without a classifier the event is ignored with `no_route`
+ *     as before.
  *
- * Each `ignored` or `routed` decision writes one `info` line on the channel
- * `webhook` (slug, event id, type, status, reason, route, delivery id;
- * never the payload). The request path does the lookup, the verification,
- * the filter, the limiter and the routing, at most two writes per event and,
- * for a routed event, the dispatch of one message; no other I/O.
+ * Each `ignored`, `routed` or `classifying` decision writes one `info` line
+ * on the channel `webhook` (slug, event id, type, status, reason, route,
+ * delivery id; never the payload, never attribute values). The request
+ * path does the lookup, the verification, the filter, the limiters and the
+ * routing, at most two writes per event and, for a routed or classifying
+ * event, the dispatch of one message; no other I/O.
  *
  * A dispatch that fails (e.g. the transport is down) does not fail the
  * delivery: the event stays `routed` without process instance, where the
  * catch-up of routed events picks it up later, and one `warning` line on
  * the channel `webhook` names slug, event id, delivery id and the class of
- * the failure (never its message, which may name the transport's DSN).
+ * the failure (never its message, which may name the transport's DSN). The
+ * same holds for the classify message: the event stays `classifying`, for
+ * the catch-up of classifications.
  */
 final readonly class WebhookIntake
 {
@@ -104,6 +124,9 @@ final readonly class WebhookIntake
     /** The `warning` line of a routed event whose start message could not be dispatched. */
     public const string START_NOT_QUEUED_MESSAGE = 'Webhook event routed, its process start not queued.';
 
+    /** The `warning` line of a classifying event whose classify message could not be dispatched. */
+    public const string CLASSIFY_NOT_QUEUED_MESSAGE = 'Webhook event classifying, its classification not queued.';
+
     private const int MAX_LOGGED_LENGTH = 255;
 
     public function __construct(
@@ -115,6 +138,7 @@ final readonly class WebhookIntake
         private EventStore $events,
         private EventFilter $filter,
         private ActorRateLimiter $actorRateLimiter,
+        private ClassifierRateLimiter $classifierRateLimiter,
         private EventRouter $router,
         private MessageBusInterface $bus,
         private LoggerInterface $webhookLogger,
@@ -122,6 +146,8 @@ final readonly class WebhookIntake
         private int $defaultBodyCap,
         #[Autowire(param: 'dmstr_webhook.rate_limit')]
         private int $defaultRateLimit,
+        /** Whether a classifier can decide on an event no route rule matched (wired by the bundle). */
+        private bool $classifierAvailable = false,
     ) {
     }
 
@@ -178,17 +204,21 @@ final readonly class WebhookIntake
         return IntakeOutcome::accepted($deliveries, $dispositions, $endpoint->getMode());
     }
 
-    /** Steps a to c of the class comment for one event. */
+    /** Steps a to d of the class comment for one event. */
     private function accept(WebhookEndpoint $endpoint, RemoteEvent $event, string $source, Request $request): EventDisposition
     {
         $type = $event->getName();
         $dedupeKey = EventStore::dedupeKey($event->getId());
         $context = WebhookRemoteEvent::contextOf($event);
+        // The adapter's filter attributes, stored with the event of a
+        // `process` endpoint for the classifier; none in mode `handler`, and
+        // null for an event without any.
+        $attributes = $endpoint->isHandlerMode() || [] === $context->attributes ? null : $context->attributes;
 
         // a. Filter: an ignored event is written once, with its reason.
         $reason = $this->filter->decide($endpoint, $context);
         if (null !== $reason) {
-            $eventId = $this->events->insert($endpoint, $event, $source, $request->getContent(), WebhookEvent::STATUS_IGNORED, $reason->value, $context);
+            $eventId = $this->events->insert($endpoint, $event, $source, $request->getContent(), WebhookEvent::STATUS_IGNORED, $reason->value, $context, $attributes);
             if (null === $eventId) {
                 return new EventDisposition($type, $dedupeKey);
             }
@@ -196,7 +226,7 @@ final readonly class WebhookIntake
             return $this->decided($request, $endpoint, new EventDisposition($type, $dedupeKey, $eventId, WebhookEvent::STATUS_IGNORED, $reason));
         }
 
-        $eventId = $this->events->insert($endpoint, $event, $source, $request->getContent(), context: $context);
+        $eventId = $this->events->insert($endpoint, $event, $source, $request->getContent(), context: $context, attributes: $attributes);
         if (null === $eventId) {
             return new EventDisposition($type, $dedupeKey);
         }
@@ -219,6 +249,11 @@ final readonly class WebhookIntake
             $reason = null === $route ? IgnoreReason::NoRoute : null;
         }
 
+        // d. No route rule matched: the classifier, if the endpoint has one.
+        if (IgnoreReason::NoRoute === $reason && $this->classifies($endpoint)) {
+            return $this->classify($request, $endpoint, $type, $dedupeKey, $eventId);
+        }
+
         if (null !== $reason) {
             $this->events->transition($eventId, WebhookEvent::STATUS_IGNORED, $reason->value);
 
@@ -234,6 +269,57 @@ final readonly class WebhookIntake
         }
 
         return $disposition;
+    }
+
+    /** Whether an event no route rule matched goes to the classifier. */
+    private function classifies(WebhookEndpoint $endpoint): bool
+    {
+        $agent = $endpoint->getClassifierAgent();
+
+        return $this->classifierAvailable && null !== $agent && '' !== trim($agent);
+    }
+
+    /**
+     * Step d for a new `received` event: the classifier budget of the
+     * endpoint, then `classifying` and the {@see ClassifyEvent} message, or
+     * `ignored` (`classifier_rate_limited`) without message.
+     */
+    private function classify(Request $request, WebhookEndpoint $endpoint, string $type, string $dedupeKey, Uuid $eventId): EventDisposition
+    {
+        if (null !== $this->classifierRateLimiter->consume($endpoint)) {
+            $reason = IgnoreReason::ClassifierRateLimited;
+            $this->events->transition($eventId, WebhookEvent::STATUS_IGNORED, $reason->value);
+
+            return $this->decided($request, $endpoint, new EventDisposition($type, $dedupeKey, $eventId, WebhookEvent::STATUS_IGNORED, $reason));
+        }
+
+        $classifying = $this->events->markClassifying($eventId);
+        $disposition = $this->decided($request, $endpoint, new EventDisposition($type, $dedupeKey, $eventId, WebhookEvent::STATUS_CLASSIFYING));
+        if ($classifying) {
+            $this->queueClassification($request, $endpoint, $eventId);
+        }
+
+        return $disposition;
+    }
+
+    /**
+     * Dispatches the {@see ClassifyEvent} message of an event that became
+     * `classifying`. A failed dispatch leaves the event `classifying` for the
+     * catch-up and writes one `warning` line; the delivery is accepted all
+     * the same.
+     */
+    private function queueClassification(Request $request, WebhookEndpoint $endpoint, Uuid $eventId): void
+    {
+        try {
+            $this->bus->dispatch(new ClassifyEvent($eventId->toRfc4122()));
+        } catch (\Throwable $e) {
+            $this->webhookLogger->warning(self::CLASSIFY_NOT_QUEUED_MESSAGE, [
+                'slug' => $endpoint->getSlug(),
+                'event_id' => $eventId->toRfc4122(),
+                'delivery_id' => self::deliveryId($request),
+                'exception_class' => get_debug_type($e),
+            ]);
+        }
     }
 
     /**
@@ -255,7 +341,7 @@ final readonly class WebhookIntake
         }
     }
 
-    /** The `info` line of an ignored or routed event; never the payload. */
+    /** The `info` line of an ignored, routed or classifying event; never the payload. */
     private function decided(Request $request, WebhookEndpoint $endpoint, EventDisposition $disposition): EventDisposition
     {
         $this->webhookLogger->info(self::DECISION_MESSAGE, [
@@ -355,3 +441,4 @@ final readonly class WebhookIntake
 // - revised 2026-12-03 (endpoint modes: filter, insert with final status, rate limit per actor, routing, hand-off only in mode handler)
 // - revised 2026-12-05 (references of the event context passed to the insert)
 // - revised 2026-12-05 (process start: one StartProcess message per routed event, a failed dispatch only logged)
+// - revised 2026-12-08 (classifier fallback: stored filter attributes, classifier rate limit, classifying with one ClassifyEvent message)

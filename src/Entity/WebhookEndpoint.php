@@ -64,6 +64,7 @@ use Symfony\Component\Validator\Constraints as Assert;
  *   dmstr/api-configuration-bundle (IRIs).
  * - classifierAgent: optional id or IRI of an agent, a plain string (no
  *   association to another bundle's entity).
+ * - classifierRateLimit: classifier runs per hour for this endpoint.
  * - bodyCap, rateLimit: the endpoint's request body cap in bytes (at most
  *   1 MiB) and deliveries per minute; null takes the bundle defaults
  *   (`dmstr_webhook.body_cap`, `dmstr_webhook.rate_limit`).
@@ -123,6 +124,7 @@ class WebhookEndpoint
     public const string SLUG_PATTERN = '/^[a-z0-9]+(?:-[a-z0-9]+)*\z/';
     public const string SOURCE_TYPE_PATTERN = '/^[a-z][a-z0-9_]*\z/';
     public const int DEFAULT_ACTOR_RATE_LIMIT = 20;
+    public const int DEFAULT_CLASSIFIER_RATE_LIMIT = 20;
     public const int MAX_RATE_LIMIT = 10000;
 
     private const array CONNECTION_PICKER = ['format' => 'iri-reference', 'x-label-property' => 'name', 'x-search-property' => 'name', 'x-collection' => '/api/admin/api_configurations'];
@@ -269,6 +271,13 @@ class WebhookEndpoint
     #[Groups([self::GROUP_READ, self::GROUP_WRITE])]
     #[Gedmo\Versioned]
     private ?string $classifierAgent = null;
+
+    #[ORM\Column(name: 'classifier_rate_limit', type: Types::INTEGER, options: ['default' => self::DEFAULT_CLASSIFIER_RATE_LIMIT])]
+    #[Assert\Range(min: 1, max: self::MAX_RATE_LIMIT)]
+    #[ApiProperty(description: 'Classifier runs per hour for this endpoint.')]
+    #[Groups([self::GROUP_READ, self::GROUP_WRITE])]
+    #[Gedmo\Versioned]
+    private int $classifierRateLimit = self::DEFAULT_CLASSIFIER_RATE_LIMIT;
 
     #[ORM\Column(name: 'body_cap', type: Types::INTEGER, nullable: true)]
     #[Assert\Range(min: 1, max: WebhookBundle::MAX_BODY_CAP)]
@@ -559,6 +568,18 @@ class WebhookEndpoint
         return $this;
     }
 
+    public function getClassifierRateLimit(): int
+    {
+        return $this->classifierRateLimit;
+    }
+
+    public function setClassifierRateLimit(int $classifierRateLimit): self
+    {
+        $this->classifierRateLimit = $classifierRateLimit;
+
+        return $this;
+    }
+
     public function getBodyCap(): ?int
     {
         return $this->bodyCap;
@@ -609,3 +630,4 @@ class WebhookEndpoint
 // - revised 2026-12-03 (mode: process or handler, required on create)
 // - revised 2026-12-03 (mode declared ?string to API Platform: null reaches validation)
 // - revised 2026-12-03 (docblock: allowlist and rate limit per actor applied in the mode process)
+// - revised 2026-12-08 (classifier rate limit per hour)

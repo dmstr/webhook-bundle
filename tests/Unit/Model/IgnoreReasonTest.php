@@ -27,7 +27,33 @@ final class IgnoreReasonTest extends TestCase
             'actor_not_allowed',
             'actor_rate_limited',
             'no_route',
+            'classifier_no_route',
+            'classifier_unknown_route',
+            'classifier_invalid_answer',
+            'classifier_failed',
+            'classifier_unavailable',
+            'classifier_rate_limited',
+            'classifier_expired',
         ], array_map(static fn (IgnoreReason $reason): string => $reason->value, IgnoreReason::cases()));
+    }
+
+    public function testTheClassifierReasonsAreTheSevenAfterNoRoute(): void
+    {
+        self::assertSame(
+            [
+                IgnoreReason::ClassifierNoRoute,
+                IgnoreReason::ClassifierUnknownRoute,
+                IgnoreReason::ClassifierInvalidAnswer,
+                IgnoreReason::ClassifierFailed,
+                IgnoreReason::ClassifierUnavailable,
+                IgnoreReason::ClassifierRateLimited,
+                IgnoreReason::ClassifierExpired,
+            ],
+            array_values(array_filter(IgnoreReason::cases(), static fn (IgnoreReason $reason): bool => str_starts_with($reason->value, 'classifier_'))),
+        );
+        self::assertSame(IgnoreReason::ClassifierExpired, IgnoreReason::from('classifier_expired'));
+        self::assertSame(IgnoreReason::ClassifierRateLimited, IgnoreReason::tryFrom('classifier_rate_limited'));
+        self::assertNull(IgnoreReason::tryFrom('classifier'));
     }
 
     public function testValuesAreSnakeCaseAndFitTheReasonColumn(): void
@@ -38,3 +64,5 @@ final class IgnoreReasonTest extends TestCase
         }
     }
 }
+
+// - revised 2026-12-08 (reasons of the classifier fallback)

@@ -6,6 +6,7 @@ declare(strict_types=1);
 
 namespace Dmstr\Webhook\Tests\Unit\DependencyInjection;
 
+use Dmstr\Webhook\Classifier\ClassifyEvent;
 use Dmstr\Webhook\Process\Start\StartProcess;
 use Dmstr\Webhook\WebhookBundle;
 use PHPUnit\Framework\TestCase;
@@ -16,7 +17,7 @@ use Symfony\Component\DependencyInjection\Extension\PrependExtensionInterface;
 /**
  * What the bundle prepends to the configuration of other extensions: its
  * Doctrine mapping and its migrations path, nothing for API Platform, and
- * for Messenger the routing of the start message to the transport `webhook`
+ * for Messenger the routing of the start and classify messages to the transport `webhook`
  * plus that transport (in memory, never `sync://`) only where the
  * application defines none.
  * Runs the extension's prepend step on a bare ContainerBuilder; no kernel,
@@ -70,7 +71,7 @@ final class WebhookBundlePrependTest extends TestCase
         // The prepend comes first, the application's configuration after it.
         self::assertCount(2, $framework);
         self::assertSame(['messenger' => [
-            'routing' => [StartProcess::class => WebhookBundle::TRANSPORT],
+            'routing' => [StartProcess::class => WebhookBundle::TRANSPORT, ClassifyEvent::class => WebhookBundle::TRANSPORT],
             'transports' => [WebhookBundle::TRANSPORT => WebhookBundle::DEFAULT_TRANSPORT_DSN],
         ]], $framework[0]);
     }
@@ -83,7 +84,7 @@ final class WebhookBundlePrependTest extends TestCase
         ])->getExtensionConfig('framework');
 
         self::assertCount(3, $framework);
-        self::assertSame(['messenger' => ['routing' => [StartProcess::class => WebhookBundle::TRANSPORT]]], $framework[0]);
+        self::assertSame(['messenger' => ['routing' => [StartProcess::class => WebhookBundle::TRANSPORT, ClassifyEvent::class => WebhookBundle::TRANSPORT]]], $framework[0]);
     }
 
     public function testTheMessengerConfiguration(): void
@@ -92,15 +93,15 @@ final class WebhookBundlePrependTest extends TestCase
         self::assertStringStartsNotWith('sync://', WebhookBundle::DEFAULT_TRANSPORT_DSN);
         self::assertStringStartsNotWith('doctrine://', WebhookBundle::DEFAULT_TRANSPORT_DSN);
         self::assertSame([
-            'routing' => [StartProcess::class => 'webhook'],
+            'routing' => [StartProcess::class => 'webhook', ClassifyEvent::class => 'webhook'],
             'transports' => ['webhook' => WebhookBundle::DEFAULT_TRANSPORT_DSN],
         ], WebhookBundle::messengerConfig([]));
         self::assertSame([
-            'routing' => [StartProcess::class => 'webhook'],
+            'routing' => [StartProcess::class => 'webhook', ClassifyEvent::class => 'webhook'],
             'transports' => ['webhook' => WebhookBundle::DEFAULT_TRANSPORT_DSN],
         ], WebhookBundle::messengerConfig([['messenger' => ['transports' => ['other' => 'in-memory://']]], ['messenger' => false], ['lock' => 'flock']]));
         // A transport `webhook` in any of the configurations, also with options.
-        self::assertSame(['routing' => [StartProcess::class => 'webhook']], WebhookBundle::messengerConfig([
+        self::assertSame(['routing' => [StartProcess::class => 'webhook', ClassifyEvent::class => 'webhook']], WebhookBundle::messengerConfig([
             ['secret' => 'x'],
             ['messenger' => ['transports' => ['webhook' => ['dsn' => 'redis://localhost/webhook', 'retry_strategy' => ['max_retries' => 5]]]]],
         ]));
@@ -132,3 +133,4 @@ final class WebhookBundlePrependTest extends TestCase
 }
 
 // - revised 2026-12-06 (framework.messenger: routing of the start message, default transport only without the host's)
+// - revised 2026-12-08 (routing of the classify message)

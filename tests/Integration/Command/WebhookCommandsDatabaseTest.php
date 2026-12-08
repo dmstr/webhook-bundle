@@ -7,17 +7,20 @@ declare(strict_types=1);
 namespace Dmstr\Webhook\Tests\Integration\Command;
 
 use Dmstr\Webhook\Entity\WebhookEndpoint;
+use Dmstr\Webhook\Entity\WebhookEvent;
 use Dmstr\Webhook\Entity\WebhookRoute;
 use Dmstr\Webhook\Secret\WebhookEndpointSecrets;
 use Dmstr\Webhook\Tests\Kernel\FilterAttributesTestAdapter;
 use Dmstr\Webhook\Tests\Kernel\TestDatabase;
 use Doctrine\DBAL\Connection;
+use Doctrine\DBAL\Types\Types;
 use Doctrine\ORM\EntityManagerInterface;
 use PHPUnit\Framework\Attributes\Group;
 use Symfony\Bundle\FrameworkBundle\Console\Application;
 use Symfony\Bundle\FrameworkBundle\Test\KernelTestCase;
 use Symfony\Component\Console\Command\Command;
 use Symfony\Component\Console\Tester\CommandTester;
+use Symfony\Component\Uid\Uuid;
 
 /**
  * The `webhook:*` console twins in the kernel against the database (group `database`):
@@ -25,7 +28,9 @@ use Symfony\Component\Console\Tester\CommandTester;
  * prints only the mask, the slug uniqueness of the API applies, a rotation
  * stamps `secretChangedAt`, the audit entries never contain the secret or
  * its ciphertext, a delete takes the events with it, and the event list and
- * detail never show the payload. The `webhook:route:*` twins: a route's
+ * detail never show the payload; the classifier rate limit of an endpoint
+ * (default, set, kept, rejected) and the route origin, filter attributes
+ * (detail only) and the status `classifying` of events. The `webhook:route:*` twins: a route's
  * lifecycle with the filter check against the adapter, the unique name per
  * endpoint and the audit entries; an endpoint delete takes its routes.
  *
@@ -175,6 +180,95 @@ final class WebhookCommandsDatabaseTest extends KernelTestCase
         self::assertSame(0, TestDatabase::eventCount(self::dbal(), $endpointId));
     }
 
+    public function testTheClassifierRateLimitIsStoredKeptAndValidated(): void
+    {
+        $default = self::PREFIX.'classifier-default';
+        self::assertSame(Command::SUCCESS, self::runCommand('webhook:endpoint:create', ['slug' => $default, '--mode' => 'process', '--secret' => self::SECRET])->getStatusCode());
+        self::assertSame(WebhookEndpoint::DEFAULT_CLASSIFIER_RATE_LIMIT, (int) self::dbal()->fetchOne('SELECT classifier_rate_limit FROM webhook_endpoint WHERE slug = ?', [$default]));
+
+        $slug = self::PREFIX.'classifier';
+        $create = self::runCommand('webhook:endpoint:create', ['slug' => $slug, '--mode' => 'process', '--secret' => self::SECRET, '--classifier-agent' => 'classifier-7', '--classifier-rate-limit' => '12']);
+        self::assertSame(Command::SUCCESS, $create->getStatusCode(), $create->getDisplay());
+        self::assertMatchesRegularExpression('/^\s*classifierRateLimit\s+12\s*$/m', $create->getDisplay());
+        self::assertSame(
+            ['classifier_agent' => 'classifier-7', 'classifier_rate_limit' => 12],
+            self::classifierColumns($slug),
+        );
+
+        $keep = self::runCommand('webhook:endpoint:update', ['endpoint' => $slug, '--actor-rate-limit' => '9']);
+        self::assertSame(Command::SUCCESS, $keep->getStatusCode(), $keep->getDisplay());
+        self::assertSame(['classifier_agent' => 'classifier-7', 'classifier_rate_limit' => 12], self::classifierColumns($slug));
+
+        foreach (['0', '-1', '10001'] as $value) {
+            $rejected = self::runCommand('webhook:endpoint:update', ['endpoint' => $slug, '--classifier-rate-limit' => $value]);
+            self::assertSame(Command::FAILURE, $rejected->getStatusCode(), $value);
+            self::assertStringContainsString('classifierRateLimit:', $rejected->getDisplay(), $value);
+        }
+        $unparsable = self::runCommand('webhook:endpoint:update', ['endpoint' => $slug, '--classifier-rate-limit' => 'many']);
+        self::assertSame(Command::FAILURE, $unparsable->getStatusCode());
+        self::assertStringContainsString('--classifier-rate-limit must be an integer.', $unparsable->getDisplay());
+        self::assertSame(['classifier_agent' => 'classifier-7', 'classifier_rate_limit' => 12], self::classifierColumns($slug));
+
+        $update = self::runCommand('webhook:endpoint:update', ['endpoint' => $slug, '--classifier-rate-limit' => '40']);
+        self::assertSame(Command::SUCCESS, $update->getStatusCode(), $update->getDisplay());
+        self::assertSame(['classifier_agent' => 'classifier-7', 'classifier_rate_limit' => 40], self::classifierColumns($slug));
+
+        $show = self::runCommand('webhook:endpoint:show', ['endpoint' => $slug]);
+        self::assertSame(Command::SUCCESS, $show->getStatusCode());
+        self::assertMatchesRegularExpression('/^\s*classifierRateLimit\s+40\s*$/m', $show->getDisplay());
+
+        $entries = self::dbal()->fetchAllAssociative(
+            'SELECT action, data FROM dmstr_log_entries WHERE object_class = ? AND object_id = ? ORDER BY version',
+            [WebhookEndpoint::class, TestDatabase::endpointId(self::dbal(), $slug)],
+        );
+        self::assertStringContainsString('classifierRateLimit', (string) end($entries)['data']);
+    }
+
+    public function testTheEventCommandsShowTheRouteOriginAndTheAttributes(): void
+    {
+        $slug = self::PREFIX.'event-origin';
+        self::assertSame(Command::SUCCESS, self::runCommand('webhook:endpoint:create', ['slug' => $slug, '--mode' => 'process', '--secret' => self::SECRET])->getStatusCode());
+        $endpointId = TestDatabase::endpointId(self::dbal(), $slug);
+        $attributes = ['noteable_type' => 'MergeRequest', 'project_id' => 42, 'confidential' => false];
+        $classified = self::insertEvent($endpointId, 'delivery-classified');
+        self::dbal()->update(
+            WebhookEvent::TABLE,
+            ['status' => WebhookEvent::STATUS_ROUTED, 'route' => 'answer-mention', 'route_origin' => WebhookEvent::ROUTE_ORIGIN_CLASSIFIER, 'attributes' => $attributes],
+            ['id' => Uuid::fromString($classified)],
+            ['attributes' => Types::JSON, 'id' => 'uuid'],
+        );
+        $classifying = self::insertEvent($endpointId, 'delivery-classifying');
+        self::dbal()->update(WebhookEvent::TABLE, ['status' => WebhookEvent::STATUS_CLASSIFYING], ['id' => Uuid::fromString($classifying)], ['id' => 'uuid']);
+        $plain = self::insertEvent($endpointId, 'delivery-plain');
+
+        $show = self::runCommand('webhook:event:show', ['id' => $classified]);
+        self::assertSame(Command::SUCCESS, $show->getStatusCode(), $show->getDisplay());
+        $display = $show->getDisplay();
+        self::assertMatchesRegularExpression('/^\s*route\s+answer-mention\s*$/m', $display);
+        self::assertMatchesRegularExpression('/^\s*routeOrigin\s+classifier\s*$/m', $display);
+        // MySQL returns the keys of a JSON column in its own order.
+        self::assertSame(1, preg_match('/^\s*attributes\s+(\{.*\})\s*$/m', $display, $match), $display);
+        self::assertJsonMap($attributes, $match[1]);
+        self::assertStringNotContainsString('payload-must-not-be-printed', $display);
+
+        $plainShow = self::runCommand('webhook:event:show', ['id' => $plain]);
+        self::assertSame(Command::SUCCESS, $plainShow->getStatusCode(), $plainShow->getDisplay());
+        self::assertMatchesRegularExpression('/^\s*routeOrigin\s+-\s*$/m', $plainShow->getDisplay());
+        self::assertMatchesRegularExpression('/^\s*attributes\s+-\s*$/m', $plainShow->getDisplay());
+
+        $list = self::runCommand('webhook:event:list', ['--endpoint' => $slug]);
+        self::assertSame(Command::SUCCESS, $list->getStatusCode(), $list->getDisplay());
+        self::assertStringContainsString('3 row(s).', $list->getDisplay());
+        self::assertStringNotContainsString('noteable_type', $list->getDisplay());
+        self::assertStringNotContainsString('MergeRequest', $list->getDisplay());
+
+        $filtered = self::runCommand('webhook:event:list', ['--endpoint' => $slug, '--status' => 'classifying']);
+        self::assertSame(Command::SUCCESS, $filtered->getStatusCode(), $filtered->getDisplay());
+        self::assertStringContainsString('delivery-classifying', $filtered->getDisplay());
+        self::assertStringNotContainsString('delivery-classified', $filtered->getDisplay());
+        self::assertStringContainsString('1 row(s).', $filtered->getDisplay());
+    }
+
     public function testRouteLifecycleIsValidatedAndAudited(): void
     {
         $slug = self::PREFIX.'routes';
@@ -300,6 +394,17 @@ final class WebhookCommandsDatabaseTest extends KernelTestCase
         self::assertSame($expected, $map);
     }
 
+    /**
+     * @return array{classifier_agent: ?string, classifier_rate_limit: int}
+     */
+    private static function classifierColumns(string $slug): array
+    {
+        $row = self::dbal()->fetchAssociative('SELECT classifier_agent, classifier_rate_limit FROM webhook_endpoint WHERE slug = ?', [$slug]);
+        self::assertIsArray($row);
+
+        return ['classifier_agent' => $row['classifier_agent'], 'classifier_rate_limit' => (int) $row['classifier_rate_limit']];
+    }
+
     /** One event row inserted through DBAL, as the intake does; its id. */
     private static function insertEvent(string $endpointId, string $dedupeKey): string
     {
@@ -332,3 +437,4 @@ final class WebhookCommandsDatabaseTest extends KernelTestCase
 // - revised 2026-12-03 (route maps compared with both sides sorted)
 // - revised 2026-12-03 (a source that is never enabled for the disabled-adapter case, gitlab is a shipped adapter now)
 // - revised 2026-12-08 (webhook:event:payload and webhook:event:prune registered)
+// - revised 2026-12-08 (classifier rate limit, route origin, attributes and status classifying in the console twins)

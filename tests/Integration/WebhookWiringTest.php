@@ -6,6 +6,7 @@ declare(strict_types=1);
 
 namespace Dmstr\Webhook\Tests\Integration;
 
+use Dmstr\Webhook\Classifier\ClassifyEvent;
 use Dmstr\Webhook\Entity\WebhookEndpoint;
 use Dmstr\Webhook\Entity\WebhookRoute;
 use Dmstr\Webhook\Process\Start\StartProcess;
@@ -83,7 +84,8 @@ final class WebhookWiringTest extends KernelTestCase
         // The kernel's frozen clock: 90 days before 2026-11-27 10:00 UTC.
         self::assertSame('2026-08-29T10:00:00+00:00', $pruner->cutoff()->format(\DATE_ATOM));
         self::assertTrue($container->has(PruneWebhookEventsHandler::class));
-        self::assertSame([StartProcess::class => WebhookBundle::TRANSPORT], WebhookBundle::messengerConfig([])['routing']);
+        // Only the bundle's own asynchronous messages are routed.
+        self::assertSame([StartProcess::class => WebhookBundle::TRANSPORT, ClassifyEvent::class => WebhookBundle::TRANSPORT], WebhookBundle::messengerConfig([])['routing']);
         self::assertArrayNotHasKey(PruneWebhookEvents::class, WebhookBundle::messengerConfig([])['routing']);
     }
 
@@ -396,3 +398,4 @@ final class WebhookWiringTest extends KernelTestCase
 // - revised 2026-12-03 (a source that is never enabled for the disabled-adapter case, gitlab is a shipped adapter now)
 // - revised 2026-12-03 (Basecamp 4 adapter enabled in the test kernel)
 // - revised 2026-12-08 (five permissions, event reader, payload and prune routes)
+// - revised 2026-12-08 (the bundle routes ClassifyEvent besides StartProcess, never PruneWebhookEvents)

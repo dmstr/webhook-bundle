@@ -28,7 +28,8 @@ use Symfony\Component\Uid\Uuid;
 /**
  * Kernel- and database-free: `webhook:event:list` and `webhook:event:show`
  * against {@see InMemoryWebhookStore}. Newest first, the filters of the
- * API, the CloudEvents fields, and never the payload. `webhook:event:payload`
+ * API, the CloudEvents fields, the route origin, the filter attributes
+ * (show only), and never the payload. `webhook:event:payload`
  * is the explicit opt-in that prints it, raw and alone. `webhook:event:prune`:
  * the validation of `--days`, `--async` (dispatches
  * {@see PruneWebhookEvents}, deletes nothing here) and the dry run's report
@@ -105,7 +106,7 @@ final class EventCommandsTest extends TestCase
         self::assertSame(Command::SUCCESS, $tester->execute(['id' => (string) $event->getId()]));
 
         $display = $tester->getDisplay();
-        foreach (['id', 'endpoint', 'source', 'type', 'time', 'status', 'reason', 'dedupeKey', 'route', 'processInstanceId', 'replyReference', 'error', 'receivedAt'] as $field) {
+        foreach (['id', 'endpoint', 'source', 'type', 'time', 'status', 'reason', 'dedupeKey', 'route', 'routeOrigin', 'processInstanceId', 'replyReference', 'attributes', 'error', 'receivedAt'] as $field) {
             self::assertStringContainsString($field, $display);
         }
         self::assertStringContainsString('shown ('.$endpoint->getId().')', $display);
@@ -114,6 +115,93 @@ final class EventCommandsTest extends TestCase
         self::assertStringContainsString('delivery-1', $display);
         self::assertStringNotContainsString('payload', $display);
         self::assertStringNotContainsString('payload-must-not-be-shown', $display);
+    }
+
+    /**
+     * @return iterable<string, array{?string, ?string, string}>
+     */
+    public static function routeOrigins(): iterable
+    {
+        yield 'rule' => ['answer-mention', WebhookEvent::ROUTE_ORIGIN_RULE, 'rule'];
+        yield 'classifier' => ['answer-mention', WebhookEvent::ROUTE_ORIGIN_CLASSIFIER, 'classifier'];
+        yield 'no route' => [null, null, '-'];
+    }
+
+    #[DataProvider('routeOrigins')]
+    public function testShowPrintsTheRouteOrigin(?string $route, ?string $origin, string $shown): void
+    {
+        $endpoint = $this->store->stored('origins', 'event-secret-0123456789abcdefghijklmnop');
+        $event = $this->event($endpoint, 'delivery-origin')->setRoute($route);
+        self::set($event, 'routeOrigin', $origin);
+        $tester = $this->tester(EventShowCommand::class);
+
+        self::assertSame(Command::SUCCESS, $tester->execute(['id' => (string) $event->getId()]));
+
+        $display = $tester->getDisplay();
+        self::assertMatchesRegularExpression('/^\s*route\s+'.preg_quote($route ?? '-', '/').'\s*$/m', $display);
+        self::assertMatchesRegularExpression('/^\s*routeOrigin\s+'.preg_quote($shown, '/').'\s*$/m', $display);
+    }
+
+    public function testShowPrintsTheAttributesAsOneJsonLine(): void
+    {
+        $endpoint = $this->store->stored('attributes', 'event-secret-0123456789abcdefghijklmnop');
+        $event = $this->event($endpoint, 'delivery-attributes');
+        self::set($event, 'attributes', ['noteable_type' => 'MergeRequest', 'project_id' => 42, 'confidential' => false, 'path' => 'group/project']);
+        $tester = $this->tester(EventShowCommand::class);
+
+        self::assertSame(Command::SUCCESS, $tester->execute(['id' => (string) $event->getId()]));
+
+        self::assertMatchesRegularExpression(
+            '/^\s*attributes\s+'.preg_quote('{"noteable_type":"MergeRequest","project_id":42,"confidential":false,"path":"group/project"}', '/').'\s*$/m',
+            $tester->getDisplay(),
+        );
+        self::assertStringNotContainsString('payload-must-not-be-shown', $tester->getDisplay());
+    }
+
+    public function testShowPrintsADashWithoutAttributesAndAnEmptyObjectForNone(): void
+    {
+        $endpoint = $this->store->stored('no-attributes', 'event-secret-0123456789abcdefghijklmnop');
+        $without = $this->event($endpoint, 'delivery-without');
+        $empty = $this->event($endpoint, 'delivery-empty');
+        self::set($empty, 'attributes', []);
+        $tester = $this->tester(EventShowCommand::class);
+
+        self::assertSame(Command::SUCCESS, $tester->execute(['id' => (string) $without->getId()]));
+        self::assertMatchesRegularExpression('/^\s*attributes\s+-\s*$/m', $tester->getDisplay());
+
+        self::assertSame(Command::SUCCESS, $tester->execute(['id' => (string) $empty->getId()]));
+        self::assertMatchesRegularExpression('/^\s*attributes\s+\{\}\s*$/m', $tester->getDisplay());
+    }
+
+    public function testListNeverShowsTheAttributes(): void
+    {
+        $endpoint = $this->store->stored('listed', 'event-secret-0123456789abcdefghijklmnop');
+        $event = $this->event($endpoint, 'delivery-listed');
+        self::set($event, 'attributes', ['marker' => 'attribute-must-not-be-listed']);
+        $tester = $this->tester(EventListCommand::class);
+
+        self::assertSame(Command::SUCCESS, $tester->execute([]));
+
+        $display = $tester->getDisplay();
+        self::assertStringContainsString('delivery-listed', $display);
+        self::assertStringNotContainsString('attribute-must-not-be-listed', $display);
+        self::assertStringNotContainsString('marker', $display);
+        self::assertStringNotContainsString('payload-must-not-be-shown', $display);
+    }
+
+    public function testListFiltersByTheStatusClassifying(): void
+    {
+        $endpoint = $this->store->stored('classified', 'event-secret-0123456789abcdefghijklmnop');
+        $this->event($endpoint, 'classifying-key')->setStatus(WebhookEvent::STATUS_CLASSIFYING);
+        $this->event($endpoint, 'received-key');
+        $tester = $this->tester(EventListCommand::class);
+
+        self::assertSame(Command::SUCCESS, $tester->execute(['--status' => 'classifying']), $tester->getDisplay());
+
+        $display = $tester->getDisplay();
+        self::assertStringContainsString('classifying-key', $display);
+        self::assertStringNotContainsString('received-key', $display);
+        self::assertStringContainsString('1 row(s).', $display);
     }
 
     public function testShowOfAnUnknownEventFails(): void
@@ -228,6 +316,12 @@ final class EventCommandsTest extends TestCase
         return $event;
     }
 
+    /** Sets a field the intake writes through DBAL (no setter on the entity). */
+    private static function set(WebhookEvent $event, string $property, mixed $value): void
+    {
+        new \ReflectionProperty(WebhookEvent::class, $property)->setValue($event, $value);
+    }
+
     /**
      * @param class-string<EventListCommand|EventShowCommand|EventPayloadCommand> $class
      */
@@ -238,3 +332,4 @@ final class EventCommandsTest extends TestCase
 }
 
 // - revised 2026-12-08 (webhook:event:payload and webhook:event:prune)
+// - revised 2026-12-08 (route origin, attributes, status classifying)

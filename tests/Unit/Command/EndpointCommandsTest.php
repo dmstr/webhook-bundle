@@ -29,7 +29,8 @@ use Symfony\Component\Console\Tester\CommandTester;
  * validation errors of the API; the secret never in the output (only the
  * mask); a rotation stamping and reporting `secretChangedAt`; omitted or
  * masked secret keeping the stored one; the mode required on create and
- * changeable on update. Uniqueness of the slug, the audit
+ * changeable on update; the classifier rate limit validated like the
+ * actor rate limit and kept when not given. Uniqueness of the slug, the audit
  * entries and the flush against PostgreSQL are covered by
  * {@see \Dmstr\Webhook\Tests\Integration\Command\WebhookCommandsDatabaseTest}
  * (group `database`).
@@ -66,6 +67,7 @@ final class EndpointCommandsTest extends TestCase
             '--flowable-connection' => (string) $flowable->getId(),
             '--reply-connection' => 'gitlab-reply',
             '--classifier-agent' => '/api/agents/classifier',
+            '--classifier-rate-limit' => '7',
             '--body-cap' => '4096',
             '--rate-limit' => '30',
         ]);
@@ -86,6 +88,7 @@ final class EndpointCommandsTest extends TestCase
         self::assertSame($flowable, $endpoint->getFlowableConnection());
         self::assertSame($reply, $endpoint->getReplyConnection());
         self::assertSame('/api/agents/classifier', $endpoint->getClassifierAgent());
+        self::assertSame(7, $endpoint->getClassifierRateLimit());
         self::assertSame(4096, $endpoint->getBodyCap());
         self::assertSame(30, $endpoint->getRateLimit());
         self::assertSame(1, $this->store->flushes);
@@ -113,6 +116,8 @@ final class EndpointCommandsTest extends TestCase
         self::assertTrue($endpoint->isActive());
         self::assertSame([], $endpoint->getIpAllowlist());
         self::assertSame(WebhookEndpoint::DEFAULT_ACTOR_RATE_LIMIT, $endpoint->getActorRateLimit());
+        self::assertSame(WebhookEndpoint::DEFAULT_CLASSIFIER_RATE_LIMIT, $endpoint->getClassifierRateLimit());
+        self::assertMatchesRegularExpression('/^\s*classifierRateLimit\s+20\s*$/m', $tester->getDisplay());
         self::assertNull($endpoint->getBodyCap());
         self::assertNull($endpoint->getRateLimit());
         self::assertStringContainsString('default (1048576)', $tester->getDisplay());
@@ -163,6 +168,9 @@ final class EndpointCommandsTest extends TestCase
         yield 'body cap above 1 MiB' => [['--body-cap' => '1048577'], 'bodyCap'];
         yield 'rate limit zero' => [['--rate-limit' => '0'], 'rateLimit'];
         yield 'actor rate limit zero' => [['--actor-rate-limit' => '0'], 'actorRateLimit'];
+        yield 'classifier rate limit zero' => [['--classifier-rate-limit' => '0'], 'classifierRateLimit: This value should be between 1 and 10000.'];
+        yield 'negative classifier rate limit' => [['--classifier-rate-limit' => '-1'], 'classifierRateLimit: This value should be between 1 and 10000.'];
+        yield 'classifier rate limit above the maximum' => [['--classifier-rate-limit' => (string) (WebhookEndpoint::MAX_RATE_LIMIT + 1)], 'classifierRateLimit: This value should be between 1 and 10000.'];
         yield 'disabled source type' => [['--source-type' => 'gitlab'], 'sourceType'];
         yield 'invalid slug' => [['slug' => 'Not A Slug'], 'slug'];
     }
@@ -195,6 +203,10 @@ final class EndpointCommandsTest extends TestCase
         yield 'body cap' => [['--body-cap' => '1MB'], '--body-cap must be an integer.'];
         yield 'rate limit' => [['--rate-limit' => '1.5'], '--rate-limit must be an integer.'];
         yield 'actor rate limit' => [['--actor-rate-limit' => ''], '--actor-rate-limit must be an integer.'];
+        yield 'empty classifier rate limit' => [['--classifier-rate-limit' => ''], '--classifier-rate-limit must be an integer.'];
+        yield 'non-numeric classifier rate limit' => [['--classifier-rate-limit' => 'many'], '--classifier-rate-limit must be an integer.'];
+        yield 'fractional classifier rate limit' => [['--classifier-rate-limit' => '1.5'], '--classifier-rate-limit must be an integer.'];
+        yield 'classifier rate limit "default"' => [['--classifier-rate-limit' => 'default'], '--classifier-rate-limit must be an integer.'];
         yield 'unknown connection' => [['--flowable-connection' => 'nowhere'], '--flowable-connection: unknown connection "nowhere".'];
     }
 
@@ -243,6 +255,52 @@ final class EndpointCommandsTest extends TestCase
         self::assertSame($ciphertext, $endpoint->getSecretCiphertext());
         self::assertSame($changedAt, $endpoint->getSecretChangedAt());
         self::assertSame(self::SECRET, $this->store->secrets->secret($endpoint));
+    }
+
+    public function testUpdateChangesTheClassifierRateLimitOnlyWhenGiven(): void
+    {
+        $endpoint = $this->store->stored('classifier-budget', self::SECRET)->setClassifierRateLimit(5)->setActorRateLimit(3);
+
+        $tester = $this->tester(EndpointUpdateCommand::class);
+        self::assertSame(Command::SUCCESS, $tester->execute(['endpoint' => 'classifier-budget', '--actor-rate-limit' => '4']), $tester->getDisplay());
+        self::assertSame(5, $endpoint->getClassifierRateLimit());
+        self::assertSame(4, $endpoint->getActorRateLimit());
+        self::assertMatchesRegularExpression('/^\s*classifierRateLimit\s+5\s*$/m', $tester->getDisplay());
+
+        $tester = $this->tester(EndpointUpdateCommand::class);
+        self::assertSame(Command::SUCCESS, $tester->execute(['endpoint' => 'classifier-budget', '--classifier-rate-limit' => ' 120 ']), $tester->getDisplay());
+        self::assertSame(120, $endpoint->getClassifierRateLimit());
+        self::assertSame(4, $endpoint->getActorRateLimit());
+        self::assertMatchesRegularExpression('/^\s*classifierRateLimit\s+120\s*$/m', $tester->getDisplay());
+        self::assertSame(2, $this->store->flushes);
+    }
+
+    public function testARejectedClassifierRateLimitOnUpdateRefreshesAndDoesNotFlush(): void
+    {
+        $this->store->stored('classifier-reject', self::SECRET);
+
+        foreach (['0' => 'classifierRateLimit: This value should be between 1 and 10000.', '10001' => 'classifierRateLimit: This value should be between 1 and 10000.', 'x' => '--classifier-rate-limit must be an integer.'] as $value => $message) {
+            $tester = $this->tester(EndpointUpdateCommand::class);
+            self::assertSame(Command::FAILURE, $tester->execute(['endpoint' => 'classifier-reject', '--classifier-rate-limit' => (string) $value]));
+            self::assertStringContainsString($message, self::flat($tester->getDisplay()));
+        }
+        self::assertSame(3, $this->store->refreshes);
+        self::assertSame(0, $this->store->flushes);
+    }
+
+    public function testTheClassifierAgentAcceptsAnyStringAndAnEmptyValueClearsIt(): void
+    {
+        $endpoint = $this->store->stored('agent', self::SECRET);
+
+        foreach (['classifier-7', '/api/agents/0190f1d2-0000-7000-8000-000000000000', 'any text, with spaces'] as $agent) {
+            $tester = $this->tester(EndpointUpdateCommand::class);
+            self::assertSame(Command::SUCCESS, $tester->execute(['endpoint' => 'agent', '--classifier-agent' => ' '.$agent.' ']), $tester->getDisplay());
+            self::assertSame($agent, $endpoint->getClassifierAgent());
+        }
+
+        $tester = $this->tester(EndpointUpdateCommand::class);
+        self::assertSame(Command::SUCCESS, $tester->execute(['endpoint' => 'agent', '--classifier-agent' => '']), $tester->getDisplay());
+        self::assertNull($endpoint->getClassifierAgent());
     }
 
     public function testUpdateByUuidRotatesTheSecretAndReportsSecretChangedAt(): void
@@ -349,16 +407,18 @@ final class EndpointCommandsTest extends TestCase
     {
         $endpoint = $this->store->stored('shown', self::SECRET, new \DateTimeImmutable('2026-03-04 05:06:07+00:00'))
             ->setIpAllowlist(['192.0.2.0/24'])
-            ->setFlowableConnection($this->connection('engine'));
+            ->setFlowableConnection($this->connection('engine'))
+            ->setClassifierRateLimit(33);
 
         foreach (['shown', (string) $endpoint->getId()] as $reference) {
             $tester = $this->tester(EndpointShowCommand::class);
             self::assertSame(Command::SUCCESS, $tester->execute(['endpoint' => $reference]));
 
             $display = $tester->getDisplay();
-            foreach (['slug', 'sourceType', 'mode', 'active', 'secret', 'secretChangedAt', 'actorId', 'actorHandle', 'allowedActorIds', 'actorRateLimit', 'ipAllowlist', 'flowableConnection', 'replyConnection', 'classifierAgent', 'bodyCap', 'rateLimit'] as $field) {
+            foreach (['slug', 'sourceType', 'mode', 'active', 'secret', 'secretChangedAt', 'actorId', 'actorHandle', 'allowedActorIds', 'actorRateLimit', 'ipAllowlist', 'flowableConnection', 'replyConnection', 'classifierAgent', 'classifierRateLimit', 'bodyCap', 'rateLimit'] as $field) {
                 self::assertStringContainsString($field, $display);
             }
+            self::assertMatchesRegularExpression('/^\s*classifierRateLimit\s+33\s*$/m', $display);
             self::assertMatchesRegularExpression('/mode\s+handler/', $display);
             self::assertStringContainsString('2026-03-04T05:06:07+00:00', $display);
             self::assertStringContainsString('192.0.2.0/24', $display);
@@ -481,3 +541,4 @@ final class EndpointCommandsTest extends TestCase
 }
 
 // - revised 2026-12-03 (endpoint mode: required on create, changeable, shown)
+// - revised 2026-12-08 (option --classifier-rate-limit, classifier agent as any string)

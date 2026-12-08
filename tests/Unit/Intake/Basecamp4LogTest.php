@@ -16,6 +16,7 @@ use Dmstr\Webhook\Entity\WebhookEndpoint;
 use Dmstr\Webhook\Entity\WebhookEvent;
 use Dmstr\Webhook\Intake\AcceptedDelivery;
 use Dmstr\Webhook\Intake\ActorRateLimiter;
+use Dmstr\Webhook\Intake\ClassifierRateLimiter;
 use Dmstr\Webhook\Intake\DeliveryHandlerInterface;
 use Dmstr\Webhook\Intake\DeliveryHandOff;
 use Dmstr\Webhook\Intake\EndpointRateLimiter;
@@ -345,6 +346,7 @@ final class Basecamp4LogTest extends TestCase
             $events,
             new EventFilter(),
             new ActorRateLimiter(new SlidingWindowLimiter(new InMemoryStorage())),
+            new ClassifierRateLimiter(new SlidingWindowLimiter(new InMemoryStorage())),
             new EventRouter($entityManager, new RouteMatcher()),
             new RecordingMessageBus(),
             $this->logger,
@@ -636,3 +638,5 @@ final class Basecamp4LogTest extends TestCase
         ];
     }
 }
+
+// - revised 2026-12-08 (classifier rate limiter of the intake)

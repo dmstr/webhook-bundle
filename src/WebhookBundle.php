@@ -19,9 +19,18 @@ use Dmstr\Webhook\Answer\DoctrineAnswerEvents;
 use Dmstr\Webhook\Answer\ErrorAnswerHandler;
 use Dmstr\Webhook\Answer\Reply\AnswerReplyPortInterface;
 use Dmstr\Webhook\Answer\Reply\Gitlab\GitlabAnswerReplyPort;
+use Dmstr\Webhook\Classifier\Agent\ClassifierAgentInterface;
+use Dmstr\Webhook\Classifier\Agent\Neuron\NeuronClassifierAgent;
+use Dmstr\Webhook\Classifier\ClassificationCatchUp;
+use Dmstr\Webhook\Classifier\ClassificationFailureListener;
+use Dmstr\Webhook\Classifier\ClassifierMessageBuilder;
+use Dmstr\Webhook\Classifier\ClassifyEvent;
+use Dmstr\Webhook\Classifier\ClassifyEventHandler;
+use Dmstr\Webhook\Classifier\EventClassifier;
 use Dmstr\Webhook\DependencyInjection\Compiler\RemoveDisabledAdaptersPass;
 use Dmstr\Webhook\DependencyInjection\Compiler\RemoveReplyClientsWithoutTransportPass;
 use Dmstr\Webhook\DependencyInjection\Compiler\ResolveAnswerWorkerPass;
+use Dmstr\Webhook\DependencyInjection\Compiler\ResolveClassifierPass;
 use Dmstr\Webhook\DependencyInjection\OptionalLibraries;
 use Dmstr\Webhook\Intake\DeliveryHandlerInterface;
 use Dmstr\Webhook\Process\Flowable\FlowableProcessEngine;
@@ -114,6 +123,20 @@ use function Symfony\Component\DependencyInjection\Loader\Configurator\tagged_it
  *    symfony/doctrine-messenger) and a worker that consumes it; until then
  *    routed events wait for the catch-up of routed events. Never `sync://`:
  *    the start must not run in the request.
+ *  - the classifier fallback of the mode `process` (optional): an event no
+ *    route rule matched on an endpoint with a classifier agent becomes
+ *    `classifying` in the intake, which dispatches one {@see ClassifyEvent}
+ *    (the event id only, routed to {@see self::TRANSPORT} like the start
+ *    message); {@see ClassifyEventHandler} claims the event, asks the agent
+ *    {@see ClassifierAgentInterface} once ({@see EventClassifier}) and routes
+ *    or ignores it, and {@see ClassificationFailureListener} ignores it
+ *    (`classifier_failed`) when Messenger gives the message up. The worker
+ *    is in the container only when a {@see ClassifierAgentInterface}
+ *    service exists ({@see ResolveClassifierPass}): the host's own
+ *    definition or alias of that id wins; otherwise {@see NeuronClassifierAgent}
+ *    under the same conditions as {@see NeuronAnswerAgent} (below). The
+ *    catch-up of the process start also catches up the classification
+ *    ({@see ClassificationCatchUp}).
  *
  * Configuration (`dmstr_webhook`), published as container parameters:
  *  - `adapters`: map source => enabled flag; `passthrough` is enabled
@@ -147,6 +170,11 @@ use function Symfony\Component\DependencyInjection\Loader\Configurator\tagged_it
  *    `claim_lease` of {@see ErrorAnswerHandler}); not published as
  *    parameters. The tool map is empty by default and the bundle ships no
  *    tool names: an empty map refuses every tool call of the agent.
+ *  - `classifier.claim_lease`: seconds the claim of a classification attempt
+ *    blocks other attempts (default {@see EventClassifier::DEFAULT_CLAIM_LEASE},
+ *    longer than one model call, shorter than `catch_up.max_age`); bound to
+ *    the classifier and the catch-up of the classification, not published
+ *    as a parameter.
  *
  * The answer worker (optional; external worker handlers of the topics
  * `webhook-answer` and `webhook-error-answer` of the shipped BPMN,
@@ -253,6 +281,17 @@ final class WebhookBundle extends AbstractBundle
                         ->thenInvalid('The age limit max_age must be greater than the lease of a start claim ('.ProcessStarter::LEASE_SECONDS.' seconds), or an event whose start attempt died is never caught up: %s.')
                     ->end()
                 ->end()
+                ->arrayNode('classifier')
+                    ->info('Settings of the classifier worker (the fallback of the mode process for events no route rule matched).')
+                    ->addDefaultsIfNotSet()
+                    ->children()
+                        ->integerNode('claim_lease')
+                            ->info('Seconds the claim of a classification attempt blocks other attempts; longer than one model call and shorter than catch_up.max_age. The claim of an attempt that died expires after it.')
+                            ->min(1)
+                            ->defaultValue(EventClassifier::DEFAULT_CLAIM_LEASE)
+                        ->end()
+                    ->end()
+                ->end()
                 ->arrayNode('retention')
                     ->info('Retention of webhook events (WebhookEventPruner, command webhook:event:prune, message PruneWebhookEvents).')
                     ->addDefaultsIfNotSet()
@@ -297,6 +336,10 @@ final class WebhookBundle extends AbstractBundle
                         ->end()
                     ->end()
                 ->end()
+            ->end()
+            ->validate()
+                ->ifTrue(static fn (array $config): bool => $config['classifier']['claim_lease'] >= $config['catch_up']['max_age'])
+                ->thenInvalid('The lease of a classification claim (classifier.claim_lease) must be below the age limit of the catch-up (catch_up.max_age), or an event whose classification attempt died is never dispatched again: %s.')
             ->end();
     }
 
@@ -363,7 +406,7 @@ final class WebhookBundle extends AbstractBundle
     }
 
     /**
-     * @param array{adapters: array<string, bool>, body_cap: int, rate_limit: int, catch_up: array{min_age: int, max_age: int}, retention: array{days: int}, answer: array{claim_lease: int, max_attempts: int, retry_delay: int, tool_project_arguments: array<string, string>}} $config
+     * @param array{adapters: array<string, bool>, body_cap: int, rate_limit: int, catch_up: array{min_age: int, max_age: int}, classifier: array{claim_lease: int}, retention: array{days: int}, answer: array{claim_lease: int, max_attempts: int, retry_delay: int, tool_project_arguments: array<string, string>}} $config
      */
     public function loadExtension(array $config, ContainerConfigurator $container, ContainerBuilder $builder): void
     {
@@ -411,6 +454,7 @@ final class WebhookBundle extends AbstractBundle
         }
 
         $this->loadAnswerWorker($config['answer'], $container, $builder);
+        $this->loadClassifier($config['classifier'], $container, $builder);
 
         // The process engine port: one implementation, the alias of the
         // interface points to it. FlowableProcessEngine takes the
@@ -424,13 +468,14 @@ final class WebhookBundle extends AbstractBundle
 
     /**
      * The prepended `framework.messenger` configuration: {@see StartProcess}
-     * routed to {@see self::TRANSPORT}, and the transport itself with
+     * and {@see ClassifyEvent} routed to {@see self::TRANSPORT}, and the transport itself with
      * {@see self::DEFAULT_TRANSPORT_DSN} only when none of the given
      * `framework` configurations (the application's, loaded before the
      * prepend) names a transport {@see self::TRANSPORT}. Both are keyed maps
      * that FrameworkBundle merges by key, later configurations winning: the
      * application's routing of other messages keeps the routing of
-     * {@see StartProcess}, and the application may route it elsewhere.
+     * {@see StartProcess} and {@see ClassifyEvent}, and the application may
+     * route them elsewhere.
      *
      * @param list<array<string, mixed>> $frameworkConfigs
      *
@@ -438,7 +483,7 @@ final class WebhookBundle extends AbstractBundle
      */
     public static function messengerConfig(array $frameworkConfigs): array
     {
-        $messenger = ['routing' => [StartProcess::class => self::TRANSPORT]];
+        $messenger = ['routing' => [StartProcess::class => self::TRANSPORT, ClassifyEvent::class => self::TRANSPORT]];
         foreach ($frameworkConfigs as $config) {
             $transports = $config['messenger']['transports'] ?? null;
             if (\is_array($transports) && \array_key_exists(self::TRANSPORT, $transports)) {
@@ -495,11 +540,62 @@ final class WebhookBundle extends AbstractBundle
     }
 
     /**
-     * Whether the Neuron agent is registered: dmstr/neuron-ai-bundle is
-     * installed ({@see OptionalLibraries}) and its bundle is registered in
-     * the kernel. Its services are checked at compile time
-     * ({@see ResolveAnswerWorkerPass}), because that bundle's extension may
-     * load after this one.
+     * The classifier worker: the message builder, the classifier with the
+     * lease of `dmstr_webhook.classifier`, the message handler and the
+     * failure listener (autoconfigured: Messenger's handler tag and the
+     * event listener tag come from their attributes), all removed again
+     * unless a {@see ClassifierAgentInterface} service exists at compile time
+     * ({@see ResolveClassifierPass}); and the catch-up of the classification,
+     * which stays (it expires old `classifying` events also without a
+     * classifier) and is autowired into {@see ProcessStartCatchUp}. The
+     * default {@see ClassifierAgentInterface} is {@see NeuronClassifierAgent}
+     * under the same decision as the Neuron answer agent
+     * ({@see self::loadsNeuronAgent()}); it is removed again unless the
+     * services of neuron-ai-bundle it takes exist ({@see ResolveClassifierPass}).
+     *
+     * @param array{claim_lease: int} $classifier
+     */
+    private function loadClassifier(array $classifier, ContainerConfigurator $container, ContainerBuilder $builder): void
+    {
+        $services = $container->services()
+            ->defaults()
+            ->autowire()
+            ->autoconfigure();
+
+        $services->set(ClassifierMessageBuilder::class);
+        // The clock as for the process start; the channel `webhook` autowired.
+        $services->set(EventClassifier::class)
+            ->arg('$clock', service('clock')->ignoreOnInvalid())
+            ->arg('$claimLease', $classifier['claim_lease']);
+        $services->set(ClassifyEventHandler::class);
+        // The same clock and lease: it ends only an event without a live claim.
+        $services->set(ClassificationFailureListener::class)
+            ->arg('$clock', service('clock')->ignoreOnInvalid())
+            ->arg('$claimLease', $classifier['claim_lease']);
+        // Its classifier flag is set by ResolveClassifierPass.
+        $services->set(ClassificationCatchUp::class)
+            ->arg('$clock', service('clock')->ignoreOnInvalid())
+            ->arg('$minAgeSeconds', '%dmstr_webhook.catch_up.min_age%')
+            ->arg('$maxAgeSeconds', '%dmstr_webhook.catch_up.max_age%')
+            ->arg('$leaseSeconds', $classifier['claim_lease']);
+
+        // The default classifier agent. A host's own definition or alias of
+        // the interface wins over this alias (its configuration is merged
+        // after the extensions'), as for the answer agent.
+        if ($this->loadsNeuronAgent($builder)) {
+            $services->set(NeuronClassifierAgent::class)
+                ->arg('$agents', service(ResolveAnswerWorkerPass::NEURON_AGENT_RESOLVER))
+                ->arg('$runner', service(ResolveAnswerWorkerPass::NEURON_AGENT_RUNNER));
+            $services->alias(ClassifierAgentInterface::class, NeuronClassifierAgent::class);
+        }
+    }
+
+    /**
+     * Whether the Neuron agents (answer and classifier) are registered:
+     * dmstr/neuron-ai-bundle is installed ({@see OptionalLibraries}) and its
+     * bundle is registered in the kernel. Its services are checked at compile
+     * time ({@see ResolveAnswerWorkerPass}, {@see ResolveClassifierPass}),
+     * because that bundle's extension may load after this one.
      */
     private function loadsNeuronAgent(ContainerBuilder $builder): bool
     {
@@ -576,6 +672,11 @@ final class WebhookBundle extends AbstractBundle
         // 100), before the tagged iterators are resolved (optimization
         // passes) and before the kernel's own pass (priority -10000).
         $container->addCompilerPass(new ResolveAnswerWorkerPass(), PassConfig::TYPE_BEFORE_OPTIMIZATION, -10);
+        // After the autoconfiguration that tags the classifier's message
+        // handler and failure listener (priority 100), before Messenger's
+        // pass collects the handlers and the listeners are registered
+        // (FrameworkBundle, priority 0 and later).
+        $container->addCompilerPass(new ResolveClassifierPass(), PassConfig::TYPE_BEFORE_OPTIMIZATION, 10);
     }
 }
 
@@ -589,3 +690,6 @@ final class WebhookBundle extends AbstractBundle
 // - revised 2026-12-06 (process start catch-up: configuration of its window)
 // - revised 2026-12-07 (answer worker: configuration node, conditional registration of handlers, reply port and Neuron agent)
 // - revised 2026-12-08 (retention: configuration of the default retention, class doc of the payload and prune operations)
+// - revised 2026-12-08 (classifier worker: configuration node, Messenger routing of the classify message, conditional registration, catch-up)
+// - revised 2026-12-08 (Neuron classifier agent as the default classifier port)
+// - revised 2026-12-08 (classifier failure listener: clock and claim lease)

@@ -6,6 +6,7 @@ declare(strict_types=1);
 
 namespace Dmstr\Webhook\Process\Start;
 
+use Dmstr\Webhook\Classifier\ClassificationCatchUp;
 use Dmstr\Webhook\Intake\EventStore;
 use Psr\Clock\ClockInterface;
 use Psr\Log\LoggerInterface;
@@ -46,6 +47,14 @@ use Symfony\Component\Uid\Uuid;
  *    run tries again, until it leaves the window.
  * One failing event never stops the others.
  *
+ * The same run also catches up the classification of events no route rule
+ * matched ({@see ClassificationCatchUp}, when the container has it): it
+ * expires the `classifying` events beyond the age limit and, where a
+ * classifier is available, dispatches their {@see \Dmstr\Webhook\Classifier\ClassifyEvent}
+ * again for those within the window; its counts are
+ * {@see ProcessStartCatchUpResult::$classification}, its summary a log line
+ * of its own.
+ *
  * Log lines on the channel `webhook` (event id, category, class of a
  * failure, counts; never the payload, a note text, a secret or the text of
  * the engine): `error` an event set to `failed`, `info` an event left
@@ -70,6 +79,7 @@ final readonly class ProcessStartCatchUp
      * @param int $minAgeSeconds the minimum age of a caught-up event (`dmstr_webhook.catch_up.min_age`), at least 1
      * @param int $maxAgeSeconds the age limit of a caught-up event (`dmstr_webhook.catch_up.max_age`), greater than $minAgeSeconds
      * @param int $leaseSeconds  the lease of a start claim, as the starter's
+     * @param ClassificationCatchUp|null $classifications the catch-up of the classification, run after the start part; null skips it
      */
     public function __construct(
         private EventStore $events,
@@ -79,6 +89,7 @@ final readonly class ProcessStartCatchUp
         public int $minAgeSeconds = self::DEFAULT_MIN_AGE,
         public int $maxAgeSeconds = self::DEFAULT_MAX_AGE,
         private int $leaseSeconds = ProcessStarter::LEASE_SECONDS,
+        private ?ClassificationCatchUp $classifications = null,
     ) {
         if ($minAgeSeconds < 1 || $maxAgeSeconds <= $minAgeSeconds) {
             throw new \InvalidArgumentException('The minimum age of the catch-up must be at least one second and below its age limit.');
@@ -105,9 +116,10 @@ final readonly class ProcessStartCatchUp
     }
 
     /**
-     * Starts the selected events (see the class comment). Throws only when
-     * the selection itself fails (e.g. the database is down); the failure
-     * of one event is counted in the result.
+     * Starts the selected events, then catches up the classification (see
+     * the class comment). Throws only when a selection itself fails (e.g.
+     * the database is down); the failure of one event is counted in the
+     * result.
      *
      * @param int|null $limit at most this many events, {@see self::DEFAULT_LIMIT} when null; at least 1
      */
@@ -193,6 +205,9 @@ final readonly class ProcessStartCatchUp
             $this->webhookLogger->debug(self::SUMMARY_MESSAGE, $summary);
         }
 
-        return $result;
+        // The classification part after the start part (its own summary line).
+        return null === $this->classifications ? $result : $result->withClassification($this->classifications->run($limit ?? self::DEFAULT_LIMIT));
     }
 }
+
+// - revised 2026-12-08 (classifier: the catch-up of the classification in the same run)
