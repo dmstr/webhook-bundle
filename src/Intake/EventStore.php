@@ -667,6 +667,45 @@ final readonly class EventStore
     }
 
     /**
+     * The columns of an event the classification needs, read through DBAL
+     * in one SELECT (no ORM state):
+     *
+     *     SELECT endpoint_id, status, type, attributes, payload,
+     *            project_kind, target_kind, note_kind, discussion_kind
+     *     FROM webhook_event WHERE id = :id
+     *
+     * `endpoint_id` as a {@see Uuid}, `attributes` decoded (an array or
+     * null), the kinds of the references only (never their ids); null when
+     * the event does not exist. The payload is the raw request body, from
+     * which the worker reads the note text through the adapter; it goes
+     * nowhere else.
+     *
+     * @return array<string, mixed>|null
+     */
+    public function classificationCandidate(Uuid $eventId): ?array
+    {
+        $connection = $this->entityManager->getConnection();
+        $columns = ['endpoint_id', 'status', 'type', 'attributes', 'payload'];
+        foreach (self::REFERENCE_ROLES as $role) {
+            $columns[] = $role.'_kind';
+        }
+
+        $row = $connection->fetchAssociative(
+            'SELECT '.implode(', ', $columns).' FROM '.WebhookEvent::TABLE.' WHERE id = :id',
+            ['id' => $eventId],
+            ['id' => 'uuid'],
+        );
+        if (false === $row) {
+            return null;
+        }
+        $row['endpoint_id'] = $connection->convertToPHPValue($row['endpoint_id'], 'uuid');
+        $attributes = null === $row['attributes'] ? null : $connection->convertToPHPValue($row['attributes'], Types::JSON);
+        $row['attributes'] = \is_array($attributes) ? $attributes : null;
+
+        return $row;
+    }
+
+    /**
      * Claims a started event without posted answer for one answer attempt
      * and counts the attempt, in one conditional update:
      *
@@ -1039,3 +1078,4 @@ final readonly class EventStore
 // - revised 2026-12-06 (process start: selection of the catch-up candidates)
 // - revised 2026-12-07 (answer of a started event: claim with attempt counter, release, record and fail)
 // - revised 2026-12-08 (classifier fallback: route origin, filter attributes, classifying, claim, release, route, ignore, catch-up selections)
+// - revised 2026-12-08 (classifier worker: read of a classification candidate)

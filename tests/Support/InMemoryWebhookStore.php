@@ -56,7 +56,9 @@ use Symfony\Component\Validator\Validator\ValidatorInterface;
  * joined by AND/OR with parentheses: `col IS [NOT] NULL` and
  * `col <op> :param`) and `executeQuery()` for the SELECT a DBAL query
  * builder renders (`SELECT col FROM webhook_event WHERE … ORDER BY …
- * LIMIT n`). As on the database, a column the row was inserted without is
+ * LIMIT n`) and `fetchAssociative()` for the read of one row by id
+ * (`SELECT col, … FROM webhook_event WHERE id = :id`); entity lookups by id
+ * (`find()`) cover endpoints, events, routes and connections. As on the database, a column the row was inserted without is
  * null (or 0 for `answer_attempts`), timestamps have second precision and
  * are compared as instants, and ids are compared by value. The affected
  * rows are the matched rows: the statements are written so that every
@@ -216,6 +218,7 @@ final class InMemoryWebhookStore
             WebhookEndpoint::class => $this->endpoints[(string) $id] ?? null,
             ApiConfiguration::class => $this->connections[(string) $id] ?? null,
             WebhookEvent::class => array_values(array_filter($this->events, static fn (WebhookEvent $event): bool => (string) $event->getId() === (string) $id))[0] ?? null,
+            WebhookRoute::class => $this->routes[(string) $id] ?? null,
             default => null,
         });
         $entityManager->method('persist')->willReturnCallback(function (object $entity): void {
@@ -288,6 +291,7 @@ final class InMemoryWebhookStore
         $connection->method('executeStatement')->willReturnCallback(fn (string $sql, array $params = []): int => $this->executeUpdate($sql, $params));
         $connection->method('createQueryBuilder')->willReturnCallback(static fn (): QueryBuilder => new QueryBuilder($connection));
         $connection->method('getDatabasePlatform')->willReturn(new PostgreSQLPlatform());
+        $connection->method('fetchAssociative')->willReturnCallback(fn (string $sql, array $params = []): array|false => $this->fetchRow($sql, $params));
         $connection->method('executeQuery')->willReturnCallback(fn (string $sql, array $params = []): Result => new Result(new ArrayResult($this->executeSelect($sql, $params)), $connection));
         $connection->method('convertToPHPValue')->willReturnCallback(static fn (mixed $value, string $type): mixed => 'uuid' === $type && null !== $value && !$value instanceof Uuid ? Uuid::fromString((string) $value) : $value);
 
@@ -335,6 +339,37 @@ final class InMemoryWebhookStore
         }
 
         return $changed;
+    }
+
+    /**
+     * `SELECT col, … FROM webhook_event WHERE id = :id` over
+     * {@see self::$rows}: the named columns of the row (null for a column
+     * it was inserted without), false when there is none.
+     *
+     * @param array<string, mixed> $params
+     *
+     * @return array<string, mixed>|false
+     */
+    private function fetchRow(string $sql, array $params): array|false
+    {
+        if (1 !== preg_match('/^SELECT (.+?) FROM (\w+) WHERE id = :id$/s', trim($sql), $match)) {
+            throw new \LogicException(\sprintf('Unsupported query: %s', $sql));
+        }
+        if (WebhookEvent::TABLE !== $match[2]) {
+            throw new \LogicException(\sprintf('No in-memory table "%s".', $match[2]));
+        }
+        $id = self::parameter($params, 'id');
+        $row = $this->rows[(string) ($id instanceof Uuid ? $id->toRfc4122() : $id)] ?? null;
+        if (null === $row) {
+            return false;
+        }
+
+        $columns = [];
+        foreach (self::split($match[1], ',') as $column) {
+            $columns[$column] = self::column($row, $column);
+        }
+
+        return $columns;
     }
 
     /**
@@ -566,3 +601,4 @@ final class InMemoryWebhookStore
 // - revised 2026-12-03 (stored endpoints have a mode)
 // - revised 2026-12-03 (routes, DBAL rows of webhook_event with conditional updates and a write log)
 // - revised 2026-12-08 (SQL updates and the catch-up SELECT of the event store over the in-memory rows)
+// - revised 2026-12-08 (read of one event row by id, routes found by id)

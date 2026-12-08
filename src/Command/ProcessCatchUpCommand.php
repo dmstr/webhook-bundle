@@ -6,6 +6,7 @@ declare(strict_types=1);
 
 namespace Dmstr\Webhook\Command;
 
+use Dmstr\Webhook\Classifier\ClassificationCatchUpResult;
 use Dmstr\Webhook\Process\Start\ProcessStartCatchUp;
 use Dmstr\Webhook\Process\Start\ProcessStartCatchUpResult;
 use Symfony\Component\Console\Attribute\AsCommand;
@@ -32,6 +33,14 @@ use Symfony\Component\Uid\Uuid;
  * when it stays `routed` for the next run), then the counts. The output
  * names only reason categories, never text of the engine, a secret or a
  * payload.
+ *
+ * The same run catches up the classification of events no route rule
+ * matched ({@see \Dmstr\Webhook\Classifier\ClassificationCatchUp}): one
+ * more line names how many `classifying` events were dispatched again to
+ * the classifier (only where a classifier is available), how many could
+ * not be dispatched (left for the next run) and how many expired
+ * (`ignored`, `classifier_expired`). These counts do not change the exit
+ * code. The dry run lists the start candidates only.
  *
  * Exit code 0 when no event failed permanently, also when some stay
  * `routed` after a retryable failure (a warning names them; the next run
@@ -89,6 +98,7 @@ final class ProcessCatchUpCommand extends Command
         }
 
         $result = $this->catchUp->run($limit);
+        $io->writeln(self::classificationSummary($result->classification));
         if (0 === $result->selected) {
             $io->note('No routed event without process instance to catch up.');
 
@@ -117,6 +127,16 @@ final class ProcessCatchUpCommand extends Command
         return self::SUCCESS;
     }
 
+    private static function classificationSummary(ClassificationCatchUpResult $result): string
+    {
+        return \sprintf(
+            'Classifying events: %s, %d not dispatched (left for the next run), %d expired.',
+            $result->dispatching ? \sprintf('%d dispatched again to the classifier', $result->dispatched) : 'none dispatched again (no classifier available)',
+            $result->dispatchFailed,
+            $result->expired,
+        );
+    }
+
     private static function summary(ProcessStartCatchUpResult $result): string
     {
         return \sprintf(
@@ -132,3 +152,5 @@ final class ProcessCatchUpCommand extends Command
         );
     }
 }
+
+// - revised 2026-12-08 (classifier: counts of the catch-up of the classification)

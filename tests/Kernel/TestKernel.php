@@ -22,12 +22,16 @@ use Dmstr\Webhook\Answer\AnswerHandler;
 use Dmstr\Webhook\Answer\AnswerJobSteps;
 use Dmstr\Webhook\Answer\ErrorAnswerHandler;
 use Dmstr\Webhook\Answer\Reply\Gitlab\GitlabAnswerReplyPort;
+use Dmstr\Webhook\Classifier\Agent\ClassifierAgentInterface;
+use Dmstr\Webhook\Classifier\ClassificationCatchUp;
+use Dmstr\Webhook\Classifier\EventClassifier;
 use Dmstr\Webhook\DependencyInjection\OptionalLibraries;
 use Dmstr\Webhook\Process\ProcessEngineInterface;
 use Dmstr\Webhook\Process\Start\ProcessStartCatchUp;
 use Dmstr\Webhook\Process\Start\ProcessStarter;
 use Dmstr\Webhook\Reply\Gitlab\GitlabReplyClient;
 use Dmstr\Webhook\Tests\Support\FakeAnswerAgent;
+use Dmstr\Webhook\Tests\Support\FakeClassifierAgent;
 use Dmstr\Webhook\Tests\Support\FakeProcessEngine;
 use Dmstr\Webhook\Tests\Support\HostTestMessage;
 use Dmstr\Webhook\Tests\Support\RecordingDeliveryHandler;
@@ -183,7 +187,13 @@ use function Symfony\Component\DependencyInjection\Loader\Configurator\service;
  * - {@see self::ENV_ANSWER_NO_GITLAB_LIBRARY}: as {@see self::ENV_ANSWER}
  *   with m4tthumphrey/php-gitlab-api counting as not installed and
  *   `http_client` as reply transport, so there is no reply port and no
- *   answer handler.
+ *   answer handler;
+ * - {@see self::ENV_CLASSIFIER}: as {@see self::ENV_FAKE_ENGINE}, plus the
+ *   host's own classifier agent {@see FakeClassifierAgent} (public service,
+ *   the alias {@see ClassifierAgentInterface} points to it), so the
+ *   classifier worker is registered and the intake has a classifier
+ *   available; in every other variant there is no classifier agent, so the
+ *   classifier worker is not registered.
  * In every other variant there is no agent (dmstr/neuron-ai-bundle is not
  * installed with this package), so the answer handlers are not registered.
  *
@@ -191,8 +201,9 @@ use function Symfony\Component\DependencyInjection\Loader\Configurator\service;
  * it public, as a consumer of the host would keep it, so the tests can fetch
  * it; the same for the alias {@see ProcessEngineInterface} of the process
  * engine port, the {@see ProcessStarter}, the {@see ProcessStartCatchUp},
- * the Messenger transports, the services of the answer worker and
- * FlowableBundle's {@see ExternalWorkerHandlerRegistry}.
+ * the Messenger transports, the services of the answer worker,
+ * FlowableBundle's {@see ExternalWorkerHandlerRegistry}, the
+ * {@see EventClassifier} and the {@see ClassificationCatchUp}.
  *
  * Cache and logs live under the system temp directory, one directory per
  * variant, so a test run leaves no files in the repository.
@@ -215,6 +226,7 @@ final class TestKernel extends Kernel implements CompilerPassInterface
     public const string ENV_ANSWER = 'test_answer';
     public const string ENV_ANSWER_GITLAB_OFF = 'test_answer_gitlab_off';
     public const string ENV_ANSWER_NO_GITLAB_LIBRARY = 'test_answer_no_gitlab_library';
+    public const string ENV_CLASSIFIER = 'test_classifier';
 
     /** `dmstr_webhook.answer.claim_lease` of the answer variants (the default is 600). */
     public const int ANSWER_CLAIM_LEASE = 120;
@@ -339,7 +351,7 @@ final class TestKernel extends Kernel implements CompilerPassInterface
     /** Whether the host replaces the process engine port with the {@see FakeProcessEngine}. */
     public function hasFakeEngine(): bool
     {
-        return \in_array($this->environment, [self::ENV_FAKE_ENGINE, self::ENV_CATCH_UP], true);
+        return \in_array($this->environment, [self::ENV_FAKE_ENGINE, self::ENV_CATCH_UP, self::ENV_CLASSIFIER], true);
     }
 
     /** Whether FlowableBundle is registered (it needs MonologBundle). */
@@ -352,6 +364,12 @@ final class TestKernel extends Kernel implements CompilerPassInterface
     public function hasFakeAgent(): bool
     {
         return \in_array($this->environment, [self::ENV_ANSWER, self::ENV_ANSWER_GITLAB_OFF, self::ENV_ANSWER_NO_GITLAB_LIBRARY], true);
+    }
+
+    /** Whether the host provides the classifier agent {@see FakeClassifierAgent}. */
+    public function hasFakeClassifier(): bool
+    {
+        return self::ENV_CLASSIFIER === $this->environment;
     }
 
     /**
@@ -391,7 +409,7 @@ final class TestKernel extends Kernel implements CompilerPassInterface
         }
         // The same for the answer worker, where it is registered, and the
         // handler registry of FlowableBundle's runner.
-        foreach ([ProcessStarter::class, ProcessStartCatchUp::class, self::TRANSPORT_SERVICE, self::HOST_TRANSPORT_SERVICE, AnswerHandler::class, ErrorAnswerHandler::class, AnswerJobSteps::class, GitlabAnswerReplyPort::class, ExternalWorkerHandlerRegistry::class] as $id) {
+        foreach ([ProcessStarter::class, ProcessStartCatchUp::class, self::TRANSPORT_SERVICE, self::HOST_TRANSPORT_SERVICE, AnswerHandler::class, ErrorAnswerHandler::class, AnswerJobSteps::class, GitlabAnswerReplyPort::class, ExternalWorkerHandlerRegistry::class, EventClassifier::class, ClassificationCatchUp::class] as $id) {
             if ($container->hasDefinition($id)) {
                 $container->getDefinition($id)->setPublic(true);
             }
@@ -627,6 +645,12 @@ final class TestKernel extends Kernel implements CompilerPassInterface
                 ->factory([service(RecordingGitlabHttpClient::class), 'client']);
         }
 
+        if ($this->hasFakeClassifier()) {
+            // The host's own classifier agent.
+            $services->set(FakeClassifierAgent::class)->public();
+            $services->alias(ClassifierAgentInterface::class, FakeClassifierAgent::class)->public();
+        }
+
         if ($this->hasFakeEngine()) {
             // The host's own engine port; its definitions win over the
             // bundle's alias.
@@ -682,3 +706,4 @@ final class TestKernel extends Kernel implements CompilerPassInterface
 // - revised 2026-12-05 (process start: variant with the bundle's default transport, public starter and transports)
 // - revised 2026-12-06 (process start catch-up: variant with a non-default window, public catch-up service)
 // - revised 2026-12-07 (answer worker: variants with the host's agent, with the adapter off and without the GitLab library; public answer services)
+// - revised 2026-12-08 (classifier worker: variant with the host's classifier agent, public classifier services)

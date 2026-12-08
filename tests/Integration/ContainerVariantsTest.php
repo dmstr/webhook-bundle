@@ -401,7 +401,7 @@ final class ContainerVariantsTest extends KernelTestCase
     /** @return iterable<string, array{string}> */
     public static function variants(): iterable
     {
-        foreach ([TestKernel::ENV_WITH_VOTER, TestKernel::ENV_NO_CLOCK, TestKernel::ENV_MINIMAL, TestKernel::ENV_FLOWABLE, TestKernel::ENV_FAKE_ENGINE, TestKernel::ENV_DEFAULT_TRANSPORT, TestKernel::ENV_ANSWER] as $environment) {
+        foreach ([TestKernel::ENV_WITH_VOTER, TestKernel::ENV_NO_CLOCK, TestKernel::ENV_MINIMAL, TestKernel::ENV_FLOWABLE, TestKernel::ENV_FAKE_ENGINE, TestKernel::ENV_DEFAULT_TRANSPORT, TestKernel::ENV_ANSWER, TestKernel::ENV_CLASSIFIER] as $environment) {
             yield $environment => [$environment];
         }
     }
@@ -500,3 +500,4 @@ final class ContainerVariantsTest extends KernelTestCase
 // - revised 2026-12-05 (process engine port: Flowable with FlowableBundle, missing without it and in the minimal variant, the host's fake)
 // - revised 2026-12-06 (process start: routing to the transport webhook, handler and failure listener wired, the bundle's default transport, never synchronous)
 // - revised 2026-12-07 (answer worker: registered with the host's agent and the GitLab reply port, absent without agent or reply port)
+// - revised 2026-12-08 (classifier variant: the transport webhook is never synchronous)
