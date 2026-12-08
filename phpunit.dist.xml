@@ -38,8 +38,13 @@
              (TestDatabase::recreateSchema()). -->
         <env name="DATABASE_URL" value="postgresql://app:app@127.0.0.1:5432/webhook_test?serverVersion=16&amp;charset=utf8"/>
     </php>
-    <!-- Notices and warnings count only when PHP raises them in src/ -->
-    <source restrictNotices="true" restrictWarnings="true">
+    <!-- Notices and warnings count only when PHP raises them in src/.
+         Deprecations count when src/ or the tests trigger them or call the
+         deprecated code; indirect ones (raised and called inside a
+         dependency, e.g. SplObjectStorage::contains() and attach(),
+         deprecated in PHP 8.5, in dmstr/api-platform-utils-bundle 0.11) are
+         ignored, because this repository cannot fix them. -->
+    <source restrictNotices="true" restrictWarnings="true" ignoreIndirectDeprecations="true">
         <include>
             <directory>src</directory>
         </include>

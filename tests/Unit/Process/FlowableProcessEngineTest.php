@@ -134,7 +134,8 @@ final class FlowableProcessEngineTest extends TestCase
         ];
         foreach (ProcessEngineCall::cases() as $call) {
             foreach ($statuses as $name => $status) {
-                // The 0.12.1 messages carry the engine or transport text.
+                // Messages before flowable-bundle 0.14.0 carried the engine or
+                // transport text; the mapping must never pass any of it on.
                 yield $call->value.', '.$name => [$call, new FlowableApiException($status, 'Flowable said: '.self::ENGINE_TEXT), $expected[$call->value][$status]];
             }
             yield $call->value.', invalid id from engine data' => [$call, new BadRequestHttpException('Invalid Flowable id '.self::ENGINE_TEXT), ProcessEngineFailure::EngineError];

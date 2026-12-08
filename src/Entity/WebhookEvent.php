@@ -14,6 +14,7 @@ use ApiPlatform\Metadata\Get;
 use ApiPlatform\Metadata\GetCollection;
 use ApiPlatform\Metadata\Post;
 use ApiPlatform\OpenApi\Model\Operation as OpenApiOperation;
+use Dmstr\ApiPlatformUtils\Metadata\CustomAction;
 use Dmstr\Webhook\Dto\WebhookEventPayload;
 use Dmstr\Webhook\Dto\WebhookEventPruneInput;
 use Dmstr\Webhook\OpenApi\OpenApiTag;
@@ -89,6 +90,7 @@ use Symfony\Component\Uid\Uuid;
             output: WebhookEventPayload::class,
             name: 'webhook_event_payload',
             provider: WebhookEventPayloadProvider::class,
+            extraProperties: [CustomAction::MARKER => true],
         ),
         new Post(
             uriTemplate: '/webhook_events/prune',
@@ -105,6 +107,7 @@ use Symfony\Component\Uid\Uuid;
             output: WebhookEventPruneResult::class,
             name: 'webhook_event_prune',
             processor: WebhookEventPruneProcessor::class,
+            extraProperties: [CustomAction::MARKER => true],
         ),
     ],
     routePrefix: '/admin',
