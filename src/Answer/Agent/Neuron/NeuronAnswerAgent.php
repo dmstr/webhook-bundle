@@ -14,11 +14,13 @@ use Dmstr\NeuronAiBundle\Conversation\Gate\GateOutcome;
 use Dmstr\Webhook\Answer\Agent\AnswerAgentInterface;
 use Dmstr\Webhook\Answer\Agent\AnswerAgentRequest;
 use Dmstr\Webhook\Answer\Agent\AnswerAgentResult;
+use Dmstr\Webhook\Answer\Agent\AnswerTargetContext;
+use Dmstr\Webhook\Model\Reference;
 use Psr\Log\LoggerInterface;
 use Symfony\Component\HttpKernel\Exception\UnprocessableEntityHttpException;
 
 /**
- * The answer agent on dmstr/neuron-ai-bundle (0.3): one stateless turn of
+ * The answer agent on dmstr/neuron-ai-bundle (0.6): one stateless turn of
  * the agent's current published version through its headless
  * {@see AgentRunner}, nothing stored. Loadable only with neuron-ai-bundle
  * installed; it is the only class of this bundle that references it.
@@ -32,7 +34,12 @@ use Symfony\Component\HttpKernel\Exception\UnprocessableEntityHttpException;
  *     {@see ToolArgumentGuard} built from the request's tool map with the
  *     event's project as the only allowed value (none for a null project),
  *     so a call of another project, of an unmapped tool or with an empty map
- *     is refused before the tool runs.
+ *     is refused before the tool runs. With a target context
+ *     ({@see AnswerAgentRequest::$targetContext}), its fixed English text
+ *     ({@see self::systemBlock()}) is the run's system block
+ *     ({@see AgentRunOptions::$systemBlock}): a text block of its own in the
+ *     system message, next to the agent's unchanged instructions, never part
+ *     of the user message. Without one, the run is that of 0.8.0.
  *  3. A refusal of the injection gate ({@see GateOutcome::INJECTION}) →
  *     {@see AnswerAgentResult::injectionBlocked()}; every other result,
  *     refusals of the answerability gate and texts of pre-answer rules
@@ -66,7 +73,10 @@ final readonly class NeuronAnswerAgent implements AnswerAgentInterface
 
         try {
             $guard = new ToolArgumentGuard($request->toolProjectArguments, null === $request->projectId ? [] : [$request->projectId]);
-            $chat = $this->runner->runVersion($version, [['role' => 'user', 'content' => $request->question]], new AgentRunOptions(toolGuard: $guard));
+            $options = null === $request->targetContext
+                ? new AgentRunOptions(toolGuard: $guard)
+                : new AgentRunOptions(toolGuard: $guard, systemBlock: self::systemBlock($request->targetContext));
+            $chat = $this->runner->runVersion($version, [['role' => 'user', 'content' => $request->question]], $options);
         } catch (\Throwable $e) {
             return $this->log(AnswerAgentResult::failed(), $request, $e);
         }
@@ -78,6 +88,27 @@ final readonly class NeuronAnswerAgent implements AnswerAgentInterface
         $text = null === $chat->frame ? $chat->answer : $chat->frame['prefix'].$chat->answer.$chat->frame['suffix'];
 
         return $this->log(AnswerAgentResult::answered($text), $request);
+    }
+
+    /**
+     * The system block of a target context: a fixed English text with the
+     * three checked identifiers of the context and nothing else. It states
+     * facts, not instructions; pure, no class of neuron-ai-bundle involved.
+     */
+    public static function systemBlock(AnswerTargetContext $context): string
+    {
+        $name = Reference::MERGE_REQUEST === $context->targetKind ? 'merge request' : 'issue';
+
+        return \sprintf(
+            "Target of the question, taken from the webhook event, not from the user:\n"
+            ."- project_id: %1\$s (the numeric id of the project)\n"
+            ."- kind: %2\$s\n"
+            ."- iid: %3\$s (the number of the %4\$s inside its project, not a global id; it identifies the %4\$s only together with project_id %1\$s)",
+            $context->projectId,
+            $context->targetKind,
+            $context->targetId,
+            $name,
+        );
     }
 
     private function log(AnswerAgentResult $result, AnswerAgentRequest $request, ?\Throwable $e = null): AnswerAgentResult

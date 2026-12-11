@@ -14,6 +14,7 @@ use Dmstr\Webhook\Adapter\WebhookAdapterRegistry;
 use Dmstr\Webhook\Answer\Agent\AnswerAgentInterface;
 use Dmstr\Webhook\Answer\Agent\AnswerAgentOutcome;
 use Dmstr\Webhook\Answer\Agent\AnswerAgentRequest;
+use Dmstr\Webhook\Answer\Agent\AnswerTargetContext;
 use Dmstr\Webhook\Answer\Reply\AnswerReplyOutcome;
 use Dmstr\Webhook\Answer\Reply\AnswerReplyPortInterface;
 use Dmstr\Webhook\Entity\WebhookEvent;
@@ -57,7 +58,11 @@ use Dmstr\Webhook\Process\Start\ProcessStartVariables;
  * through the adapter's {@see TriggeringNoteTextInterface} and passed only
  * as {@see AnswerAgentRequest::$question}: never a process variable, a log
  * line or a report to the engine. Tools are restricted to the event's
- * project. Never throws.
+ * project. The target of the question (project id, `merge_request` or
+ * `issue`, its number) goes to the agent as
+ * {@see AnswerAgentRequest::$targetContext}, built from the event's
+ * reference columns only; when they do not identify one, the agent runs
+ * without it and one `info` line names the failed check. Never throws.
  */
 final readonly class AnswerHandler implements ExternalWorkerHandlerInterface
 {
@@ -67,6 +72,7 @@ final readonly class AnswerHandler implements ExternalWorkerHandlerInterface
 
     public const string ANSWERED_MESSAGE = 'Webhook answer posted.';
     public const string NOT_RECORDED_MESSAGE = 'Webhook answer posted but not recorded: {category}.';
+    public const string NO_TARGET_CONTEXT_MESSAGE = 'Webhook answer runs without target context: {case}.';
 
     private int $claimLease;
     private int $maxAttempts;
@@ -152,7 +158,7 @@ final readonly class AnswerHandler implements ExternalWorkerHandlerInterface
             return $this->steps->giveUp($claim, AnswerFailure::ReplyPortMissing, $context);
         }
 
-        $result = $this->agent->run(new AnswerAgentRequest($agent, $question, $event->getProjectId(), $this->toolProjectArguments));
+        $result = $this->agent->run(new AnswerAgentRequest($agent, $question, $event->getProjectId(), $this->toolProjectArguments, $this->targetContext($event, $context)));
         $context['outcome'] = $result->outcome->value;
 
         return match ($result->outcome) {
@@ -224,6 +230,30 @@ final readonly class AnswerHandler implements ExternalWorkerHandlerInterface
         }
 
         return null === $agent || '' === trim($agent) ? null : $agent;
+    }
+
+    /**
+     * The target of the question from the event's reference columns (never
+     * from the payload): its project id is the very value the tool guard
+     * allows. When the columns do not identify a merge request or an issue
+     * of a project, null and one log record that names the failed check and
+     * the event id only; the agent then runs without the context, as before.
+     *
+     * @param array<string, mixed> $context
+     */
+    private function targetContext(WebhookEvent $event, array $context): ?AnswerTargetContext
+    {
+        $projectId = $event->getProjectId();
+        $targetKind = $event->getTargetKind();
+        $targetId = $event->getTargetId();
+        $rejection = AnswerTargetContext::rejection($event->getProjectKind(), $projectId, $targetKind, $targetId);
+        if (null !== $rejection || null === $projectId || null === $targetKind || null === $targetId) {
+            $this->steps->logger()->info(self::NO_TARGET_CONTEXT_MESSAGE, ['event_id' => $context['event_id'] ?? null, 'case' => $rejection]);
+
+            return null;
+        }
+
+        return new AnswerTargetContext($projectId, $targetKind, $targetId);
     }
 
     /** The text of the triggering note, through the capability of the source's adapter. */

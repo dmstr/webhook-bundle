@@ -16,6 +16,21 @@ use Dmstr\Flowable\FlowableBundle;
 use Dmstr\OpenApiJsonSchema\OpenApiJsonSchemaBundle;
 use Dmstr\OpenApiJsonSchema\Service\OperationInputSchemaResolver;
 use Dmstr\Flowable\Worker\ExternalWorkerHandlerRegistry;
+use Dmstr\NeuronAiBundle\Agent\AgentPublisher;
+use Dmstr\NeuronAiBundle\DmstrNeuronAiBundle;
+use Dmstr\NeuronAiBundle\Mcp\McpTransportFactoryInterface;
+use Dmstr\NeuronAiBundle\Provider\ModelDescriberInterface;
+use Dmstr\NeuronAiBundle\Provider\ModelListerInterface;
+use Dmstr\NeuronAiBundle\ProviderFactory;
+use Dmstr\NeuronAiBundle\Security\CurrentJwtProviderInterface;
+use Dmstr\NeuronAiBundle\Testing\FakeCurrentJwtProvider;
+use Dmstr\NeuronAiBundle\Testing\FakeMcpTransportFactory;
+use Dmstr\NeuronAiBundle\Testing\FakeModelDescriber;
+use Dmstr\NeuronAiBundle\Testing\FakeModelLister;
+use Dmstr\NeuronAiBundle\Testing\FakeProviderFactory;
+use Dmstr\SymfonyJobQueue\Entity\Job;
+use Dmstr\SymfonyJobQueue\Message\JobMessage;
+use Dmstr\SymfonyJobQueue\SymfonyJobQueueBundle;
 use Dmstr\Webhook\Adapter\GitlabParser;
 use Dmstr\Webhook\Answer\Agent\AnswerAgentInterface;
 use Dmstr\Webhook\Answer\AnswerHandler;
@@ -53,6 +68,7 @@ use Symfony\Component\Clock\MockClock;
 use Symfony\Component\DependencyInjection\Compiler\CompilerPassInterface;
 use Symfony\Component\DependencyInjection\ContainerBuilder;
 use Symfony\Component\DependencyInjection\Loader\Configurator\ContainerConfigurator;
+use Symfony\Component\DependencyInjection\Loader\Configurator\DefaultsConfigurator;
 use Symfony\Component\DependencyInjection\Reference;
 use Symfony\Component\HttpClient\MockHttpClient;
 use Symfony\Component\HttpKernel\Kernel;
@@ -194,9 +210,19 @@ use function Symfony\Component\DependencyInjection\Loader\Configurator\service;
  *   the alias {@see ClassifierAgentInterface} points to it), so the
  *   classifier worker is registered and the intake has a classifier
  *   available; in every other variant there is no classifier agent, so the
- *   classifier worker is not registered.
- * In every other variant there is no agent (dmstr/neuron-ai-bundle is not
- * installed with this package), so the answer handlers are not registered.
+ *   classifier worker is not registered (except {@see self::ENV_NEURON}).
+ * - {@see self::ENV_NEURON}: the answer worker as in {@see self::ENV_ANSWER},
+ *   but with the bundle's own agent: dmstr/neuron-ai-bundle registered with
+ *   dmstr/symfony-job-queue-bundle ({@see self::configureNeuron()}), so the
+ *   bundle registers `NeuronAnswerAgent` (and `NeuronClassifierAgent`); the
+ *   model provider is the package's `FakeProviderFactory` (public), and
+ *   the migrations of the package run with the others. Only in the form
+ *   "installed" of the test run (tests in the group
+ *   `neuron-ai-bundle-installed`); the class names of the package are
+ *   resolved only when the variant boots.
+ * In every other variant there is no agent (no bundle of
+ * dmstr/neuron-ai-bundle is registered, whether the package is installed or
+ * not), so the answer handlers are not registered.
  *
  * Where the GitLab reply client is registered, {@see self::process()} makes
  * it public, as a consumer of the host would keep it, so the tests can fetch
@@ -204,7 +230,8 @@ use function Symfony\Component\DependencyInjection\Loader\Configurator\service;
  * engine port, the {@see ProcessStarter}, the {@see ProcessStartCatchUp},
  * the Messenger transports, the services of the answer worker,
  * FlowableBundle's {@see ExternalWorkerHandlerRegistry}, the
- * {@see EventClassifier} and the {@see ClassificationCatchUp}.
+ * {@see EventClassifier}, the {@see ClassificationCatchUp} and, in
+ * {@see self::ENV_NEURON}, the {@see AgentPublisher} of neuron-ai-bundle.
  *
  * Cache and logs live under the system temp directory, one directory per
  * variant, so a test run leaves no files in the repository.
@@ -228,6 +255,7 @@ final class TestKernel extends Kernel implements CompilerPassInterface
     public const string ENV_ANSWER_GITLAB_OFF = 'test_answer_gitlab_off';
     public const string ENV_ANSWER_NO_GITLAB_LIBRARY = 'test_answer_no_gitlab_library';
     public const string ENV_CLASSIFIER = 'test_classifier';
+    public const string ENV_NEURON = 'test_neuron';
 
     /** `dmstr_webhook.answer.claim_lease` of the answer variants (the default is 600). */
     public const int ANSWER_CLAIM_LEASE = 120;
@@ -302,6 +330,10 @@ final class TestKernel extends Kernel implements CompilerPassInterface
         if ($this->hasFlowable()) {
             yield new FlowableBundle();
         }
+        if ($this->hasNeuron()) {
+            yield new SymfonyJobQueueBundle();
+            yield new DmstrNeuronAiBundle();
+        }
         yield new WebhookBundle(new OptionalLibraries(\in_array($this->environment, [self::ENV_NO_GITLAB_LIBRARY, self::ENV_ANSWER_NO_GITLAB_LIBRARY], true) ? [GitlabClient::class] : []));
     }
 
@@ -358,13 +390,29 @@ final class TestKernel extends Kernel implements CompilerPassInterface
     /** Whether FlowableBundle is registered (it needs MonologBundle). */
     public function hasFlowable(): bool
     {
-        return (self::ENV_FLOWABLE === $this->environment || $this->hasFakeAgent()) && $this->hasMonolog();
+        return (self::ENV_FLOWABLE === $this->environment || $this->hasFakeAgent() || $this->hasNeuron()) && $this->hasMonolog();
     }
 
     /** Whether the host provides the answer agent {@see FakeAnswerAgent} (the answer variants). */
     public function hasFakeAgent(): bool
     {
         return \in_array($this->environment, [self::ENV_ANSWER, self::ENV_ANSWER_GITLAB_OFF, self::ENV_ANSWER_NO_GITLAB_LIBRARY], true);
+    }
+
+    /**
+     * Whether the bundle of dmstr/neuron-ai-bundle is registered
+     * ({@see self::ENV_NEURON}); only in the form "installed" of the test
+     * run, where the package is installed.
+     */
+    public function hasNeuron(): bool
+    {
+        return self::ENV_NEURON === $this->environment;
+    }
+
+    /** Whether the answer worker runs with the settings of the answer variants (the host's fake agent or the Neuron agent). */
+    public function hasAnswerSettings(): bool
+    {
+        return $this->hasFakeAgent() || $this->hasNeuron();
     }
 
     /** Whether the host provides the classifier agent {@see FakeClassifierAgent}. */
@@ -410,7 +458,7 @@ final class TestKernel extends Kernel implements CompilerPassInterface
         }
         // The same for the answer worker, where it is registered, and the
         // handler registry of FlowableBundle's runner.
-        foreach ([ProcessStarter::class, ProcessStartCatchUp::class, WebhookEventPruner::class, self::TRANSPORT_SERVICE, self::HOST_TRANSPORT_SERVICE, AnswerHandler::class, ErrorAnswerHandler::class, AnswerJobSteps::class, GitlabAnswerReplyPort::class, ExternalWorkerHandlerRegistry::class, EventClassifier::class, ClassificationCatchUp::class] as $id) {
+        foreach ([ProcessStarter::class, ProcessStartCatchUp::class, WebhookEventPruner::class, self::TRANSPORT_SERVICE, self::HOST_TRANSPORT_SERVICE, AnswerHandler::class, ErrorAnswerHandler::class, AnswerJobSteps::class, GitlabAnswerReplyPort::class, ExternalWorkerHandlerRegistry::class, EventClassifier::class, ClassificationCatchUp::class, AgentPublisher::class] as $id) {
             if ($container->hasDefinition($id)) {
                 $container->getDefinition($id)->setPublic(true);
             }
@@ -577,7 +625,7 @@ final class TestKernel extends Kernel implements CompilerPassInterface
         if (self::ENV_CATCH_UP === $this->environment) {
             $webhook['catch_up'] = ['min_age' => self::CATCH_UP_MIN_AGE, 'max_age' => self::CATCH_UP_MAX_AGE];
         }
-        if ($this->hasFakeAgent()) {
+        if ($this->hasAnswerSettings()) {
             $webhook['answer'] = [
                 'claim_lease' => self::ANSWER_CLAIM_LEASE,
                 'max_attempts' => self::ANSWER_MAX_ATTEMPTS,
@@ -639,11 +687,15 @@ final class TestKernel extends Kernel implements CompilerPassInterface
             $services->set(FakeAnswerAgent::class)->public();
             $services->alias(AnswerAgentInterface::class, FakeAnswerAgent::class)->public();
         }
-        if (self::ENV_ANSWER === $this->environment) {
+        if (\in_array($this->environment, [self::ENV_ANSWER, self::ENV_NEURON], true)) {
             // The host's reply transport, recording every request to GitLab.
             $services->set(RecordingGitlabHttpClient::class)->public();
             $services->set(WebhookBundle::REPLY_HTTP_CLIENT, MockHttpClient::class)
                 ->factory([service(RecordingGitlabHttpClient::class), 'client']);
+        }
+
+        if ($this->hasNeuron()) {
+            $this->configureNeuron($container, $services);
         }
 
         if ($this->hasFakeClassifier()) {
@@ -670,6 +722,51 @@ final class TestKernel extends Kernel implements CompilerPassInterface
                 ])
                 ->public();
         }
+    }
+
+    /**
+     * The host side of dmstr/neuron-ai-bundle in {@see self::ENV_NEURON}, as
+     * its own test kernel wires it: the entities of
+     * dmstr/symfony-job-queue-bundle, the bundle's settings, its in-memory
+     * transports and the test seams of `src/Testing` of the package
+     * ({@see FakeProviderFactory} as {@see ProviderFactory}, so no model
+     * provider is contacted, and the fakes of MCP, JWT and model lists).
+     */
+    private function configureNeuron(ContainerConfigurator $container, DefaultsConfigurator $services): void
+    {
+        $container->extension('doctrine', [
+            'orm' => [
+                'mappings' => [
+                    'DmstrSymfonyJobQueue' => self::attributeMapping(Job::class, 'Dmstr\\SymfonyJobQueue\\Entity'),
+                ],
+            ],
+        ]);
+        $container->extension('framework', [
+            'messenger' => [
+                'transports' => [
+                    'async' => 'in-memory://',
+                    'maintenance' => 'in-memory://',
+                ],
+                'routing' => [
+                    JobMessage::class => 'async',
+                ],
+            ],
+        ]);
+        $container->extension('dmstr_neuron_ai', [
+            'artifacts' => ['root' => self::tmpDir().'/'.$this->environment.'/artifacts'],
+            'anonymous' => ['address_hash_key' => 'test-address-hash-key'],
+        ]);
+
+        $services->set(FakeProviderFactory::class)->public();
+        $services->alias(ProviderFactory::class, FakeProviderFactory::class)->public();
+        $services->set(FakeMcpTransportFactory::class);
+        $services->alias(McpTransportFactoryInterface::class, FakeMcpTransportFactory::class);
+        $services->set(FakeCurrentJwtProvider::class);
+        $services->alias(CurrentJwtProviderInterface::class, FakeCurrentJwtProvider::class);
+        $services->set(FakeModelLister::class);
+        $services->alias(ModelListerInterface::class, FakeModelLister::class);
+        $services->set(FakeModelDescriber::class);
+        $services->alias(ModelDescriberInterface::class, FakeModelDescriber::class);
     }
 
     private function configureRoutes(RoutingConfigurator $routes): void

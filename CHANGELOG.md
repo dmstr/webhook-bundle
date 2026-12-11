@@ -4,6 +4,25 @@
 
 All notable changes to this bundle. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/) and come from the Git tags.
 
+## [0.9.0] - 2026-12-11
+
+The answer worker tells the agent which object a question is about. Tool calls of the agent were already restricted to the event's numeric project id, but the model knew neither that id nor the merge request or issue in question. The handler now builds a target context from the event's reference columns (project id, `merge_request` or `issue`, its number inside the project) and the Neuron answer agent passes it to the model as a system block of its own, next to the agent's unchanged instructions. The question stays the one and only user message. No public name, configuration key, permission, route, table or migration changes; the process definition is unchanged. It is a minor release: the new argument of `AnswerAgentRequest` is optional, so implementations of `AnswerAgentInterface` keep working.
+
+Upgrade notes (from 0.8.x):
+
+- `dmstr/neuron-ai-bundle` stays a suggestion, but the bundle now declares a `conflict` with `<0.6`: the Neuron answer agent passes `AgentRunOptions::$systemBlock`, which 0.6.0 introduces, so with 0.5.x every answer would fail at run time. Composer therefore refuses an installed 0.5.x at install time; raise it to `^0.6` together with this bundle and follow its upgrade notes. An application without the package is not affected.
+- No migration and no configuration change. An application with its own `AnswerAgentInterface` needs no change; to use the context, it reads `AnswerAgentRequest::$targetContext` (null without one) and keeps it out of the user message.
+
+### Added
+
+- `Answer\Agent\AnswerTargetContext`, a value object of this bundle (`projectId`, `targetKind`, `targetId`), and the optional last constructor argument `AnswerAgentRequest::$targetContext` (default null). `AnswerHandler` builds it from the event's reference columns only, never from the payload, when the project kind is `project`, the target kind is `merge_request` or `issue` and both ids are positive decimal integers of at most 19 digits (`AnswerTargetContext::ID_PATTERN`); all three identifiers or none. Its project id is the value the tool restriction allows, which is unchanged. Otherwise the agent runs as in 0.8.0, and the handler writes one `info` line to the channel `webhook`, `Webhook answer runs without target context: {case}.`, with the event id and the failed check only (`project_kind_unsupported`, `target_kind_unsupported`, `project_id_invalid`, `target_id_invalid`); it is no failure category and no error answer.
+- `NeuronAnswerAgent::systemBlock()` renders the context to a fixed English text with the three identifiers, naming the number `iid` and stating that it is the number of the merge request or issue inside its project, not a global id; the agent passes it to the runner of `dmstr/neuron-ai-bundle` as `AgentRunOptions::$systemBlock`. Without a context the run is that of 0.8.0.
+
+### Changed
+
+- Composer: `conflict` with `dmstr/neuron-ai-bundle` `<0.6`; `dmstr/neuron-ai-bundle` `^0.6` as a development requirement (still out of `require`); its suggestion names 0.6.
+- Tests: the suites run in two forms, "installed" (the development requirement installed; the group `neuron-ai-bundle-removed` excluded) and "removed" (`composer remove --dev dmstr/neuron-ai-bundle` first; the group `neuron-ai-bundle-installed` excluded). The new kernel variant `ENV_NEURON` registers neuron-ai-bundle with a faked model provider, and `tests/Integration/Answer/NeuronAnswerContextDatabaseTest.php` runs an answer job through `NeuronAnswerAgent` to the recorded model call on PostgreSQL and MySQL. CI runs the form "installed" on every database and flowable-bundle bound and the form "removed" in one more job, which proves that the bundle installs and its containers build without the package.
+
 ## [0.8.0] - 2026-12-08
 
 The bundle follows its dmstr dependencies to their current releases: `dmstr/api-configuration-bundle` 0.9, `dmstr/api-platform-utils-bundle` 0.11, `dmstr/flowable-bundle` 0.18 and 0.19 and, through api-configuration-bundle, `dmstr/openapi-json-schema-bundle` 0.6. The two custom operations of 0.6.0 are marked for the Hydra documentation of utils 0.8 and later; 0.7.0 added none. No public name, configuration key, permission, route, table or migration changes; the process definition is unchanged. It is a minor release because the raised minimums drop the older dependency lines and bring their behaviour changes into the application; 0.7.x stays the release for applications on the old lines.
