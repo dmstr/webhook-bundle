@@ -22,12 +22,38 @@ jobs:
         # "Pin" installs this version and the step after it fails the job
         # when another one is installed.
         flowable_bundle: ["0.18.0", "0.19.0"]
+        # dmstr/neuron-ai-bundle is a require-dev and a suggest; the suites
+        # run in two forms (tests/Support/NeuronAiBundleForm.php):
+        # - installed (every database and flowable-bundle bound): the
+        #   package as `composer install` brings it; proves the way from an
+        #   answer job through the bundle's NeuronAnswerAgent to the faked
+        #   model provider (the system block of the target context, group
+        #   neuron-ai-bundle-installed) and that an installed but
+        #   unregistered bundle changes no container; the group
+        #   neuron-ai-bundle-removed is excluded.
+        # - removed (one job, below): `composer remove --dev` before the
+        #   tests; proves that the bundle installs and its container builds
+        #   without the package (ContainerVariantsTest, group
+        #   neuron-ai-bundle-removed); the group neuron-ai-bundle-installed
+        #   is excluded. A test of either group fails in the other form
+        #   instead of skipping.
+        neuron_ai_bundle: [installed]
         include:
           - database: postgresql
             database_url: "postgresql://app:app@127.0.0.1:5432/webhook_test?serverVersion=16&charset=utf8"
           - database: mysql
             database_url: "mysql://app:app@127.0.0.1:3306/webhook_test?serverVersion=8.0.40&charset=utf8mb4"
-    name: PHPUnit (PHP ${{ matrix.php }}, ${{ matrix.database }}, flowable-bundle ${{ matrix.flowable_bundle }})
+          - neuron_ai_bundle: installed
+            phpunit_options: "--exclude-group neuron-ai-bundle-removed"
+          # A new combination (it changes the value of neuron_ai_bundle),
+          # so it names every value itself.
+          - php: "8.5"
+            database: postgresql
+            database_url: "postgresql://app:app@127.0.0.1:5432/webhook_test?serverVersion=16&charset=utf8"
+            flowable_bundle: "0.18.0"
+            neuron_ai_bundle: removed
+            phpunit_options: "--exclude-group neuron-ai-bundle-installed"
+    name: PHPUnit (PHP ${{ matrix.php }}, ${{ matrix.database }}, flowable-bundle ${{ matrix.flowable_bundle }}, neuron-ai-bundle ${{ matrix.neuron_ai_bundle }})
 
     # PostgreSQL runs as a service container in every job (services cannot
     # depend on the matrix); the MySQL job starts MySQL itself below, because
@@ -105,6 +131,24 @@ jobs:
           --with "dmstr/flowable-bundle:${{ matrix.flowable_bundle }}"
           --with-dependencies --no-interaction --no-progress
 
+      # Not just unregistered: the package is not installed at all, as in a
+      # host application without it.
+      - name: Remove dmstr/neuron-ai-bundle
+        if: matrix.neuron_ai_bundle == 'removed'
+        run: composer remove --dev dmstr/neuron-ai-bundle --no-interaction --no-progress
+
+      - name: Check that dmstr/neuron-ai-bundle is not installed
+        if: matrix.neuron_ai_bundle == 'removed'
+        run: |
+          if composer show dmstr/neuron-ai-bundle; then
+            echo "::error::dmstr/neuron-ai-bundle is still installed"
+            exit 1
+          fi
+
+      - name: Check that dmstr/neuron-ai-bundle is installed
+        if: matrix.neuron_ai_bundle == 'installed'
+        run: composer show dmstr/neuron-ai-bundle | grep -E '^(name|versions) *:'
+
       - name: Assert dmstr/flowable-bundle ${{ matrix.flowable_bundle }} is installed
         env:
           EXPECTED: ${{ matrix.flowable_bundle }}
@@ -114,10 +158,10 @@ jobs:
             | grep -Eq "^versions *: \* ${EXPECTED//./\\.}\$"
 
       - name: Unit tests
-        run: vendor/bin/phpunit --testsuite unit
+        run: vendor/bin/phpunit --testsuite unit ${{ matrix.phpunit_options }}
 
       - name: Integration tests (kernel and ${{ matrix.database }}, group database included)
-        run: vendor/bin/phpunit --testsuite integration
+        run: vendor/bin/phpunit --testsuite integration ${{ matrix.phpunit_options }}
 
 # - revised 2026-12-01 (matrix over PostgreSQL 16 and MySQL 8.0)
 # - revised 2026-12-06 (matrix over both bounds of dmstr/flowable-bundle, 0.12.1 and 0.14.0, with a version assertion)

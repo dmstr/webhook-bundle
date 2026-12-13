@@ -42,10 +42,12 @@ use Dmstr\Webhook\Tests\Kernel\TestKernel;
 use Dmstr\Webhook\Tests\Support\FakeAnswerAgent;
 use Dmstr\Webhook\Tests\Support\FakeProcessEngine;
 use Dmstr\Webhook\Tests\Support\HostTestMessage;
+use Dmstr\Webhook\Tests\Support\NeuronAiBundleForm;
 use Dmstr\Webhook\Tests\Support\TransportDrain;
 use Dmstr\Webhook\WebhookBundle;
 use Monolog\Logger;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\Group;
 use Psr\Clock\ClockInterface;
 use Symfony\Bundle\FrameworkBundle\Test\KernelTestCase;
 use Symfony\Component\Clock\MockClock;
@@ -93,10 +95,14 @@ use Symfony\Contracts\HttpClient\HttpClientInterface;
  *   and known to FlowableBundle's runner by its two topics only with an
  *   agent (here the host's own) and a reply port (the GitLab one, over the
  *   host's reply transport), with the settings of `dmstr_webhook.answer`;
- *   without an agent (no dmstr/neuron-ai-bundle, which this package does not
- *   install, and no host agent: every other variant), without the adapter
- *   `gitlab` or without its library none of it is there, and the container
- *   builds.
+ *   without an agent (no bundle of dmstr/neuron-ai-bundle registered and
+ *   no host agent: every other variant), without the adapter `gitlab` or
+ *   without its library none of it is there, and the container builds.
+ *
+ * The class runs in both forms of the test run ({@see NeuronAiBundleForm}):
+ * with dmstr/neuron-ai-bundle removed it proves the container without the
+ * package, with it installed that an installed but unregistered bundle
+ * changes nothing.
  */
 final class ContainerVariantsTest extends KernelTestCase
 {
@@ -367,8 +373,8 @@ final class ContainerVariantsTest extends KernelTestCase
     #[DataProvider('variantsWithoutAgent')]
     public function testNoAnswerWorkerWithoutAnAgent(string $environment): void
     {
-        // dmstr/neuron-ai-bundle is not installed with this package.
-        self::assertFalse(class_exists(ResolveAnswerWorkerPass::NEURON_AGENT_RUNNER));
+        // dmstr/neuron-ai-bundle is installed in one form of the test run
+        // and removed in the other; no variant registers its bundle.
         $kernel = self::bootKernel(['environment' => $environment]);
         $container = self::getContainer();
 
@@ -410,11 +416,11 @@ final class ContainerVariantsTest extends KernelTestCase
     }
 
     #[DataProvider('variants')]
-    public function testTheNeuronClassifierIsNeverRegisteredWithoutThePackage(string $environment): void
+    public function testTheNeuronClassifierIsNeverRegisteredWithoutItsBundle(string $environment): void
     {
-        // dmstr/neuron-ai-bundle is not installed with this package: the
-        // classifier is the host's own agent or none.
-        self::assertFalse(class_exists(ResolveAnswerWorkerPass::NEURON_AGENT_RUNNER));
+        // No variant registers the bundle of dmstr/neuron-ai-bundle, whether
+        // the package is installed or removed: the classifier is the host's
+        // own agent or none.
         $kernel = self::bootKernel(['environment' => $environment]);
         self::assertInstanceOf(TestKernel::class, $kernel);
         $container = self::getContainer();
@@ -422,6 +428,33 @@ final class ContainerVariantsTest extends KernelTestCase
         self::assertFalse($container->has(NeuronClassifierAgent::class));
         self::assertSame($kernel->hasFakeClassifier(), $container->has(ClassifierAgentInterface::class));
         self::assertSame($kernel->hasFakeClassifier(), $container->has(EventClassifier::class));
+    }
+
+    /**
+     * Form "removed": the package is not installed, so every variant of
+     * this class proves the container without it.
+     */
+    #[Group(NeuronAiBundleForm::REMOVED)]
+    public function testNeuronAiBundleIsNotInstalled(): void
+    {
+        self::assertFalse(NeuronAiBundleForm::installed());
+        self::assertFalse(class_exists(ResolveAnswerWorkerPass::NEURON_AGENT_RUNNER));
+    }
+
+    /**
+     * Form "installed": the package is installed, but no variant of this
+     * class registers its bundle, so neither Neuron agent is registered.
+     */
+    #[Group(NeuronAiBundleForm::INSTALLED)]
+    #[DataProvider('variants')]
+    public function testNeuronAiBundleIsInstalledButNotRegistered(string $environment): void
+    {
+        self::assertTrue(NeuronAiBundleForm::installed());
+        $kernel = self::bootKernel(['environment' => $environment]);
+
+        self::assertNotContains(WebhookBundle::NEURON_BUNDLE, array_map(static fn (object $bundle): string => $bundle::class, $kernel->getBundles()));
+        self::assertFalse(self::getContainer()->has(NeuronAnswerAgent::class));
+        self::assertFalse(self::getContainer()->has(NeuronClassifierAgent::class));
     }
 
     #[DataProvider('variants')]

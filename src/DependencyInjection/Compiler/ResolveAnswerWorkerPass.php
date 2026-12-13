@@ -50,7 +50,7 @@ use Symfony\Component\DependencyInjection\ContainerBuilder;
 final class ResolveAnswerWorkerPass implements CompilerPassInterface
 {
     /**
-     * The services of dmstr/neuron-ai-bundle (0.3) the Neuron agent takes,
+     * The services of dmstr/neuron-ai-bundle (0.6) the Neuron agent takes,
      * by service id (their class names); strings, because the package is
      * only suggested.
      */

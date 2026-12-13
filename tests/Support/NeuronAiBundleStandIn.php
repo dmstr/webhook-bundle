@@ -10,12 +10,14 @@ use Dmstr\Webhook\DependencyInjection\OptionalLibraries;
 use Dmstr\Webhook\WebhookBundle;
 
 /**
- * Test-only stand-in for the bundle class of dmstr/neuron-ai-bundle, which
- * this package does not install: {@see self::install()} aliases
- * {@see WebhookBundle::NEURON_BUNDLE} to this class, so that
- * {@see OptionalLibraries} finds the marker and a unit test can decide the
- * other conditions of the Neuron agent. Only unit tests of the container
- * decision use it; nothing of neuron-ai-bundle is loaded.
+ * Test-only stand-in for the bundle class of dmstr/neuron-ai-bundle in the
+ * form "removed" of the test run ({@see NeuronAiBundleForm}):
+ * {@see self::install()} aliases {@see WebhookBundle::NEURON_BUNDLE} to this
+ * class, so that {@see OptionalLibraries} finds the marker and a unit test
+ * can decide the other conditions of the Neuron agent. In the form
+ * "installed" the real class exists and install() does nothing; the unit
+ * tests of the container decision only need the class name to resolve, so
+ * they hold in both forms. Nothing of neuron-ai-bundle is loaded by it.
  */
 final class NeuronAiBundleStandIn
 {

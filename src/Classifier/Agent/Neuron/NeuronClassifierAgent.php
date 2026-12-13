@@ -20,7 +20,7 @@ use Psr\Log\LoggerInterface;
 use Symfony\Component\HttpKernel\Exception\UnprocessableEntityHttpException;
 
 /**
- * The classifier agent on dmstr/neuron-ai-bundle (0.3): one stateless turn
+ * The classifier agent on dmstr/neuron-ai-bundle (0.6): one stateless turn
  * of the agent's current published version through its headless
  * {@see AgentRunner}, nothing stored. Loadable only with neuron-ai-bundle
  * installed; besides the answer agent it is the only class of this bundle

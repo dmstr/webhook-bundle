@@ -8,12 +8,14 @@ namespace Dmstr\Webhook\Tests\Unit\Classifier\Agent;
 
 use Dmstr\Webhook\Classifier\Agent\ClassifierAgentOutcome;
 use Dmstr\Webhook\Classifier\Agent\Neuron\NeuronClassifierAgent;
+use Dmstr\Webhook\Tests\Support\NeuronAiBundleForm;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\Group;
 use PHPUnit\Framework\TestCase;
 
 /**
  * The mapping of the structured answer of the Neuron classifier agent
- * ({@see NeuronClassifierAgent::fromAnswer()}), without dmstr/neuron-ai-bundle:
+ * ({@see NeuronClassifierAgent::fromAnswer()}), pure, in both forms of the test run:
  * only a schema-validated object with exactly the property `route` counts,
  * a non-empty string chooses that route unchanged, null chooses none, and
  * everything else is an invalid answer.
@@ -63,10 +65,13 @@ final class NeuronClassifierAgentAnswerTest extends TestCase
         self::assertSame('route', NeuronClassifierAgent::ROUTE_PROPERTY);
     }
 
+    /** Form "removed" of the test run: the package is not installed. */
+    #[Group(NeuronAiBundleForm::REMOVED)]
     public function testTheAdapterLoadsWithoutNeuronAiBundle(): void
     {
         // The class declaration names classes of the package only as types,
         // which PHP does not load; the mapping above ran without them.
+        self::assertFalse(NeuronAiBundleForm::installed());
         self::assertFalse(class_exists('Dmstr\\NeuronAiBundle\\Chat\\AgentRunner'));
         self::assertTrue(class_exists(NeuronClassifierAgent::class));
     }
