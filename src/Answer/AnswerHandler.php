@@ -100,12 +100,28 @@ final readonly class AnswerHandler implements ExternalWorkerHandlerInterface
         $this->claimLease = AnswerJobSteps::assertSetting('claimLease', $claimLease, 1);
         $this->maxAttempts = AnswerJobSteps::assertSetting('maxAttempts', $maxAttempts, 1);
         $this->retryDelay = AnswerJobSteps::assertSetting('retryDelay', $retryDelay, 0);
+        $this->toolProjectArguments = self::assertToolProjectArguments($toolProjectArguments);
+    }
+
+    /**
+     * The setting `toolProjectArguments`, unchanged when every key and every
+     * value is a non-empty string.
+     *
+     * @param array<mixed> $toolProjectArguments
+     *
+     * @return array<string, string>
+     *
+     * @throws \InvalidArgumentException otherwise
+     */
+    private static function assertToolProjectArguments(array $toolProjectArguments): array
+    {
         foreach ($toolProjectArguments as $tool => $argument) {
             if (!\is_string($tool) || '' === $tool || !\is_string($argument) || '' === $argument) {
                 throw new \InvalidArgumentException('The answer worker setting "toolProjectArguments" maps tool names to argument names, both non-empty strings.');
             }
         }
-        $this->toolProjectArguments = $toolProjectArguments;
+
+        return $toolProjectArguments;
     }
 
     public function topics(): array

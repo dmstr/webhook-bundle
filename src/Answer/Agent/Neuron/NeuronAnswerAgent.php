@@ -72,7 +72,7 @@ final readonly class NeuronAnswerAgent implements AnswerAgentInterface
         }
 
         try {
-            $guard = new ToolArgumentGuard($request->toolProjectArguments, null === $request->projectId ? [] : [$request->projectId]);
+            $guard = self::toolGuard($request);
             $options = null === $request->targetContext
                 ? new AgentRunOptions(toolGuard: $guard)
                 : new AgentRunOptions(toolGuard: $guard, systemBlock: self::systemBlock($request->targetContext));
@@ -109,6 +109,16 @@ final readonly class NeuronAnswerAgent implements AnswerAgentInterface
             $context->targetId,
             $name,
         );
+    }
+
+    /**
+     * The guard of the run's tool calls: the request's tool map with the
+     * event's project as the only allowed value, none for a null project.
+     * Throws on an invalid tool map (step 4 of the class comment).
+     */
+    private static function toolGuard(AnswerAgentRequest $request): ToolArgumentGuard
+    {
+        return new ToolArgumentGuard($request->toolProjectArguments, null === $request->projectId ? [] : [$request->projectId]);
     }
 
     private function log(AnswerAgentResult $result, AnswerAgentRequest $request, ?\Throwable $e = null): AnswerAgentResult
