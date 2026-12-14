@@ -4,7 +4,7 @@
 
 [Documentation index](README.md) · [Package README](../README.md)
 
-The bundle has one synchronous path, the intake in the webhook request, and four asynchronous ones that run in workers of the application: the process start and the classification on the Messenger transport `webhook`, the answer worker in the external worker runner of `dmstr/flowable-bundle`, and the retention wherever the application routes its message. Every hand-over between them is one row of `webhook_event` and a message that carries only the event id.
+The bundle has one synchronous path, the intake in the webhook request, and four asynchronous ones that run in workers of the application: the process start and the classification on the Messenger transport `webhook`, the answer worker in the external worker runner of `dmstr/flowable-bundle`, and the retention wherever the application routes its message. The process start and the classification each receive one message that carries only the event id of a `webhook_event` row; the answer worker is reached through the engine's external tasks, and the retention message carries only the number of days.
 
 ## Request flow
 

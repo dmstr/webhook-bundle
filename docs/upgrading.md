@@ -32,15 +32,15 @@ Steps for the releases that need action. All other changes are listed in the [CH
 
 ## 0.7.x to 0.8.0
 
-0.8.0 follows the dmstr bundles it depends on to their current releases and marks the custom operations for them; no public name, configuration key, permission or table changes. Read the upgrade notes of 0.8.0 in [CHANGELOG.md](../CHANGELOG.md). From 0.6.x or 0.5.x, follow [Upgrade from 0.6.x](#06x-to-070) and the sections below it first. In short:
+0.8.0 follows the dmstr bundles it depends on to their current releases and marks the custom operations for them; no public name, configuration key, permission or table changes. Read the upgrade notes of 0.8.0 in [CHANGELOG.md](../CHANGELOG.md). From 0.6.x or 0.5.x, follow [0.6.x to 0.7.0](#06x-to-070) and the sections below it first. In short:
 
-1. **Raise the dependencies with the bundle**: `dmstr/api-configuration-bundle` `^0.9.0`, `dmstr/api-platform-utils-bundle` `^0.11.0`, `dmstr/flowable-bundle` `^0.18.0 || ^0.19.0` and, through api-configuration-bundle, `dmstr/openapi-json-schema-bundle` `^0.6.0`; for the Neuron agents `dmstr/neuron-ai-bundle` 0.5, the first release that installs next to these (0.6 since webhook-bundle 0.9.0, see [Upgrade from 0.8.x](#08x-to-090)). Applications that stay on flowable-bundle 0.17 or older, or on the older utils or api-configuration bundles, stay on 0.7.x, which keeps the old dependency lines.
+1. **Raise the dependencies with the bundle**: `dmstr/api-configuration-bundle` `^0.9.0`, `dmstr/api-platform-utils-bundle` `^0.11.0`, `dmstr/flowable-bundle` `^0.18.0 || ^0.19.0` and, through api-configuration-bundle, `dmstr/openapi-json-schema-bundle` `^0.6.0`; for the Neuron agents `dmstr/neuron-ai-bundle` 0.5, the first release that installs next to these (0.6 since webhook-bundle 0.9.0, see [0.8.x to 0.9.0](#08x-to-090)). Applications that stay on flowable-bundle 0.17 or older, or on the older utils or api-configuration bundles, stay on 0.7.x, which keeps the old dependency lines.
 2. **Apply the consumer actions of those releases**; the bundle adds none of its own. Above all: set `api_platform.serializer.hydra_prefix: true` (or switch the discovery filter of utils off), expect the discovery documents (`/api/docs.*`, `/api`, `/api/contexts/Entrypoint`) to be filtered per caller, which hides each webhook operation from callers without its permission (the payload and prune operations from a holder of `webhook:event:read` only), and clear `cache.app` after the upgrade.
 3. **No migration, no redeploy** of the process definition.
 
 ## 0.6.x to 0.7.0
 
-0.7.0 adds the optional [classifier fallback](classifier.md); read the upgrade notes of 0.7.0 in [CHANGELOG.md](../CHANGELOG.md) before deploying it. From 0.5.x, follow [Upgrade from 0.5.x](#05x-to-060) first. In short:
+0.7.0 adds the optional [classifier fallback](classifier.md); read the upgrade notes of 0.7.0 in [CHANGELOG.md](../CHANGELOG.md) before deploying it. From 0.5.x, follow [0.5.x to 0.6.0](#05x-to-060) first. In short:
 
 1. **Run the migrations.** `Dmstr\Webhook\Migrations\Version20261208093500` adds `route_origin`, `attributes` and `classify_claimed_at` (nullable) to `webhook_event` and `classifier_rate_limit` (not null, default 20) to `webhook_endpoint`; it writes no row.
 2. **Without a classifier nothing changes**, and neither does it on endpoints without `classifierAgent`: events no route rule matches are `ignored` with `no_route` as before.

@@ -47,8 +47,8 @@ The processor needs `monolog/monolog` 3 and is active only where MonologBundle r
 **Reverse proxy.** Every reverse proxy in front of the application needs two settings for `/webhook/`: a body cap of 1 MiB and an access log that masks the secret path segment and drops the secret headers. The example is for Caddy, which redacts only `Authorization`, `Cookie` and `Proxy-Authorization` by default; other proxies need the same two settings in their own syntax:
 
 ```caddyfile
-# The body limit answers 413 before PHP reads more than 1 MiB; it is the upper
-# bound of every endpoint's body cap (1048576 bytes, hence MiB and not MB).
+# Match the bundle's maximum body cap (WebhookBundle::MAX_BODY_CAP, 1048576
+# bytes, hence MiB and not MB), so the proxy answers 413 before PHP reads more.
 @webhook path /webhook/*
 handle @webhook {
     request_body {

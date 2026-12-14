@@ -6,7 +6,7 @@
 
 ## Requirements
 
-- PHP 8.5, Symfony 7.4, API Platform 4.4, Doctrine ORM 3 with DBAL 3.8 or later
+- PHP 8.5, Symfony 7.4, API Platform 4.4, Doctrine ORM 3 with DBAL 3 (3.8 or later)
 - PostgreSQL (tested with 16) or MySQL 8 (tested with 8.0, `utf8mb4`); the migrations use the portable Schema API, see [Database platforms](#database-platforms)
 - `symfony/webhook` and `symfony/remote-event` 7.4 (only their parser and event contracts; the webhook controller and the consumers of their FrameworkBundle integration are not used, see [FrameworkBundle integration](#frameworkbundle-integration))
 - `symfony/rate-limiter` (sliding windows per endpoint and per endpoint and actor) with the cache pool `cache.rate_limiter` of FrameworkBundle (`symfony/cache`, which FrameworkBundle installs); `symfony/lock` (recommended) keeps concurrent deliveries of one endpoint from overshooting the limits
@@ -68,9 +68,9 @@ Two columns of `webhook_event` differ between the platforms, so both hold the sa
 
 The migration `Dmstr\Webhook\Migrations\Version20261201180000` sets the collation on MySQL (on MariaDB and MySQL before 8.0, which lack `utf8mb4_0900_bin`, it is `utf8mb4_bin`, which ignores trailing spaces) and changes nothing on other platforms; it is recorded as executed everywhere. The listener `Dmstr\Webhook\Doctrine\DedupeKeyCollationListener` adds the same collation to the schema the ORM generates, so `doctrine:schema:validate` and `doctrine:migrations:diff` report no difference for the bundle's tables.
 
-The migration `Dmstr\Webhook\Migrations\Version20261203182500` adds the column `webhook_endpoint.mode` (every existing endpoint gets `process`, see [Upgrade from 0.1.x](upgrading.md#01x-to-020)) and creates the table `webhook_route`.
+The migration `Dmstr\Webhook\Migrations\Version20261203182500` adds the column `webhook_endpoint.mode` (every existing endpoint gets `process`, see [0.1.x to 0.2.0](upgrading.md#01x-to-020)) and creates the table `webhook_route`.
 
-The migration `Dmstr\Webhook\Migrations\Version20261205225504` adds nine nullable columns to `webhook_event` without writing a row: `start_claimed_at` (the claim of a start attempt, see [Process start](process-start.md)) and the references of the event context, kind and id per role (`project_kind`, `project_id`, `target_kind`, `target_id`, `note_kind`, `note_id`, `discussion_kind`, `discussion_id`). Existing events keep empty references; mind the events that are `routed` already, see [Upgrade from 0.3.x](upgrading.md#03x-to-040).
+The migration `Dmstr\Webhook\Migrations\Version20261205225504` adds nine nullable columns to `webhook_event` without writing a row: `start_claimed_at` (the claim of a start attempt, see [Process start](process-start.md)) and the references of the event context, kind and id per role (`project_kind`, `project_id`, `target_kind`, `target_id`, `note_kind`, `note_id`, `discussion_kind`, `discussion_id`). Existing events keep empty references; mind the events that are `routed` already, see [0.3.x to 0.4.0](upgrading.md#03x-to-040).
 
 The migration `Dmstr\Webhook\Migrations\Version20261207120000` adds `answer_claimed_at` (nullable) and `answer_attempts` (not null, default 0) to `webhook_event` for the [answer worker](answer-worker.md).
 
