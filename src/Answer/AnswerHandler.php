@@ -15,6 +15,7 @@ use Dmstr\Webhook\Answer\Agent\AnswerAgentInterface;
 use Dmstr\Webhook\Answer\Agent\AnswerAgentOutcome;
 use Dmstr\Webhook\Answer\Agent\AnswerAgentRequest;
 use Dmstr\Webhook\Answer\Agent\AnswerTargetContext;
+use Dmstr\Webhook\Answer\Agent\AnswerWriteTools;
 use Dmstr\Webhook\Answer\Reply\AnswerReplyOutcome;
 use Dmstr\Webhook\Answer\Reply\AnswerReplyPortInterface;
 use Dmstr\Webhook\Entity\WebhookEvent;
@@ -58,7 +59,9 @@ use Dmstr\Webhook\Process\Start\ProcessStartVariables;
  * through the adapter's {@see TriggeringNoteTextInterface} and passed only
  * as {@see AnswerAgentRequest::$question}: never a process variable, a log
  * line or a report to the engine. Tools are restricted to the event's
- * project. The target of the question (project id, `merge_request` or
+ * project; write tools ($writeTools, {@see AnswerWriteTools}) also in their
+ * additional project arguments, and their free-text arguments are sanitized
+ * by the agent before the tool runs. The target of the question (project id, `merge_request` or
  * `issue`, its number) goes to the agent as
  * {@see AnswerAgentRequest::$targetContext}, built from the event's
  * reference columns only; when they do not identify one, the agent runs
@@ -81,11 +84,15 @@ final readonly class AnswerHandler implements ExternalWorkerHandlerInterface
     /** @var array<string, string> */
     private array $toolProjectArguments;
 
+    /** @var array<string, array{additional_project_arguments?: list<string>, free_text_arguments: list<string>}> */
+    private array $writeTools;
+
     /**
      * @param int                   $claimLease           setting: seconds an attempt's claim blocks other attempts (at least 1)
      * @param int                   $maxAttempts          setting: attempts per event, the last one gives up instead of retrying (at least 1)
      * @param int                   $retryDelay           setting: seconds before the engine retries a failed attempt (at least 0)
      * @param array<string, string> $toolProjectArguments setting: tool name => name of the argument that carries the project
+     * @param array<string, array{additional_project_arguments?: list<string>, free_text_arguments: list<string>}> $writeTools setting: write tool name => its additional project arguments and free-text arguments ({@see AnswerWriteTools}); every write tool is in $toolProjectArguments
      */
     public function __construct(
         private AnswerJobSteps $steps,
@@ -96,16 +103,56 @@ final readonly class AnswerHandler implements ExternalWorkerHandlerInterface
         int $maxAttempts = self::DEFAULT_MAX_ATTEMPTS,
         int $retryDelay = self::DEFAULT_RETRY_DELAY,
         array $toolProjectArguments = [],
+        array $writeTools = [],
     ) {
         $this->claimLease = AnswerJobSteps::assertSetting('claimLease', $claimLease, 1);
         $this->maxAttempts = AnswerJobSteps::assertSetting('maxAttempts', $maxAttempts, 1);
         $this->retryDelay = AnswerJobSteps::assertSetting('retryDelay', $retryDelay, 0);
+        $this->toolProjectArguments = self::assertToolProjectArguments($toolProjectArguments);
+        $this->writeTools = self::assertWriteTools($writeTools, $this->toolProjectArguments);
+    }
+
+    /**
+     * The setting `toolProjectArguments`, unchanged when every key and every
+     * value is a non-empty string.
+     *
+     * @param array<mixed> $toolProjectArguments
+     *
+     * @return array<string, string>
+     *
+     * @throws \InvalidArgumentException otherwise
+     */
+    private static function assertToolProjectArguments(array $toolProjectArguments): array
+    {
         foreach ($toolProjectArguments as $tool => $argument) {
             if (!\is_string($tool) || '' === $tool || !\is_string($argument) || '' === $argument) {
                 throw new \InvalidArgumentException('The answer worker setting "toolProjectArguments" maps tool names to argument names, both non-empty strings.');
             }
         }
-        $this->toolProjectArguments = $toolProjectArguments;
+
+        return $toolProjectArguments;
+    }
+
+    /**
+     * The setting `writeTools`, unchanged when it passes the rules of the
+     * configuration ({@see AnswerWriteTools::violation()}).
+     *
+     * @param array<mixed>          $writeTools
+     * @param array<string, string> $toolProjectArguments
+     *
+     * @return array<string, array{additional_project_arguments?: list<string>, free_text_arguments: list<string>}>
+     *
+     * @throws \InvalidArgumentException otherwise
+     */
+    private static function assertWriteTools(array $writeTools, array $toolProjectArguments): array
+    {
+        $violation = AnswerWriteTools::violation($writeTools, $toolProjectArguments);
+        if (null !== $violation) {
+            throw new \InvalidArgumentException(\sprintf('The answer worker setting "writeTools" is invalid: %s.', $violation));
+        }
+
+        /** @var array<string, array{additional_project_arguments?: list<string>, free_text_arguments: list<string>}> $writeTools */
+        return $writeTools;
     }
 
     public function topics(): array
@@ -158,7 +205,7 @@ final readonly class AnswerHandler implements ExternalWorkerHandlerInterface
             return $this->steps->giveUp($claim, AnswerFailure::ReplyPortMissing, $context);
         }
 
-        $result = $this->agent->run(new AnswerAgentRequest($agent, $question, $event->getProjectId(), $this->toolProjectArguments, $this->targetContext($event, $context)));
+        $result = $this->agent->run(new AnswerAgentRequest($agent, $question, $event->getProjectId(), $this->toolProjectArguments, $this->targetContext($event, $context), $this->writeTools));
         $context['outcome'] = $result->outcome->value;
 
         return match ($result->outcome) {

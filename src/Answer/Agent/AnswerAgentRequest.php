@@ -19,6 +19,17 @@ namespace Dmstr\Webhook\Answer\Agent;
  * A tool missing from the map, an empty map or a null project refuses every
  * call (fail-closed).
  *
+ * Write tools ({@see self::$writeTools}, since 0.11.0; shape and rules in
+ * {@see AnswerWriteTools}): tool name => its additional project arguments
+ * (`additional_project_arguments`, list of argument names, each absent,
+ * null or {@see self::$projectId}) and its free-text arguments
+ * (`free_text_arguments`, list of argument names, required, may be empty),
+ * whose values an implementation sanitizes like the posted answer before
+ * the tool runs, refusing any value that is not a string or a list of
+ * strings. Every write tool is in {@see self::$toolProjectArguments} too; a
+ * write tool without a free-text declaration is refused. A tool without an
+ * entry is a read tool, called as before 0.11.0.
+ *
  * The target of the question ({@see self::$targetContext}) is built from
  * the reference columns of the event only, never from its payload; its
  * project id is the same value as {@see self::$projectId}. An
@@ -35,6 +46,7 @@ final readonly class AnswerAgentRequest
      * @param string|null              $projectId            project of the event; null means no tool call is allowed at all
      * @param array<string, string>    $toolProjectArguments tool name => name of the argument that carries the project
      * @param AnswerTargetContext|null $targetContext        project, kind and number of the question's target; null = none
+     * @param array<string, array{additional_project_arguments?: list<string>, free_text_arguments: list<string>}> $writeTools tool name => additional project arguments and free-text arguments ({@see AnswerWriteTools}); empty = no write tools
      */
     public function __construct(
         public string $agent,
@@ -42,6 +54,7 @@ final readonly class AnswerAgentRequest
         public ?string $projectId,
         public array $toolProjectArguments,
         public ?AnswerTargetContext $targetContext = null,
+        public array $writeTools = [],
     ) {
     }
 }

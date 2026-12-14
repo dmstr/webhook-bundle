@@ -4,7 +4,29 @@
 
 All notable changes to this bundle. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/) and come from the Git tags.
 
-## [0.10.0] - Unreleased
+## [0.11.0] - 2026-12-14
+
+The answer agent can be given write tools under confinement. Until now its tool calls were restricted to the event's project through one argument per tool, which is enough for tools that only read. A write tool also names further projects (a target next to a source) and carries free text (titles, descriptions) that the target system renders and executes, quick actions and mentions included, while the arguments of every call are steered by the untrusted comment. The new configuration key `dmstr_webhook.answer.write_tools` marks tools of `tool_project_arguments` as write tools: their additional project arguments may only be absent, null or the event's project, and their free-text arguments reach the tool only sanitized exactly like the posted answer; any other value refuses the call before the tool runs. A write tool whose free-text arguments are not declared never runs. Read tools behave exactly as in 0.10.0. No public name, permission, route, table or migration changes; the process definition is unchanged. It is a minor release: every new constructor argument and property is optional.
+
+Upgrade notes (from 0.10.x):
+
+- The Neuron answer agent requires `dmstr/neuron-ai-bundle` 0.7 or later (the first release whose tool argument guard takes additional arguments and an input rewriter); the bundle declares a `conflict` with `<0.7`, so raise the constraint where the package is installed. Without the package nothing changes; it stays a suggestion.
+- Without `write_tools` the behaviour is that of 0.10.0: the key defaults to `{}`, and every tool of `tool_project_arguments` is a read tool. To give the agent a write tool, map it in `tool_project_arguments` and add an entry with the complete list of its free-text arguments (`[]` when it has none); an argument not listed is passed raw.
+- No migration and no redeploy of the process definition.
+
+### Added
+
+- The configuration key `dmstr_webhook.answer.write_tools` (default `{}`): tool name => `additional_project_arguments` (optional list, default `[]`) and `free_text_arguments` (required list, `[]` is valid). The container build fails for an entry without `free_text_arguments`, an entry for a tool that is not in `tool_project_arguments`, an empty or non-string tool or argument name, a non-list value, an argument that is the tool's project argument, and an argument listed both as additional project argument and as free text; tool and argument names are kept verbatim and `%` is escaped. The check runs with and without `dmstr/neuron-ai-bundle` (`Dmstr\Webhook\Answer\Agent\AnswerWriteTools::violation()`).
+- `Dmstr\Webhook\Answer\Agent\Neuron\FreeTextArgumentSanitizer`, the input rewriter (`Dmstr\NeuronAiBundle\Chat\ToolInputRewriter`) of the Neuron answer agent: for a write tool it sanitizes each present free-text argument with `AnswerSanitizer::sanitize()` (a string, or a list of strings element by element), refuses any other value with `Tool "<tool>" is refused: the free-text argument "<argument>" must be a string or a list of strings.` and a write tool without a free-text declaration with `Tool "<tool>" is refused: its free-text arguments are not declared.`; read tools and all other arguments stay untouched. A refusal is the tool error for the model only; the run goes on and the host logs nothing about it.
+- `AnswerAgentRequest::$writeTools` (new last constructor argument, default `[]`) carries the setting to the agent; `AnswerHandler` takes it as its new last constructor argument `$writeTools` (default `[]`) and rejects a direct construction that breaks the rules of the configuration with an `\InvalidArgumentException`. `Dmstr\Webhook\Answer\Agent\AnswerWriteTools` holds the shape, the check and the readers for an own agent.
+
+### Changed
+
+- `NeuronAnswerAgent` passes the additional project arguments of the write tools as the third argument of `ToolArgumentGuard` (checked like the mapped project argument, fail-closed) and, when the request has write tools, a `FreeTextArgumentSanitizer` as the fourth; without write tools it builds the guard as in 0.10.0. Its new last constructor argument `$sanitizer` (default null, a new `AnswerSanitizer`) is the worker's `AnswerSanitizer` service, a reference that is null when the worker is removed.
+- Composer: `dmstr/neuron-ai-bundle` `^0.7` as development requirement, `conflict` with `<0.7`, and the suggestion names version 0.7 or later; still never in `require`.
+- Tests: the kernel variants with the host's agent set `write_tools` (in both forms of `dmstr/neuron-ai-bundle`, the form "removed" proves that the container builds with it without the package), and `tests/Integration/Answer/NeuronWriteToolsDatabaseTest.php` runs the Neuron agent with scripted tool calls against the fake MCP transport of the package and asserts what reaches `tools/call`: defused free text as a string and as a list of strings, no call for a value of another type, a foreign additional project or an undeclared write tool, and raw arguments for read tools and for the configuration of 0.10.0.
+
+## [0.10.0] - 2026-12-14
 
 MCP clients of the application can follow endpoints and deliveries: the bundle declares four read-only MCP tools, `webhook_endpoint_list`, `webhook_endpoint_get`, `webhook_event_list` and `webhook_event_get`, behind the new permission `webhook:mcp:read`. They are `ApiPlatform\Metadata\McpTool` declarations on the two resources, served only by an MCP server of the application (`symfony/mcp-bundle`); without one they are inert, and the REST API, the OpenAPI document and the Hydra documentation are unchanged. No tool writes, and no result carries the secret of an endpoint, its allowlists, an embedded connection, the raw payload of an event or the note text. No configuration key, route, table or migration changes. It is a minor release: a new permission that host applications with a permission map must map.
 
