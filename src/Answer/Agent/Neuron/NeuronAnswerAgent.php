@@ -15,15 +15,18 @@ use Dmstr\Webhook\Answer\Agent\AnswerAgentInterface;
 use Dmstr\Webhook\Answer\Agent\AnswerAgentRequest;
 use Dmstr\Webhook\Answer\Agent\AnswerAgentResult;
 use Dmstr\Webhook\Answer\Agent\AnswerTargetContext;
+use Dmstr\Webhook\Answer\Agent\AnswerWriteTools;
+use Dmstr\Webhook\Answer\AnswerSanitizer;
 use Dmstr\Webhook\Model\Reference;
 use Psr\Log\LoggerInterface;
 use Symfony\Component\HttpKernel\Exception\UnprocessableEntityHttpException;
 
 /**
- * The answer agent on dmstr/neuron-ai-bundle (0.6): one stateless turn of
+ * The answer agent on dmstr/neuron-ai-bundle (0.7): one stateless turn of
  * the agent's current published version through its headless
  * {@see AgentRunner}, nothing stored. Loadable only with neuron-ai-bundle
- * installed; it is the only class of this bundle that references it.
+ * installed; with {@see FreeTextArgumentSanitizer} it is the only class of
+ * the answer worker that references it.
  *
  *  1. The agent is resolved by {@see AgentReferenceResolver::publishedVersion()}:
  *     IRI `/api/agents/<uuid>`, full UUID, then slug. Unknown, malformed,
@@ -34,7 +37,14 @@ use Symfony\Component\HttpKernel\Exception\UnprocessableEntityHttpException;
  *     {@see ToolArgumentGuard} built from the request's tool map with the
  *     event's project as the only allowed value (none for a null project),
  *     so a call of another project, of an unmapped tool or with an empty map
- *     is refused before the tool runs. With a target context
+ *     is refused before the tool runs. For write tools
+ *     ({@see AnswerAgentRequest::$writeTools}) the guard also checks their
+ *     additional project arguments against the same value, and a
+ *     {@see FreeTextArgumentSanitizer} sanitizes their free-text arguments
+ *     like the posted answer after the guard allowed a call and before the
+ *     tool runs, refusing other values and a write tool without a
+ *     free-text declaration; without write tools no rewriter is passed and
+ *     tool calls are those of 0.10.0. With a target context
  *     ({@see AnswerAgentRequest::$targetContext}), its fixed English text
  *     ({@see self::systemBlock()}) is the run's system block
  *     ({@see AgentRunOptions::$systemBlock}): a text block of its own in the
@@ -46,7 +56,9 @@ use Symfony\Component\HttpKernel\Exception\UnprocessableEntityHttpException;
  *     included, → {@see AnswerAgentResult::answered()} with the answer
  *     inside the version's frame (`prefix`, `suffix`) when it has one.
  *  4. Any other throwable (provider, MCP, runner, a 422 of the run itself,
- *     an invalid tool map) → {@see AnswerAgentResult::failed()}.
+ *     an invalid tool map or invalid additional project arguments) →
+ *     {@see AnswerAgentResult::failed()}. A refused tool call is no failure:
+ *     the model gets the refusal as the tool error and the run goes on.
  *
  * Never throws. Log records on the channel `webhook` name the outcome, the
  * agent reference and the exception class, never a message, the question or
@@ -54,10 +66,14 @@ use Symfony\Component\HttpKernel\Exception\UnprocessableEntityHttpException;
  */
 final readonly class NeuronAnswerAgent implements AnswerAgentInterface
 {
+    /**
+     * @param AnswerSanitizer|null $sanitizer sanitizes the free-text arguments of write tools; null = a new {@see AnswerSanitizer}
+     */
     public function __construct(
         private AgentReferenceResolver $agents,
         private AgentRunner $runner,
         private ?LoggerInterface $webhookLogger = null,
+        private ?AnswerSanitizer $sanitizer = null,
     ) {
     }
 
@@ -72,7 +88,7 @@ final readonly class NeuronAnswerAgent implements AnswerAgentInterface
         }
 
         try {
-            $guard = self::toolGuard($request);
+            $guard = $this->toolGuard($request);
             $options = null === $request->targetContext
                 ? new AgentRunOptions(toolGuard: $guard)
                 : new AgentRunOptions(toolGuard: $guard, systemBlock: self::systemBlock($request->targetContext));
@@ -113,12 +129,20 @@ final readonly class NeuronAnswerAgent implements AnswerAgentInterface
 
     /**
      * The guard of the run's tool calls: the request's tool map with the
-     * event's project as the only allowed value, none for a null project.
-     * Throws on an invalid tool map (step 4 of the class comment).
+     * event's project as the only allowed value, none for a null project;
+     * the additional project arguments of the write tools; and, when the
+     * request has write tools, the {@see FreeTextArgumentSanitizer} of their
+     * free-text arguments. Throws on an invalid tool map or invalid
+     * additional project arguments (step 4 of the class comment).
      */
-    private static function toolGuard(AnswerAgentRequest $request): ToolArgumentGuard
+    private function toolGuard(AnswerAgentRequest $request): ToolArgumentGuard
     {
-        return new ToolArgumentGuard($request->toolProjectArguments, null === $request->projectId ? [] : [$request->projectId]);
+        return new ToolArgumentGuard(
+            $request->toolProjectArguments,
+            null === $request->projectId ? [] : [$request->projectId],
+            AnswerWriteTools::additionalProjectArguments($request->writeTools),
+            [] === $request->writeTools ? null : new FreeTextArgumentSanitizer($request->writeTools, $this->sanitizer ?? new AnswerSanitizer()),
+        );
     }
 
     private function log(AnswerAgentResult $result, AnswerAgentRequest $request, ?\Throwable $e = null): AnswerAgentResult

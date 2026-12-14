@@ -198,7 +198,8 @@ use function Symfony\Component\DependencyInjection\Loader\Configurator\service;
  *   (public service; its base URL is the default of the reply fixtures) and a
  *   non-default `dmstr_webhook.answer` ({@see self::ANSWER_CLAIM_LEASE},
  *   {@see self::ANSWER_MAX_ATTEMPTS}, {@see self::ANSWER_RETRY_DELAY},
- *   {@see self::ANSWER_TOOLS});
+ *   {@see self::ANSWER_TOOLS}, {@see self::ANSWER_WRITE_TOOLS}, in both forms
+ *   of dmstr/neuron-ai-bundle);
  * - {@see self::ENV_ANSWER_GITLAB_OFF}: as {@see self::ENV_ANSWER} with the
  *   adapter `gitlab` disabled and `http_client` as reply transport, so there
  *   is no reply port and no answer handler;
@@ -280,6 +281,20 @@ final class TestKernel extends Kernel implements CompilerPassInterface
     public const array ANSWER_TOOLS = [
         'gitlab-mcp.get_issue' => 'project_id',
         'search_notes' => 'project-path',
+        self::ANSWER_WRITE_TOOL => 'project_id',
+    ];
+    /** The write tool of {@see self::ANSWER_WRITE_TOOLS}, in {@see self::ANSWER_TOOLS} as every write tool must be. */
+    public const string ANSWER_WRITE_TOOL = 'gitlab-mcp.create_issue';
+    /**
+     * `dmstr_webhook.answer.write_tools` of the variants with the host's agent
+     * ({@see self::hasFakeAgent()}; not of {@see self::ENV_NEURON}, whose
+     * tool map stays as in 0.10.0): names with `-` and `.`, kept verbatim.
+     */
+    public const array ANSWER_WRITE_TOOLS = [
+        self::ANSWER_WRITE_TOOL => [
+            'additional_project_arguments' => ['target-project_id'],
+            'free_text_arguments' => ['title', 'description', 'labels'],
+        ],
     ];
 
     /** `dmstr_webhook.catch_up.min_age` of {@see self::ENV_CATCH_UP} (the default is 300). */
@@ -671,6 +686,9 @@ final class TestKernel extends Kernel implements CompilerPassInterface
                 'retry_delay' => self::ANSWER_RETRY_DELAY,
                 'tool_project_arguments' => self::ANSWER_TOOLS,
             ];
+            if ($this->hasFakeAgent()) {
+                $webhook['answer']['write_tools'] = self::ANSWER_WRITE_TOOLS;
+            }
         }
         $container->extension('dmstr_webhook', $webhook);
 

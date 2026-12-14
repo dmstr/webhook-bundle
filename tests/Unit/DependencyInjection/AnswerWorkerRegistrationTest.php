@@ -10,6 +10,7 @@ use Dmstr\Webhook\Answer\Agent\AnswerAgentInterface;
 use Dmstr\Webhook\Answer\Agent\Neuron\NeuronAnswerAgent;
 use Dmstr\Webhook\Answer\AnswerEventsInterface;
 use Dmstr\Webhook\Answer\AnswerHandler;
+use Dmstr\Webhook\Answer\AnswerSanitizer;
 use Dmstr\Webhook\Answer\DoctrineAnswerEvents;
 use Dmstr\Webhook\Answer\Reply\Gitlab\GitlabAnswerReplyPort;
 use Dmstr\Webhook\DependencyInjection\Compiler\RemoveReplyClientsWithoutTransportPass;
@@ -27,6 +28,7 @@ use Symfony\Component\DependencyInjection\Compiler\MergeExtensionConfigurationPa
 use Symfony\Component\DependencyInjection\Compiler\ResolveClassPass;
 use Symfony\Component\DependencyInjection\Compiler\ResolveInstanceofConditionalsPass;
 use Symfony\Component\DependencyInjection\ContainerBuilder;
+use Symfony\Component\DependencyInjection\ContainerInterface;
 use Symfony\Component\DependencyInjection\Reference;
 use Symfony\Component\HttpClient\MockHttpClient;
 
@@ -80,6 +82,25 @@ final class AnswerWorkerRegistrationTest extends TestCase
             self::assertTrue($definition->isAutowired());
             self::assertEquals(new Reference(ResolveAnswerWorkerPass::NEURON_AGENT_RESOLVER), $definition->getArgument('$agents'));
             self::assertEquals(new Reference(ResolveAnswerWorkerPass::NEURON_AGENT_RUNNER), $definition->getArgument('$runner'));
+        }
+    }
+
+    /**
+     * The sanitizer of the free-text arguments of write tools: the worker's
+     * {@see AnswerSanitizer}, as a reference that becomes null when the
+     * worker is removed without a reply port while the agent stays.
+     */
+    public function testTheNeuronAgentTakesTheAnswerSanitizerOnlyWhileItIsThere(): void
+    {
+        foreach ([true, false] as $replyPort) {
+            $container = $replyPort ? self::container() : self::container(adapters: ['gitlab' => false]);
+
+            self::assertTrue(self::isService($container, NeuronAnswerAgent::class));
+            $sanitizer = $container->getDefinition(NeuronAnswerAgent::class)->getArgument('$sanitizer');
+            self::assertInstanceOf(Reference::class, $sanitizer);
+            self::assertSame(AnswerSanitizer::class, (string) $sanitizer);
+            self::assertSame(ContainerInterface::NULL_ON_INVALID_REFERENCE, $sanitizer->getInvalidBehavior());
+            self::assertSame($replyPort, self::isService($container, AnswerSanitizer::class));
         }
     }
 

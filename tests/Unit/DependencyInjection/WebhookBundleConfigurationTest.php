@@ -211,6 +211,82 @@ final class WebhookBundleConfigurationTest extends TestCase
         self::load(['answer' => $answer]);
     }
 
+    public function testTheWriteToolsDefaultToNoneAndThe0100ConfigurationBuildsUnchanged(): void
+    {
+        self::assertSame([], self::load([])->getDefinition(AnswerHandler::class)->getArgument('$writeTools'));
+
+        $tools = ['gitlab-mcp.get_issue' => 'project_id', 'search_notes' => 'project-path'];
+        $handler = self::load(['answer' => ['tool_project_arguments' => $tools]])->getDefinition(AnswerHandler::class);
+        self::assertSame($tools, $handler->getArgument('$toolProjectArguments'));
+        self::assertSame([], $handler->getArgument('$writeTools'), 'every mapped tool stays a read tool');
+    }
+
+    public function testTheWriteToolsArriveAtTheHandlerWithTheirNamesVerbatim(): void
+    {
+        $tools = ['create_issue' => 'project_id', 'Move-Issue.v2' => 'project-id', 'share%d' => 'p'];
+        $writeTools = [
+            'create_issue' => ['free_text_arguments' => ['title', 'description']],
+            'Move-Issue.v2' => ['additional_project_arguments' => ['target-project_id'], 'free_text_arguments' => ['Body-Text']],
+            'share%d' => ['additional_project_arguments' => ['t%s'], 'free_text_arguments' => ['x%y']],
+        ];
+
+        $handler = self::load(['answer' => ['tool_project_arguments' => $tools, 'write_tools' => $writeTools]])->getDefinition(AnswerHandler::class);
+
+        // Keys and names verbatim (no `-` to `_`, no lower-casing), the
+        // optional list filled in, and every `%` escaped.
+        self::assertSame([
+            'create_issue' => ['free_text_arguments' => ['title', 'description'], 'additional_project_arguments' => []],
+            'Move-Issue.v2' => ['additional_project_arguments' => ['target-project_id'], 'free_text_arguments' => ['Body-Text']],
+            'share%%d' => ['additional_project_arguments' => ['t%%s'], 'free_text_arguments' => ['x%%y']],
+        ], $handler->getArgument('$writeTools'));
+    }
+
+    public function testAnEmptyFreeTextDeclarationIsValid(): void
+    {
+        $handler = self::load(['answer' => [
+            'tool_project_arguments' => ['close_issue' => 'project_id'],
+            'write_tools' => ['close_issue' => ['free_text_arguments' => []]],
+        ]])->getDefinition(AnswerHandler::class);
+
+        self::assertSame(['close_issue' => ['free_text_arguments' => [], 'additional_project_arguments' => []]], $handler->getArgument('$writeTools'));
+    }
+
+    /** @return iterable<string, array{array<string, mixed>, string}> */
+    public static function invalidWriteTools(): iterable
+    {
+        $tools = ['create_issue' => 'project_id'];
+        yield 'free text missing' => [['tool_project_arguments' => $tools, 'write_tools' => ['create_issue' => []]], 'free_text_arguments'];
+        yield 'free text missing next to additional arguments' => [['tool_project_arguments' => $tools, 'write_tools' => ['create_issue' => ['additional_project_arguments' => ['target_project_id']]]], 'free_text_arguments'];
+        yield 'entry null' => [['tool_project_arguments' => $tools, 'write_tools' => ['create_issue' => null]], 'free_text_arguments'];
+        yield 'free text null' => [['tool_project_arguments' => $tools, 'write_tools' => ['create_issue' => ['free_text_arguments' => null]]], 'free_text_arguments'];
+        yield 'free text true' => [['tool_project_arguments' => $tools, 'write_tools' => ['create_issue' => ['free_text_arguments' => true]]], 'free_text_arguments'];
+        yield 'free text a string' => [['tool_project_arguments' => $tools, 'write_tools' => ['create_issue' => ['free_text_arguments' => 'title']]], 'free_text_arguments'];
+        yield 'additional null' => [['tool_project_arguments' => $tools, 'write_tools' => ['create_issue' => ['additional_project_arguments' => null, 'free_text_arguments' => []]]], 'additional_project_arguments'];
+        yield 'tool not in the tool map' => [['tool_project_arguments' => $tools, 'write_tools' => ['delete_issue' => ['free_text_arguments' => []]]], 'not in tool_project_arguments'];
+        yield 'write tools without a tool map' => [['write_tools' => ['create_issue' => ['free_text_arguments' => []]]], 'not in tool_project_arguments'];
+        yield 'empty tool name' => [['tool_project_arguments' => $tools, 'write_tools' => ['' => ['free_text_arguments' => []]]], 'non-empty tool names'];
+        yield 'integer free-text name' => [['tool_project_arguments' => $tools, 'write_tools' => ['create_issue' => ['free_text_arguments' => [1]]]], 'non-empty argument names'];
+        yield 'boolean free-text name' => [['tool_project_arguments' => $tools, 'write_tools' => ['create_issue' => ['free_text_arguments' => [true]]]], 'non-empty argument names'];
+        yield 'empty free-text name' => [['tool_project_arguments' => $tools, 'write_tools' => ['create_issue' => ['free_text_arguments' => ['']]]], 'non-empty argument names'];
+        yield 'null additional name' => [['tool_project_arguments' => $tools, 'write_tools' => ['create_issue' => ['additional_project_arguments' => [null], 'free_text_arguments' => []]]], 'non-empty argument names'];
+        yield 'free text as a map' => [['tool_project_arguments' => $tools, 'write_tools' => ['create_issue' => ['free_text_arguments' => ['a' => 'title']]]], 'non-empty argument names'];
+        yield 'additional equals the mapped argument' => [['tool_project_arguments' => $tools, 'write_tools' => ['create_issue' => ['additional_project_arguments' => ['project_id'], 'free_text_arguments' => []]]], 'is its project argument'];
+        yield 'free text equals the mapped argument' => [['tool_project_arguments' => $tools, 'write_tools' => ['create_issue' => ['free_text_arguments' => ['project_id']]]], 'is its project argument'];
+        yield 'argument both additional and free text' => [['tool_project_arguments' => $tools, 'write_tools' => ['create_issue' => ['additional_project_arguments' => ['target'], 'free_text_arguments' => ['title', 'target']]]], 'is both'];
+        yield 'unknown key' => [['tool_project_arguments' => $tools, 'write_tools' => ['create_issue' => ['free_text_arguments' => [], 'raw_arguments' => []]]], 'raw_arguments'];
+    }
+
+    /**
+     * @param array<string, mixed> $answer
+     */
+    #[DataProvider('invalidWriteTools')]
+    public function testInvalidWriteToolsFailTheBuild(array $answer, string $reason): void
+    {
+        $this->expectException(InvalidConfigurationException::class);
+        $this->expectExceptionMessage($reason);
+        self::load(['answer' => $answer]);
+    }
+
     public function testAdaptersAreSwitchedPerSource(): void
     {
         $container = self::load(['adapters' => ['gitlab' => true, 'basecamp' => false, 'passthrough' => false]]);

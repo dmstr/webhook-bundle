@@ -10,6 +10,7 @@ use Dmstr\Flowable\FlowableBundle;
 use Dmstr\Webhook\Adapter\AsWebhookAdapter;
 use Dmstr\Webhook\Adapter\GitlabParser;
 use Dmstr\Webhook\Answer\Agent\AnswerAgentInterface;
+use Dmstr\Webhook\Answer\Agent\AnswerWriteTools;
 use Dmstr\Webhook\Answer\Agent\Neuron\NeuronAnswerAgent;
 use Dmstr\Webhook\Answer\AnswerEventsInterface;
 use Dmstr\Webhook\Answer\AnswerHandler;
@@ -43,6 +44,7 @@ use Dmstr\Webhook\Reply\Gitlab\GitlabReplyClient;
 use Dmstr\Webhook\Retention\WebhookEventPruner;
 use Gitlab\Client as GitlabClient;
 use Symfony\Component\Config\Definition\Configurator\DefinitionConfigurator;
+use Symfony\Component\Config\Definition\Exception\InvalidConfigurationException;
 use Symfony\Component\DependencyInjection\ChildDefinition;
 use Symfony\Component\DependencyInjection\Compiler\PassConfig;
 use Symfony\Component\DependencyInjection\ContainerBuilder;
@@ -165,11 +167,15 @@ use function Symfony\Component\DependencyInjection\Loader\Configurator\tagged_it
  *    {@see WebhookEventPruner::MAX_DAYS}, 90 by default. Parameter
  *    `dmstr_webhook.retention.days`.
  *  - `answer.claim_lease`, `answer.max_attempts`, `answer.retry_delay`,
- *    `answer.tool_project_arguments`: the settings of the answer worker,
- *    bound to the arguments of the same name of {@see AnswerHandler} (and
- *    `claim_lease` of {@see ErrorAnswerHandler}); not published as
- *    parameters. The tool map is empty by default and the bundle ships no
- *    tool names: an empty map refuses every tool call of the agent.
+ *    `answer.tool_project_arguments`, `answer.write_tools`: the settings of
+ *    the answer worker, bound to the arguments of the same name of
+ *    {@see AnswerHandler} (and `claim_lease` of {@see ErrorAnswerHandler});
+ *    not published as parameters. The tool map is empty by default and the
+ *    bundle ships no tool names: an empty map refuses every tool call of the
+ *    agent. `write_tools` (empty by default, since 0.11.0) marks tools of the
+ *    tool map as write tools, with their additional project arguments and
+ *    their free-text arguments ({@see AnswerWriteTools}); it is validated in
+ *    every form, with or without dmstr/neuron-ai-bundle.
  *  - `classifier.claim_lease`: seconds the claim of a classification attempt
  *    blocks other attempts (default {@see EventClassifier::DEFAULT_CLAIM_LEASE},
  *    longer than one model call, shorter than `catch_up.max_age`); bound to
@@ -334,6 +340,40 @@ final class WebhookBundle extends AbstractBundle
                                 ->thenInvalid('tool_project_arguments maps tool names to the names of the argument that carries the project, both non-empty strings: %s.')
                             ->end()
                         ->end()
+                        ->arrayNode('write_tools')
+                            ->info('Write tools of the answer agent: tool name => {additional_project_arguments: [...], free_text_arguments: [...]}, e.g. {"create_issue": {"free_text_arguments": ["title", "description"]}}. Every tool named here must be in tool_project_arguments. additional_project_arguments (optional, default []) are further arguments that name a project (e.g. target_project_id): each must be absent, null or the project of the event. free_text_arguments (required, [] is valid) are the arguments that carry free text: a string or a list of strings, sanitized like the posted answer before the tool runs; any other value refuses the call. List every free-text argument of the tool: an argument not listed is passed raw. Tool and argument names are kept verbatim. Empty by default: every tool of tool_project_arguments is a read tool, as before 0.11.0.')
+                            ->useAttributeAsKey('tool')
+                            ->normalizeKeys(false)
+                            ->arrayPrototype()
+                                ->children()
+                                    ->arrayNode(AnswerWriteTools::ADDITIONAL_PROJECT_ARGUMENTS)
+                                        ->info('Further arguments that name a project; each must be absent, null or the project of the event. Not the argument of tool_project_arguments itself.')
+                                        ->beforeNormalization()
+                                            ->ifTrue(static fn (mixed $names): bool => !\is_array($names))
+                                            ->then(self::invalidNameList('additional_project_arguments is a list of argument names'))
+                                        ->end()
+                                        ->scalarPrototype()->end()
+                                        ->defaultValue([])
+                                    ->end()
+                                    ->arrayNode(AnswerWriteTools::FREE_TEXT_ARGUMENTS)
+                                        ->info('The arguments that carry free text, sanitized like the posted answer. Required: [] declares that the tool has none.')
+                                        ->isRequired()
+                                        ->beforeNormalization()
+                                            ->ifTrue(static fn (mixed $names): bool => !\is_array($names))
+                                            ->then(self::invalidNameList('free_text_arguments is a list of argument names ([] for none)'))
+                                        ->end()
+                                        ->scalarPrototype()->end()
+                                    ->end()
+                                ->end()
+                            ->end()
+                            ->defaultValue([])
+                        ->end()
+                    ->end()
+                    ->validate()
+                        ->ifTrue(static fn (array $answer): bool => null !== AnswerWriteTools::violation($answer['write_tools'], $answer['tool_project_arguments']))
+                        ->then(static function (array $answer): never {
+                            throw new InvalidConfigurationException(\sprintf('Invalid write_tools: %s.', AnswerWriteTools::violation($answer['write_tools'], $answer['tool_project_arguments'])));
+                        })
                     ->end()
                 ->end()
             ->end()
@@ -341,6 +381,21 @@ final class WebhookBundle extends AbstractBundle
                 ->ifTrue(static fn (array $config): bool => $config['classifier']['claim_lease'] >= $config['catch_up']['max_age'])
                 ->thenInvalid('The lease of a classification claim (classifier.claim_lease) must be below the age limit of the catch-up (catch_up.max_age), or an event whose classification attempt died is never dispatched again: %s.')
             ->end();
+    }
+
+    /**
+     * A normalization closure that rejects the value with $message, as an
+     * {@see InvalidConfigurationException} like the other checks of the
+     * configuration (`thenInvalid()` throws a plain \InvalidArgumentException
+     * before normalization).
+     *
+     * @return \Closure(mixed): never
+     */
+    private static function invalidNameList(string $message): \Closure
+    {
+        return static function (mixed $names) use ($message): never {
+            throw new InvalidConfigurationException(\sprintf('%s: %s.', $message, json_encode($names)));
+        };
     }
 
     /**
@@ -406,7 +461,7 @@ final class WebhookBundle extends AbstractBundle
     }
 
     /**
-     * @param array{adapters: array<string, bool>, body_cap: int, rate_limit: int, catch_up: array{min_age: int, max_age: int}, classifier: array{claim_lease: int}, retention: array{days: int}, answer: array{claim_lease: int, max_attempts: int, retry_delay: int, tool_project_arguments: array<string, string>}} $config
+     * @param array{adapters: array<string, bool>, body_cap: int, rate_limit: int, catch_up: array{min_age: int, max_age: int}, classifier: array{claim_lease: int}, retention: array{days: int}, answer: array{claim_lease: int, max_attempts: int, retry_delay: int, tool_project_arguments: array<string, string>, write_tools: array<string, array{additional_project_arguments: list<string>, free_text_arguments: list<string>}>}} $config
      */
     public function loadExtension(array $config, ContainerConfigurator $container, ContainerBuilder $builder): void
     {
@@ -503,7 +558,7 @@ final class WebhookBundle extends AbstractBundle
      * compile time ({@see ResolveAnswerWorkerPass}). The handlers are
      * autoconfigured, so FlowableBundle tags them for its runner.
      *
-     * @param array{claim_lease: int, max_attempts: int, retry_delay: int, tool_project_arguments: array<string, string>} $answer
+     * @param array{claim_lease: int, max_attempts: int, retry_delay: int, tool_project_arguments: array<string, string>, write_tools: array<string, array{additional_project_arguments: list<string>, free_text_arguments: list<string>}>} $answer
      */
     private function loadAnswerWorker(array $answer, ContainerConfigurator $container, ContainerBuilder $builder): void
     {
@@ -524,7 +579,8 @@ final class WebhookBundle extends AbstractBundle
             ->arg('$maxAttempts', $answer['max_attempts'])
             ->arg('$retryDelay', $answer['retry_delay'])
             // Escaped: tool names are kept verbatim, a `%` is no parameter.
-            ->arg('$toolProjectArguments', self::escapeParameters($answer['tool_project_arguments']));
+            ->arg('$toolProjectArguments', self::escapeParameters($answer['tool_project_arguments']))
+            ->arg('$writeTools', self::escapeParameters($answer['write_tools']));
         $services->set(ErrorAnswerHandler::class)
             ->arg('$claimLease', $answer['claim_lease']);
 
@@ -534,7 +590,12 @@ final class WebhookBundle extends AbstractBundle
         if ($this->loadsNeuronAgent($builder)) {
             $services->set(NeuronAnswerAgent::class)
                 ->arg('$agents', service(ResolveAnswerWorkerPass::NEURON_AGENT_RESOLVER))
-                ->arg('$runner', service(ResolveAnswerWorkerPass::NEURON_AGENT_RUNNER));
+                ->arg('$runner', service(ResolveAnswerWorkerPass::NEURON_AGENT_RUNNER))
+                // The sanitizer of the free-text arguments of write tools
+                // (FreeTextArgumentSanitizer, built per run): a worker
+                // service, removed without a reply port while the agent
+                // stays (ResolveAnswerWorkerPass), so null then.
+                ->arg('$sanitizer', service(AnswerSanitizer::class)->nullOnInvalid());
             $services->alias(AnswerAgentInterface::class, NeuronAnswerAgent::class);
         }
     }
@@ -603,18 +664,25 @@ final class WebhookBundle extends AbstractBundle
     }
 
     /**
-     * $map with every `%` of its keys and values doubled, so that the
-     * container resolves no parameter placeholder in it.
+     * $map with every `%` of its string keys and string values doubled, in
+     * nested arrays too, so that the container resolves no parameter
+     * placeholder in it.
      *
-     * @param array<string, string> $map
+     * @template T of array<mixed>
      *
-     * @return array<string, string>
+     * @param T $map
+     *
+     * @return T
      */
     private static function escapeParameters(array $map): array
     {
         $escaped = [];
         foreach ($map as $key => $value) {
-            $escaped[str_replace('%', '%%', $key)] = str_replace('%', '%%', $value);
+            $escaped[\is_string($key) ? str_replace('%', '%%', $key) : $key] = match (true) {
+                \is_string($value) => str_replace('%', '%%', $value),
+                \is_array($value) => self::escapeParameters($value),
+                default => $value,
+            };
         }
 
         return $escaped;
