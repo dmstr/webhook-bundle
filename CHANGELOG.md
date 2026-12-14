@@ -4,6 +4,27 @@
 
 All notable changes to this bundle. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/) and come from the Git tags.
 
+## [0.10.0] - Unreleased
+
+MCP clients of the application can follow endpoints and deliveries: the bundle declares four read-only MCP tools, `webhook_endpoint_list`, `webhook_endpoint_get`, `webhook_event_list` and `webhook_event_get`, behind the new permission `webhook:mcp:read`. They are `ApiPlatform\Metadata\McpTool` declarations on the two resources, served only by an MCP server of the application (`symfony/mcp-bundle`); without one they are inert, and the REST API, the OpenAPI document and the Hydra documentation are unchanged. No tool writes, and no result carries the secret of an endpoint, its allowlists, an embedded connection, the raw payload of an event or the note text. No configuration key, route, table or migration changes. It is a minor release: a new permission that host applications with a permission map must map.
+
+Upgrade notes (from 0.9.x):
+
+- Map the permission `webhook:mcp:read` in the same change that raises the bundle where the application's permission map must name every announced permission (such a container does not build with an unmapped permission). It implies no other permission, and neither `webhook:event:read` nor `webhook:endpoint:manage` implies it.
+- To serve the tools, register `symfony/mcp-bundle` `^0.15` (with `mcp/sdk` `^0.9`) with an MCP server whose registry includes them, behind a firewall that requires a login; see the README, section MCP tools. Without it nothing changes.
+- No migration and no configuration change; the process definition is unchanged.
+
+### Added
+
+- Four MCP tools (`Dmstr\Webhook\Mcp\WebhookMcpTools`): `webhook_endpoint_list` (arguments `slug`, `sourceType`, `active`, `page`; at most 15 endpoints per page, sorted by slug), `webhook_endpoint_get` (`id`), `webhook_event_list` (`endpoint` as id, `status`, `type`, `dedupeKey`, `page`; at most 15 events per page, newest first) and `webhook_event_get` (`id`, with the filter attributes). The filters mean what those of the REST lists mean. Endpoint results give the configuration with the two connections as ids, never the secret (not even the mask), its ciphertext, `ipAllowlist` or `allowedActorIds`; event results give status, reason, route with its origin, claims, process instance id, reply reference, the references of the source objects, error and, in the detail, the filter attributes, never the payload or the note text. Every field is present (null where the value is), input and output are plain JSON.
+- Each tool carries `readOnlyHint: true` (with `destructiveHint: false`, `idempotentHint: true`, `openWorldHint: false`), names its own provider (`WebhookEndpointToolProvider`, `WebhookEventToolProvider`, one DQL query of selected columns, no managed entity) and the non-persisting `ReadOnlyToolProcessor`, and has `security` with `webhook:mcp:read` only. An argument a tool does not list is rejected, so an attempt to set a field through a read tool fails and changes nothing; argument and not-found errors are fixed texts that never repeat a value the caller sent.
+- The permission `webhook:mcp:read` (`WebhookPermissions::MCP_READ`, in `WebhookPermissions::ALL`, tagged `za7_core.permission`).
+
+### Changed
+
+- Composer: `symfony/mcp-bundle` `^0.15` and `mcp/sdk` `^0.9` as development requirements and suggestions, never in `require`.
+- Tests: the kernel variant `ENV_MCP` registers symfony/mcp-bundle with one MCP server; `tests/Integration/Mcp/WebhookMcpToolsDatabaseTest.php` calls every tool through `tools/list` and `tools/call` on PostgreSQL and MySQL, with the permission alone and without it, scans the complete JSON-RPC response of every success and error for a secret marker, a payload marker and the other excluded values of the fixtures, and checks that every column of the fixtures is unchanged after every call, write attempts included. Every other variant leaves symfony/mcp-bundle installed but unregistered, which proves the declarations inert; `CustomActionDiscoveryTest` checks that the OpenAPI document and the Hydra documentation hold no tool and are the same in both kinds of variant. The test roles `ROLE_WEBHOOK_MCP_READER` and `ROLE_WEBHOOK_ENDPOINT_MANAGER` hold one permission each.
+
 ## [0.9.0] - 2026-12-11
 
 The answer worker tells the agent which object a question is about. Tool calls of the agent were already restricted to the event's numeric project id, but the model knew neither that id nor the merge request or issue in question. The handler now builds a target context from the event's reference columns (project id, `merge_request` or `issue`, its number inside the project) and the Neuron answer agent passes it to the model as a system block of its own, next to the agent's unchanged instructions. The question stays the one and only user message. No public name, configuration key, permission, route, table or migration changes; the process definition is unchanged. It is a minor release: the new argument of `AnswerAgentRequest` is optional, so implementations of `AnswerAgentInterface` keep working.
