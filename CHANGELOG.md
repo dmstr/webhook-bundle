@@ -4,6 +4,20 @@
 
 All notable changes to this bundle. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/) and come from the Git tags.
 
+## [Unreleased]
+
+### Changed
+
+- README restructured into Introduction, Installation, Configuration, Usage and Features; the details moved to `docs/`, one file per feature (installation, configuration, permissions, architecture, resources, intake, adapters, process start, classifier, answer worker, delivery handlers, GitLab reply client, retention, MCP tools, logging and proxies, console commands, upgrading, development, roadmap). The upgrade steps live in `docs/upgrading.md`, the list of what is not built yet in `docs/roadmap.md`.
+- The permission contract is described without depending on a specific platform: the container tag `za7_core.permission` is a plain string a voter may collect, and `docs/permissions.md` shows a minimal voter.
+- `docs/architecture.md` is new: the request flow as a diagram, the asynchronous parts with their handlers and failure listeners, the compile-time decisions and the event statuses.
+- The package description names routing, the process start, the classifier fallback, the answer worker, the retention and the MCP tools.
+- `CLAUDE.md` points to `docs/development.md` for running the suites instead of repeating it.
+
+### Fixed
+
+- Documentation: the CI matrix has five jobs, not four (the form "removed" of `dmstr/neuron-ai-bundle` is the fifth), and the 1 MiB upper bound of every body cap is the bundle's `WebhookBundle::MAX_BODY_CAP`, which the reverse proxy should match, not a cap the proxy sets by itself.
+
 ## [0.11.0] - 2026-12-14
 
 The answer agent can be given write tools under confinement. Until now its tool calls were restricted to the event's project through one argument per tool, which is enough for tools that only read. A write tool also names further projects (a target next to a source) and carries free text (titles, descriptions) that the target system renders and executes, quick actions and mentions included, while the arguments of every call are steered by the untrusted comment. The new configuration key `dmstr_webhook.answer.write_tools` marks tools of `tool_project_arguments` as write tools: their additional project arguments may only be absent, null or the event's project, and their free-text arguments reach the tool only sanitized exactly like the posted answer; any other value refuses the call before the tool runs. A write tool whose free-text arguments are not declared never runs. Read tools behave exactly as in 0.10.0. No public name, permission, route, table or migration changes; the process definition is unchanged. It is a minor release: every new constructor argument and property is optional.
@@ -406,29 +420,18 @@ Initial public release.
 - `Adapter\StandardWebhooksParser` takes an optional PSR-20 clock (`?Psr\Clock\ClockInterface`) for the server time of its replay window and falls back to the system time without one; the bundle wires the host's service `clock` when it exists (optional reference, so the container builds without `symfony/clock`). `psr/clock` is a new requirement.
 - `symfony/cache` moved from `require` to `suggest`: the rate limiter uses the pool `cache.rate_limiter` of FrameworkBundle, which installs `symfony/cache` itself.
 
+[Unreleased]: https://github.com/dmstr/webhook-bundle/compare/0.11.0...HEAD
+[0.11.0]: https://github.com/dmstr/webhook-bundle/releases/tag/0.11.0
+[0.10.0]: https://github.com/dmstr/webhook-bundle/releases/tag/0.10.0
+[0.9.0]: https://github.com/dmstr/webhook-bundle/releases/tag/0.9.0
+[0.8.0]: https://github.com/dmstr/webhook-bundle/releases/tag/0.8.0
+[0.7.0]: https://github.com/dmstr/webhook-bundle/releases/tag/0.7.0
+[0.6.0]: https://github.com/dmstr/webhook-bundle/releases/tag/0.6.0
+[0.5.0]: https://github.com/dmstr/webhook-bundle/releases/tag/0.5.0
+[0.4.0]: https://github.com/dmstr/webhook-bundle/releases/tag/0.4.0
+[0.3.0]: https://github.com/dmstr/webhook-bundle/releases/tag/0.3.0
+[0.2.1]: https://github.com/dmstr/webhook-bundle/releases/tag/0.2.1
 [0.2.0]: https://github.com/dmstr/webhook-bundle/releases/tag/0.2.0
 [0.1.2]: https://github.com/dmstr/webhook-bundle/releases/tag/0.1.2
 [0.1.1]: https://github.com/dmstr/webhook-bundle/releases/tag/0.1.1
 [0.1.0]: https://github.com/dmstr/webhook-bundle/releases/tag/0.1.0
-
-<!-- - revised 2026-11-27 (console twins, full README) -->
-<!-- - revised 2026-11-30 (complete first release entry: intake, adapters, hand-off, redaction, delivery twin, clock, symfony/cache, tests) -->
-<!-- - revised 2026-11-30 (release heading 0.1.0) -->
-<!-- - revised 2026-12-01 (0.1.1: MySQL 8 support) -->
-<!-- - revised 2026-12-01 (release heading 0.1.1) -->
-<!-- - revised 2026-12-03 (unreleased: endpoint mode, status handled, webhook_route) -->
-<!-- - revised 2026-12-03 (intake modes: hand-off only in mode handler, filter reasons, routing result, status transition service) -->
-<!-- - revised 2026-12-03 (unreleased entry tidied into one: upgrade note, adapter contract, constructors, routes API) -->
-<!-- - revised 2026-12-03 (GitLab adapter, fixtures and guard, type-info requirement, release heading 0.2.0) -->
-<!-- - revised 2026-12-03 (0.2.1: Basecamp 4 adapter, verifyPathSecret(), source-neutral test support) -->
-<!-- - revised 2026-12-04 (0.3.0: GitLab reply client, conditional loading, reply transport, suggestions and allow-plugins) -->
-<!-- - revised 2026-12-06 (0.4.0, unreleased: process start of routed events, engine port, answer process, catch-up, upgrade notes with the check query) -->
-<!-- - revised 2026-12-06 (0.4.0: release date) -->
-<!-- - revised 2026-12-07 (answer worker, 0.5.0) -->
-<!-- - revised 2026-12-07 (0.5.0: release date) -->
-<!-- - revised 2026-12-08 (0.6.0, unreleased: retention and prune, payload operation, two permissions) -->
-<!-- - revised 2026-12-08 (classifier fallback, 0.6.0) -->
-<!-- - revised 2026-12-08 (classifier failure listener leaves an event with a live claim to that attempt) -->
-<!-- - revised 2026-12-08 (0.6.0: release date) -->
-<!-- - revised 2026-12-08 (classifier fallback moved to 0.7.0, on top of 0.6.0) -->
-<!-- - revised 2026-12-08 (0.7.0: release date) -->
