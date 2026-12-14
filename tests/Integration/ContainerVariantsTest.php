@@ -28,7 +28,10 @@ use Dmstr\Webhook\DependencyInjection\Compiler\ResolveAnswerWorkerPass;
 use Dmstr\Webhook\Intake\EndpointRateLimiter;
 use Dmstr\Webhook\Intake\SlidingWindowLimiter;
 use Dmstr\Webhook\Intake\WebhookIntake;
+use Dmstr\Webhook\Entity\WebhookEndpoint;
+use Dmstr\Webhook\Entity\WebhookEvent;
 use Dmstr\Webhook\Log\WebhookSecretRedactionProcessor;
+use Dmstr\Webhook\Mcp\WebhookMcpTools;
 use Dmstr\Webhook\Process\Flowable\FlowableProcessEngine;
 use Dmstr\Webhook\Process\MissingProcessEngine;
 use Dmstr\Webhook\Process\AnswerProcess;
@@ -49,6 +52,7 @@ use Monolog\Logger;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Group;
 use Psr\Clock\ClockInterface;
+use Symfony\AI\McpBundle\McpBundle;
 use Symfony\Bundle\FrameworkBundle\Test\KernelTestCase;
 use Symfony\Component\Clock\MockClock;
 use Symfony\Component\EventDispatcher\EventDispatcherInterface;
@@ -97,7 +101,11 @@ use Symfony\Contracts\HttpClient\HttpClientInterface;
  *   host's reply transport), with the settings of `dmstr_webhook.answer`;
  *   without an agent (no bundle of dmstr/neuron-ai-bundle registered and
  *   no host agent: every other variant), without the adapter `gitlab` or
- *   without its library none of it is there, and the container builds.
+ *   without its library none of it is there, and the container builds;
+ * - the four MCP tools are declared in every variant, but served only where
+ *   symfony/mcp-bundle is registered ({@see TestKernel::ENV_MCP}): every
+ *   other variant has it installed but not registered, has no MCP route and
+ *   builds unchanged.
  *
  * The class runs in both forms of the test run ({@see NeuronAiBundleForm}):
  * with dmstr/neuron-ai-bundle removed it proves the container without the
@@ -410,7 +418,7 @@ final class ContainerVariantsTest extends KernelTestCase
     /** @return iterable<string, array{string}> */
     public static function variants(): iterable
     {
-        foreach ([TestKernel::ENV_WITH_VOTER, TestKernel::ENV_NO_CLOCK, TestKernel::ENV_MINIMAL, TestKernel::ENV_FLOWABLE, TestKernel::ENV_FAKE_ENGINE, TestKernel::ENV_DEFAULT_TRANSPORT, TestKernel::ENV_ANSWER, TestKernel::ENV_CLASSIFIER] as $environment) {
+        foreach ([TestKernel::ENV_WITH_VOTER, TestKernel::ENV_NO_CLOCK, TestKernel::ENV_MINIMAL, TestKernel::ENV_FLOWABLE, TestKernel::ENV_FAKE_ENGINE, TestKernel::ENV_DEFAULT_TRANSPORT, TestKernel::ENV_ANSWER, TestKernel::ENV_CLASSIFIER, TestKernel::ENV_MCP] as $environment) {
             yield $environment => [$environment];
         }
     }
@@ -455,6 +463,31 @@ final class ContainerVariantsTest extends KernelTestCase
         self::assertNotContains(WebhookBundle::NEURON_BUNDLE, array_map(static fn (object $bundle): string => $bundle::class, $kernel->getBundles()));
         self::assertFalse(self::getContainer()->has(NeuronAnswerAgent::class));
         self::assertFalse(self::getContainer()->has(NeuronClassifierAgent::class));
+    }
+
+    #[DataProvider('variants')]
+    public function testTheMcpToolsAreDeclaredEverywhereAndServedOnlyWithTheMcpBundle(string $environment): void
+    {
+        $kernel = self::bootKernel(['environment' => $environment]);
+        self::assertInstanceOf(TestKernel::class, $kernel);
+        $container = self::getContainer();
+
+        $tools = [];
+        $factory = $container->get('api_platform.metadata.resource.metadata_collection_factory');
+        foreach ([WebhookEndpoint::class, WebhookEvent::class] as $class) {
+            foreach ($factory->create($class) as $resource) {
+                $tools = [...$tools, ...array_keys($resource->getMcp() ?? [])];
+            }
+        }
+        sort($tools);
+        $expected = WebhookMcpTools::ALL;
+        sort($expected);
+        self::assertSame($expected, $tools);
+
+        $bundles = array_map(static fn (object $bundle): string => $bundle::class, $kernel->getBundles());
+        self::assertSame($kernel->hasMcp(), \in_array(McpBundle::class, $bundles, true));
+        $paths = array_map(static fn ($route): string => $route->getPath(), $container->get('router')->getRouteCollection()->all());
+        self::assertSame($kernel->hasMcp(), \in_array(TestKernel::MCP_PATH, $paths, true));
     }
 
     #[DataProvider('variants')]

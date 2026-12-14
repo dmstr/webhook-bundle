@@ -29,7 +29,10 @@ use Dmstr\Webhook\Security\WebhookPermissions;
  * Every webhook permission is mapped to `ROLE_WEBHOOK_ADMIN`, so that role
  * and `ROLE_ADMIN` hold them all; `ROLE_WEBHOOK_EVENT_READER` (reached by
  * no other role) holds `webhook:event:read` only, a user who may list
- * events but neither read their payload nor prune them. The permissions of
+ * events but neither read their payload nor prune them;
+ * `ROLE_WEBHOOK_MCP_READER` holds `webhook:mcp:read` only (the MCP tools,
+ * no admin API) and `ROLE_WEBHOOK_ENDPOINT_MANAGER` `webhook:endpoint:manage`
+ * only, both reached by no other role. The permissions of
  * dmstr/api-configuration-bundle and dmstr/doctrine-audit-log-bundle go to
  * `ROLE_ADMIN`.
  */
@@ -41,6 +44,10 @@ final class TestRoles
     public const string ADMIN = 'ROLE_ADMIN';
     public const string WEBHOOK_ADMIN = 'ROLE_WEBHOOK_ADMIN';
     public const string EVENT_READER = 'ROLE_WEBHOOK_EVENT_READER';
+    /** Holds `webhook:mcp:read` only. */
+    public const string MCP_READER = 'ROLE_WEBHOOK_MCP_READER';
+    /** Holds `webhook:endpoint:manage` only. */
+    public const string ENDPOINT_MANAGER = 'ROLE_WEBHOOK_ENDPOINT_MANAGER';
 
     /** `security.role_hierarchy.roles` of the test kernel */
     public const array HIERARCHY = [
@@ -51,11 +58,12 @@ final class TestRoles
 
     /** Permission => roles that hold it (`za7_core.permissions`) */
     public const array PERMISSIONS = [
-        WebhookPermissions::ENDPOINT_MANAGE => [self::WEBHOOK_ADMIN],
+        WebhookPermissions::ENDPOINT_MANAGE => [self::WEBHOOK_ADMIN, self::ENDPOINT_MANAGER],
         WebhookPermissions::ROUTE_MANAGE => [self::WEBHOOK_ADMIN],
         WebhookPermissions::EVENT_READ => [self::WEBHOOK_ADMIN, self::EVENT_READER],
         WebhookPermissions::EVENT_READ_PAYLOAD => [self::WEBHOOK_ADMIN],
         WebhookPermissions::EVENT_PRUNE => [self::WEBHOOK_ADMIN],
+        WebhookPermissions::MCP_READ => [self::WEBHOOK_ADMIN, self::MCP_READER],
         // Platform permissions of dmstr/api-configuration-bundle and
         // dmstr/doctrine-audit-log-bundle
         'apiconfig:read' => [self::ADMIN],

@@ -81,6 +81,12 @@ services:
             - '../src/Retention/WebhookEventPruneResult.php'
             # Input and output objects of the API operations.
             - '../src/Dto/'
+            # MCP tools: the names and caps, and the input and output objects;
+            # services are the two providers and the processor.
+            - '../src/Mcp/WebhookMcpTools.php'
+            - '../src/Mcp/ToolArguments.php'
+            - '../src/Mcp/Input/'
+            - '../src/Mcp/Output/'
 
     # Sliding-window counters of the endpoint rate limit, in the cache pool
     # `cache.rate_limiter` of FrameworkBundle (configure a shared adapter such
@@ -140,6 +146,7 @@ services:
             - { name: za7_core.permission, permission: !php/const Dmstr\Webhook\Security\WebhookPermissions::EVENT_READ }
             - { name: za7_core.permission, permission: !php/const Dmstr\Webhook\Security\WebhookPermissions::EVENT_READ_PAYLOAD }
             - { name: za7_core.permission, permission: !php/const Dmstr\Webhook\Security\WebhookPermissions::EVENT_PRUNE }
+            - { name: za7_core.permission, permission: !php/const Dmstr\Webhook\Security\WebhookPermissions::MCP_READ }
 # - revised 2026-11-27 (intake: value object excludes, rate limiter storage)
 # - revised 2026-11-30 (clock of the Standard Webhooks parser)
 # - revised 2026-12-03 (rate limiter: shared SlidingWindowLimiter service)

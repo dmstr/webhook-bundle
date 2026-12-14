@@ -14,10 +14,18 @@ use ApiPlatform\Metadata\ApiResource;
 use ApiPlatform\Metadata\Delete;
 use ApiPlatform\Metadata\Get;
 use ApiPlatform\Metadata\GetCollection;
+use ApiPlatform\Metadata\McpTool;
 use ApiPlatform\Metadata\Patch;
 use ApiPlatform\Metadata\Post;
 use ApiPlatform\OpenApi\Model\Operation as OpenApiOperation;
 use Dmstr\ApiConfiguration\Entity\ApiConfiguration;
+use Dmstr\Webhook\Mcp\Input\EndpointGetInput;
+use Dmstr\Webhook\Mcp\Input\EndpointListInput;
+use Dmstr\Webhook\Mcp\Output\EndpointList;
+use Dmstr\Webhook\Mcp\Output\EndpointView;
+use Dmstr\Webhook\Mcp\ReadOnlyToolProcessor;
+use Dmstr\Webhook\Mcp\WebhookEndpointToolProvider;
+use Dmstr\Webhook\Mcp\WebhookMcpTools;
 use Dmstr\Webhook\Model\EndpointMode;
 use Dmstr\Webhook\OpenApi\OpenApiTag;
 use Dmstr\Webhook\Security\WebhookPermissions;
@@ -72,6 +80,15 @@ use Symfony\Component\Validator\Constraints as Assert;
  * All operations require the permission `webhook:endpoint:manage`. Every
  * configuration field is audited (Gedmo loggable); the secret and its
  * ciphertext never are.
+ *
+ * Two read-only MCP tools ({@see WebhookMcpTools}), declared in `mcp`, not
+ * as HTTP operations, and served only by an MCP server of the application:
+ * `webhook_endpoint_list` (the filters of the list, at most
+ * {@see WebhookMcpTools::ENDPOINT_LIST_CAP} endpoints per page) and
+ * `webhook_endpoint_get`. Both need `webhook:mcp:read` only, read through
+ * {@see WebhookEndpointToolProvider}, write nothing
+ * ({@see ReadOnlyToolProcessor}) and never return the secret (not even the
+ * mask), `ipAllowlist`, `allowedActorIds` or an embedded connection.
  */
 #[ORM\Entity]
 #[ORM\Table(name: self::TABLE)]
@@ -86,6 +103,38 @@ use Symfony\Component\Validator\Constraints as Assert;
         new Post(status: 201, processor: WebhookEndpointProcessor::class),
         new Patch(processor: WebhookEndpointProcessor::class),
         new Delete(),
+    ],
+    mcp: [
+        WebhookMcpTools::ENDPOINT_LIST => new McpTool(
+            name: WebhookMcpTools::ENDPOINT_LIST,
+            title: 'List webhook endpoints',
+            description: 'List the webhook endpoints, sorted by slug, at most 15 per page; filter by slug and sourceType (each exact) and active, and pass page for the next page (hasMore tells whether there is one). Each endpoint has its id, slug, source type, mode, active flag, own actor id and handle, limits, classifier agent and the ids of its two connections; never the secret, the IP allowlist or the allowed actor ids. Read-only.',
+            annotations: WebhookMcpTools::ANNOTATIONS,
+            inputFormats: WebhookMcpTools::FORMATS,
+            outputFormats: WebhookMcpTools::FORMATS,
+            normalizationContext: ['groups' => [WebhookMcpTools::GROUP_OUTPUT], 'skip_null_values' => false],
+            denormalizationContext: ['groups' => [WebhookMcpTools::GROUP_INPUT]],
+            security: "is_granted('".WebhookPermissions::MCP_READ."')",
+            input: EndpointListInput::class,
+            output: EndpointList::class,
+            provider: WebhookEndpointToolProvider::class,
+            processor: ReadOnlyToolProcessor::class,
+        ),
+        WebhookMcpTools::ENDPOINT_GET => new McpTool(
+            name: WebhookMcpTools::ENDPOINT_GET,
+            title: 'Show a webhook endpoint',
+            description: 'Show one webhook endpoint by its id (from webhook_endpoint_list), with the fields of the list; never the secret, the IP allowlist or the allowed actor ids. Its events are listed by webhook_event_list with this id as endpoint. Read-only.',
+            annotations: WebhookMcpTools::ANNOTATIONS,
+            inputFormats: WebhookMcpTools::FORMATS,
+            outputFormats: WebhookMcpTools::FORMATS,
+            normalizationContext: ['groups' => [WebhookMcpTools::GROUP_OUTPUT], 'skip_null_values' => false],
+            denormalizationContext: ['groups' => [WebhookMcpTools::GROUP_INPUT]],
+            security: "is_granted('".WebhookPermissions::MCP_READ."')",
+            input: EndpointGetInput::class,
+            output: EndpointView::class,
+            provider: WebhookEndpointToolProvider::class,
+            processor: ReadOnlyToolProcessor::class,
+        ),
     ],
     routePrefix: '/admin',
     description: <<<'MD'

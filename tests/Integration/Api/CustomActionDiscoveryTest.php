@@ -7,6 +7,8 @@ declare(strict_types=1);
 namespace Dmstr\Webhook\Tests\Integration\Api;
 
 use ApiPlatform\Symfony\Bundle\Test\ApiTestCase;
+use Dmstr\Webhook\Mcp\WebhookMcpTools;
+use Dmstr\Webhook\Tests\Kernel\TestKernel;
 use Dmstr\Webhook\Tests\Kernel\TestRoles;
 
 /**
@@ -22,6 +24,9 @@ use Dmstr\Webhook\Tests\Kernel\TestRoles;
  *   custom operation, in the Hydra documentation and in the OpenAPI
  *   document; calling them is decided by their permission, see
  *   {@see WebhookEventOperationsGateTest}.
+ * - The MCP tools ({@see WebhookMcpTools}) are no HTTP operation: their
+ *   names appear in neither document, and both documents are the same with
+ *   and without symfony/mcp-bundle registered ({@see TestKernel::ENV_MCP}).
  */
 final class CustomActionDiscoveryTest extends ApiTestCase
 {
@@ -59,14 +64,34 @@ final class CustomActionDiscoveryTest extends ApiTestCase
         self::assertArrayNotHasKey('/api/admin/webhook_routes', $paths);
     }
 
+    public function testTheMcpToolsAreNoHttpOperations(): void
+    {
+        $documents = [];
+        foreach ([TestKernel::ENV_WITH_VOTER, TestKernel::ENV_MCP] as $environment) {
+            $hydra = json_encode(self::hydraDocumentation([], $environment), \JSON_THROW_ON_ERROR);
+            $response = static::createClient(['environment' => $environment])->request('GET', '/api/docs.jsonopenapi', ['headers' => ['Accept' => 'application/vnd.openapi+json']]);
+            self::assertSame(200, $response->getStatusCode());
+            $openApi = $response->getContent();
+            foreach (WebhookMcpTools::ALL as $tool) {
+                self::assertStringNotContainsString($tool, $hydra, $environment);
+                self::assertStringNotContainsString($tool, $openApi, $environment);
+            }
+            self::assertStringNotContainsString('/mcp', $openApi, $environment);
+            $documents[$environment] = [$hydra, $openApi];
+            static::ensureKernelShutdown();
+        }
+
+        self::assertSame($documents[TestKernel::ENV_WITH_VOTER], $documents[TestKernel::ENV_MCP]);
+    }
+
     /**
      * @param array<string, string> $headers
      *
      * @return array<string, mixed>
      */
-    private static function hydraDocumentation(array $headers): array
+    private static function hydraDocumentation(array $headers, string $environment = TestKernel::ENV_WITH_VOTER): array
     {
-        $response = static::createClient()->request('GET', '/api/docs.jsonld', ['headers' => ['Accept' => 'application/ld+json'] + $headers]);
+        $response = static::createClient(['environment' => $environment])->request('GET', '/api/docs.jsonld', ['headers' => ['Accept' => 'application/ld+json'] + $headers]);
         self::assertSame(200, $response->getStatusCode());
 
         return $response->toArray();

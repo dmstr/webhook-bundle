@@ -59,6 +59,7 @@ use Doctrine\DBAL\Platforms\PostgreSQLPlatform;
 use Gedmo\Loggable\Entity\MappedSuperclass\AbstractLogEntry;
 use Gitlab\Client as GitlabClient;
 use Psr\Clock\ClockInterface as PsrClockInterface;
+use Symfony\AI\McpBundle\McpBundle;
 use Symfony\Bundle\FrameworkBundle\FrameworkBundle;
 use Symfony\Bundle\FrameworkBundle\Kernel\MicroKernelTrait;
 use Symfony\Bundle\MonologBundle\MonologBundle;
@@ -220,6 +221,13 @@ use function Symfony\Component\DependencyInjection\Loader\Configurator\service;
  *   "installed" of the test run (tests in the group
  *   `neuron-ai-bundle-installed`); the class names of the package are
  *   resolved only when the variant boots.
+ * - {@see self::ENV_MCP}: symfony/mcp-bundle registered with one MCP server
+ *   ({@see self::MCP_SERVER}, every tool, HTTP at {@see self::MCP_PATH},
+ *   sessions in files of the cache directory) behind the firewall `mcp` with
+ *   {@see TestHeaderAuthenticator}, so the bundle's MCP tools are served;
+ *   in every other variant symfony/mcp-bundle is installed (a dev
+ *   dependency) but not registered, so the tool declarations are inert and
+ *   there is no MCP route.
  * In every other variant there is no agent (no bundle of
  * dmstr/neuron-ai-bundle is registered, whether the package is installed or
  * not), so the answer handlers are not registered.
@@ -256,6 +264,11 @@ final class TestKernel extends Kernel implements CompilerPassInterface
     public const string ENV_ANSWER_NO_GITLAB_LIBRARY = 'test_answer_no_gitlab_library';
     public const string ENV_CLASSIFIER = 'test_classifier';
     public const string ENV_NEURON = 'test_neuron';
+    public const string ENV_MCP = 'test_mcp';
+
+    /** The MCP server of {@see self::ENV_MCP} and its HTTP path. */
+    public const string MCP_SERVER = 'webhook';
+    public const string MCP_PATH = '/mcp';
 
     /** `dmstr_webhook.answer.claim_lease` of the answer variants (the default is 600). */
     public const int ANSWER_CLAIM_LEASE = 120;
@@ -333,6 +346,9 @@ final class TestKernel extends Kernel implements CompilerPassInterface
         if ($this->hasNeuron()) {
             yield new SymfonyJobQueueBundle();
             yield new DmstrNeuronAiBundle();
+        }
+        if ($this->hasMcp()) {
+            yield new McpBundle();
         }
         yield new WebhookBundle(new OptionalLibraries(\in_array($this->environment, [self::ENV_NO_GITLAB_LIBRARY, self::ENV_ANSWER_NO_GITLAB_LIBRARY], true) ? [GitlabClient::class] : []));
     }
@@ -413,6 +429,12 @@ final class TestKernel extends Kernel implements CompilerPassInterface
     public function hasAnswerSettings(): bool
     {
         return $this->hasFakeAgent() || $this->hasNeuron();
+    }
+
+    /** Whether symfony/mcp-bundle is registered and serves the MCP tools ({@see self::ENV_MCP}). */
+    public function hasMcp(): bool
+    {
+        return self::ENV_MCP === $this->environment;
     }
 
     /** Whether the host provides the classifier agent {@see FakeClassifierAgent}. */
@@ -534,35 +556,41 @@ final class TestKernel extends Kernel implements CompilerPassInterface
             ],
         ]);
 
+        $firewalls = [
+            // The intake authenticates the sender with the endpoint's
+            // secret, not with a user token.
+            'webhook' => [
+                'pattern' => '^/webhook/',
+                'stateless' => true,
+            ],
+            'api' => [
+                'pattern' => '^'.self::API_PREFIX,
+                'stateless' => true,
+                'provider' => 'test_users',
+                'custom_authenticators' => [TestHeaderAuthenticator::class],
+                'entry_point' => TestHeaderAuthenticator::class,
+            ],
+        ];
+        // Only whether a login is needed; the operations and tools check
+        // their permissions themselves.
+        $accessControl = [
+            ['path' => '^/webhook/', 'methods' => ['POST'], 'roles' => 'PUBLIC_ACCESS'],
+            ['path' => '^'.self::API_PREFIX, 'roles' => 'IS_AUTHENTICATED_FULLY'],
+        ];
+        if ($this->hasMcp()) {
+            // The MCP endpoint, authenticated like the admin API.
+            $firewalls['mcp'] = ['pattern' => '^'.self::MCP_PATH] + $firewalls['api'];
+            $accessControl[] = ['path' => '^'.self::MCP_PATH, 'roles' => 'IS_AUTHENTICATED_FULLY'];
+        }
+        $firewalls['main'] = ['lazy' => true];
+
         $container->extension('security', [
             'providers' => [
                 'test_users' => ['memory' => ['users' => []]],
             ],
             'role_hierarchy' => TestRoles::HIERARCHY,
-            'firewalls' => [
-                // The intake authenticates the sender with the endpoint's
-                // secret, not with a user token.
-                'webhook' => [
-                    'pattern' => '^/webhook/',
-                    'stateless' => true,
-                ],
-                'api' => [
-                    'pattern' => '^'.self::API_PREFIX,
-                    'stateless' => true,
-                    'provider' => 'test_users',
-                    'custom_authenticators' => [TestHeaderAuthenticator::class],
-                    'entry_point' => TestHeaderAuthenticator::class,
-                ],
-                'main' => [
-                    'lazy' => true,
-                ],
-            ],
-            // Only whether a login is needed; the operations check their
-            // permissions themselves.
-            'access_control' => [
-                ['path' => '^/webhook/', 'methods' => ['POST'], 'roles' => 'PUBLIC_ACCESS'],
-                ['path' => '^'.self::API_PREFIX, 'roles' => 'IS_AUTHENTICATED_FULLY'],
-            ],
+            'firewalls' => $firewalls,
+            'access_control' => $accessControl,
         ]);
 
         $container->extension('doctrine', [
@@ -609,6 +637,17 @@ final class TestKernel extends Kernel implements CompilerPassInterface
             'enable_swagger_ui' => false,
             'enable_re_doc' => false,
         ]);
+
+        if ($this->hasMcp()) {
+            $container->extension('mcp', [
+                'servers' => [
+                    self::MCP_SERVER => [
+                        'registry' => ['tools' => ['*']],
+                        'http' => ['path' => self::MCP_PATH],
+                    ],
+                ],
+            ]);
+        }
 
         $container->extension('dmstr_api_platform_utils', [
             'credential_encryption' => [
@@ -774,6 +813,9 @@ final class TestKernel extends Kernel implements CompilerPassInterface
         $routes->import('.', 'api_platform')->prefix(self::API_PREFIX);
         $routes->import('@WebhookBundle/config/routes.yaml');
         $routes->import('@ApiConfigurationBundle/config/routes.yaml');
+        if ($this->hasMcp()) {
+            $routes->import('.', 'mcp');
+        }
     }
 
     /**

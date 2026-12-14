@@ -92,7 +92,7 @@ final class WebhookWiringTest extends KernelTestCase
     public function testPermissionsAreRegisteredAtTheTag(): void
     {
         self::assertSame('za7_core.permission', TestKernel::PERMISSION_TAG);
-        self::assertSame(['webhook:endpoint:manage', 'webhook:route:manage', 'webhook:event:read', 'webhook:event:read_payload', 'webhook:event:prune'], WebhookPermissions::ALL);
+        self::assertSame(['webhook:endpoint:manage', 'webhook:route:manage', 'webhook:event:read', 'webhook:event:read_payload', 'webhook:event:prune', 'webhook:mcp:read'], WebhookPermissions::ALL);
 
         $container = self::getContainer();
         $registered = $container->getParameter(TestKernel::PERMISSIONS_REGISTERED_PARAMETER);
@@ -100,10 +100,11 @@ final class WebhookWiringTest extends KernelTestCase
         foreach (WebhookPermissions::ALL as $permission) {
             self::assertContains($permission, $registered);
         }
-        // Exactly these five: the route resource brings no permission of
-        // its own; the payload and the prune operation have one each.
+        // Exactly these six: the route resource brings no permission of
+        // its own; the payload and the prune operation have one each, and
+        // the four MCP tools share one.
         self::assertSame(
-            ['webhook:endpoint:manage', 'webhook:event:prune', 'webhook:event:read', 'webhook:event:read_payload', 'webhook:route:manage'],
+            ['webhook:endpoint:manage', 'webhook:event:prune', 'webhook:event:read', 'webhook:event:read_payload', 'webhook:mcp:read', 'webhook:route:manage'],
             array_values(array_filter($registered, static fn (mixed $permission): bool => \is_string($permission) && str_starts_with($permission, 'webhook:'))),
         );
         self::assertSame(TestRoles::PERMISSIONS, $container->getParameter(TestKernel::PERMISSION_MAP_PARAMETER));
@@ -124,6 +125,10 @@ final class WebhookWiringTest extends KernelTestCase
             // The event reader holds the list and the detail only: no
             // payload, no prune.
             yield $permission.' event reader' => [[TestRoles::EVENT_READER], $permission, WebhookPermissions::EVENT_READ === $permission];
+            // The MCP reader holds the MCP tools only, the endpoint manager
+            // the endpoint admin API only.
+            yield $permission.' mcp reader' => [[TestRoles::MCP_READER], $permission, WebhookPermissions::MCP_READ === $permission];
+            yield $permission.' endpoint manager' => [[TestRoles::ENDPOINT_MANAGER], $permission, WebhookPermissions::ENDPOINT_MANAGE === $permission];
             yield $permission.' admin' => [[TestRoles::ADMIN], $permission, true];
         }
     }
