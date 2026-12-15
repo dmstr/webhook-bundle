@@ -6,6 +6,18 @@
 
 Steps for the releases that need action. All other changes are listed in the [CHANGELOG](../CHANGELOG.md).
 
+## 0.11.x to 0.12.0
+
+0.12.0 refuses every argument of a [write tool](answer-worker.md#write-tools) that the configuration does not classify. Read the upgrade notes of 0.12.0 in [CHANGELOG.md](../CHANGELOG.md). In short:
+
+1. **Add `allowed_arguments` to every entry of `write_tools`** (breaking): the key is mandatory, and a configuration without it fails the container build. List the arguments of the tool that are neither project nor free-text arguments and that the agent may pass; `[]` when there are none. Any other argument now refuses the call. Without `write_tools` nothing changes.
+2. **Raise `dmstr/neuron-ai-bundle` to `^0.8`** where it is installed: the bundle declares a `conflict` with `<0.8`, because the Neuron agent passes the allowed argument names to its tool argument guard; `^0.7` is no longer allowed. Without the package nothing changes; it stays a suggestion.
+3. **No migration, no redeploy** of the process definition.
+
+## 0.11.0 to 0.11.1
+
+0.11.1 requires `dmstr/flowable-bundle` `^0.21.0`; `^0.18.0` and `^0.19.0` are no longer allowed, because 0.21.0 is the first release that installs next to `dmstr/openapi-json-schema-bundle` 0.7. Raise the constraint where the application names it. The bundle's code is unchanged; no migration, no configuration change.
+
 ## 0.10.x to 0.11.0
 
 0.11.0 lets the answer agent call [write tools](answer-worker.md#write-tools) under confinement. Read the upgrade notes of 0.11.0 in [CHANGELOG.md](../CHANGELOG.md). In short:

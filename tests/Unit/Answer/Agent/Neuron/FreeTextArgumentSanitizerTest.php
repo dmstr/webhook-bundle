@@ -33,8 +33,8 @@ final class FreeTextArgumentSanitizerTest extends TestCase
     private const string READ_TOOL = 'list_issues';
     private const array TOOLS = [self::TOOL => 'project_id', self::READ_TOOL => 'project_id', 'close_issue' => 'project_id'];
     private const array WRITE_TOOLS = [
-        self::TOOL => ['additional_project_arguments' => ['target_project_id'], 'free_text_arguments' => ['title', 'description', 'labels']],
-        'close_issue' => ['additional_project_arguments' => [], 'free_text_arguments' => []],
+        self::TOOL => ['additional_project_arguments' => ['target_project_id'], 'free_text_arguments' => ['title', 'description', 'labels'], 'allowed_arguments' => []],
+        'close_issue' => ['additional_project_arguments' => [], 'free_text_arguments' => [], 'allowed_arguments' => []],
     ];
 
     /** Quick action, mention and external image, as a model would steer them into a description. */

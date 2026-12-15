@@ -39,6 +39,7 @@ dmstr_webhook:
             create_issue:
                 additional_project_arguments: [target_project_id]
                 free_text_arguments: [title, description, labels]
+                allowed_arguments: [confidential, issue_type, milestone_id]
 ```
 
 The keys are described in the [Configuration reference](configuration.md); the tool names above are examples of the application's tools, the bundle ships none.
@@ -124,19 +125,37 @@ The comparison is exact against the stored project id (for GitLab the numeric id
 
 ## Write tools
 
-A tool that changes something in the target system (creates an issue, edits a description) is a write tool. Its arguments are as attacker-influenced as those of a read tool, because a comment steers the run, so `dmstr_webhook.answer.write_tools` confines two more things for it, on top of the project argument of `tool_project_arguments`:
+A tool that changes something in the target system (creates an issue, edits a description) is a write tool. Its arguments are as attacker-influenced as those of a read tool, because a comment steers the run, so `dmstr_webhook.answer.write_tools` confines every argument of it, on top of the project argument of `tool_project_arguments`. Each argument of a write tool belongs to exactly one of four classes:
 
+- **Project argument**: the argument the tool is mapped to in `tool_project_arguments`; it must be exactly the event's project id, as for a read tool.
 - **Additional project arguments** (`additional_project_arguments`): further arguments that name a project, such as `target_project_id` next to `project_id`. Each must be absent, null or exactly the event's project id, compared like the mapped argument, so a move or copy can never leave the event's project. An additional argument the tool's schema does not declare refuses every call of the tool.
 - **Free-text arguments** (`free_text_arguments`): the arguments that carry text the target system renders or executes (titles, descriptions, labels). Before the tool runs, a string is sanitized exactly like the posted answer (see [Sanitizing](#sanitizing)) and a list of strings element by element (same length, same order), because the target system executes quick actions and mentions in an issue description as in a note. Any other value of a free-text argument (a number, a boolean, an object, a nested list, a list with a non-string element) refuses the call. Absent and null are fine.
+- **Allowed arguments** (`allowed_arguments`, since 0.12.0): the further arguments a call may carry that are neither project nor free-text arguments, such as flags, a type or the id of a milestone. They reach the tool as the model sent them: they are not sanitized, and their values are not checked. Limit their values through the tool or its server, and list an argument that carries text the target system renders as free text instead.
+
+The complete list of argument names a call of a write tool may carry is the union of the four classes. A call with any other argument is refused before the tool runs and before any sanitizing: by name only, whatever its value (also `null`, `false`, `0` or `[]`, which count as sent), and also when the tool's schema does not declare the argument. The refusal names the argument, never its value (`Tool "create_issue" is refused: the argument "assignee_id" is not accepted in this run.`; a name that is not short and plain is not echoed).
+
+```yaml
+dmstr_webhook:
+    answer:
+        tool_project_arguments:
+            create_issue: project_id
+        write_tools:
+            create_issue:
+                additional_project_arguments: [target_project_id]
+                free_text_arguments: [title, description, labels]
+                allowed_arguments: [confidential, issue_type, milestone_id]
+```
+
+With this entry a call of `create_issue` may carry `project_id`, `target_project_id`, `title`, `description`, `labels`, `confidential`, `issue_type` and `milestone_id`; a call with `assignee_id`, for example, is refused.
 
 The rules are fail-closed:
 
-- A write tool must also be in `tool_project_arguments`, and its entry must have the key `free_text_arguments`; `[]` declares deliberately that the tool has no free text. A missing key, an entry for an unmapped tool, an argument that is the tool's project argument or is listed both as additional project argument and as free text, and an empty or non-string name fail the container build. `AnswerHandler` applies the same rules when it is constructed directly, and the Neuron agent refuses every call of a write tool whose settings carry no free-text declaration (possible only when they bypass the configuration), before the tool runs.
-- List every free-text argument of a write tool: an argument that is neither a project argument nor listed as free text is passed to the tool unchanged. The bundle does not restrict such arguments (ids, flags, numbers); limit them through the tool or its server.
-- A tool without an entry in `write_tools` is a read tool and is called exactly as in 0.10.0: its project argument is checked and every other argument is passed raw. So a write tool that is mapped in `tool_project_arguments` but missing from `write_tools` gets its free text raw.
+- A write tool must also be in `tool_project_arguments`, and its entry must have the keys `free_text_arguments` and `allowed_arguments`; `[]` declares deliberately that the tool has no free text or no further arguments, and is not the same as a missing key. A missing key, an unknown key, an entry for an unmapped tool, an argument that is the tool's project argument or is listed in two classes, a value that is not a list, and an empty or non-string name fail the container build. `AnswerHandler` applies the same rules when it is constructed directly and throws an `\InvalidArgumentException`.
+- Settings that bypass the configuration (an `AnswerAgentRequest` built directly) never let a write tool run unchecked: the Neuron agent leaves a write tool without a valid allowed declaration out of the tool map of its guard, so every call of it is refused as not available in the run (`Tool "create_issue" is refused: it is not available in this run.`) before any rewriting, and it refuses every call of a write tool without a free-text declaration.
+- A tool without an entry in `write_tools` is a read tool and is called exactly as in 0.10.0: its project argument is checked, its argument names are not, and every other argument is passed raw. So a write tool that is mapped in `tool_project_arguments` but missing from `write_tools` gets its free text raw and any argument the model adds.
 - A refused call is silent for the host, as every refused tool call: the bundle logs nothing about it, and only the model sees the refusal, as the tool error (e.g. `Tool "create_issue" is refused: the free-text argument "description" must be a string or a list of strings.`). The run goes on, and its answer is posted as usual.
 
-With the Neuron agent the additional project arguments go to the tool argument guard of `dmstr/neuron-ai-bundle` (0.7 or later), and the free-text arguments to its input rewriter (`Dmstr\Webhook\Answer\Agent\Neuron\FreeTextArgumentSanitizer`), which runs after the guard allowed a call and before the tool runs; the package refuses a rewrite that changes a project argument, the set of arguments or the type of a value. An own agent receives the settings as `AnswerAgentRequest::$writeTools` (shape in `Dmstr\Webhook\Answer\Agent\AnswerWriteTools`) and has to enforce them itself.
+With the Neuron agent the settings go to the tool argument guard of `dmstr/neuron-ai-bundle` (0.8 or later): the additional project arguments as checked arguments, and per write tool the union of the four classes, formed by `NeuronAnswerAgent`, as its allowed argument names. The free-text arguments go to its input rewriter (`Dmstr\Webhook\Answer\Agent\Neuron\FreeTextArgumentSanitizer`), which runs only after the guard allowed a call, names included, and before the tool runs; the package refuses a rewrite that changes a project argument, the set of arguments or the type of a value. An own agent receives the settings as `AnswerAgentRequest::$writeTools` (shape and readers in `Dmstr\Webhook\Answer\Agent\AnswerWriteTools`, among them `allowedArguments()`) and has to enforce them itself.
 
 ## Sanitizing
 
@@ -152,8 +171,8 @@ The same sanitizing applies to the free-text arguments of [write tools](#write-t
 
 - **Titles:** a title that starts with `/` followed by a letter gets an invisible U+200B before the slash, and an `@` in it one after it; the title looks the same but contains the character, so a search or an exact comparison for the raw title no longer matches. An image in a title becomes its alt text, and a line break `\r\n` becomes `\n`.
 - **Mentions:** `@all`, `@user` and `@group/sub` in a description or label notify nobody; they render like a mention without being one.
-- **Patch texts:** a free-text argument that a tool applies as a patch or as a search-and-replace anchor is sanitized too, so an anchor whose text contains a line starting with `/`, an `@` or an image no longer matches the original text, and the patch may not apply. List such an argument anyway: unlisted, it would reach the target system raw. A failed patch is the safe outcome; prefer tools that take no anchor text where that matters.
-- A free-text argument that is not listed for its tool is passed raw: the list must be complete per tool.
+- **Patch texts:** a free-text argument that a tool applies as a patch or as a search-and-replace anchor is sanitized too, so an anchor whose text contains a line starting with `/`, an `@` or an image no longer matches the original text, and the patch may not apply. List such an argument anyway as free text: as an allowed argument it would reach the target system raw. A failed patch is the safe outcome; prefer tools that take no anchor text where that matters.
+- A text argument that is not listed as free text for its tool is not sanitized: listed as allowed argument it reaches the target system raw, unlisted it refuses the call. List every argument that carries rendered text as free text.
 
 Deliberately not handled, as listed in the class comment: other GitLab references (`#1`, `!1`, `~label`, `%milestone`), which notify nobody but may add cross-reference notes; remote content outside the listed tags (e.g. CSS `url()` in a `style` attribute, diagram blocks such as PlantUML or Kroki); bidirectional control characters. An `@` in a URL gets the mark like any other, so such a URL no longer resolves, and indented code blocks are read as text, so an `@` in them gets the mark and an image in them its alt text.
 
@@ -217,6 +236,6 @@ Every line goes to the channel `webhook` with the event id, the process instance
 - The Neuron agent resolves the agent reference as an IRI `/api/agents/<uuid>`, then as a full UUID, then as a slug, and runs the agent's current published version once, statelessly, with the default language, the pre-answer rules and the answer gates on; an unknown, malformed, disabled or unpublished agent is `agent_unavailable`. A refusal of its answerability gate and the text of a pre-answer rule are answers and are posted; the version's frame (`prefix`, `suffix`) is put around the answer.
 - The Neuron answer agent is run in this bundle's own test workflow against a faked model provider only (the form "installed" of the [tests](development.md)); a real model is exercised by the consuming application.
 - The limits of the sanitizer listed under [Sanitizing](#sanitizing), which apply to the free-text arguments of [write tools](#write-tools) too.
-- Of the arguments of a write tool, only the project arguments and the listed free-text arguments are restricted; every other argument reaches the tool as the model sent it.
+- Of the arguments of a write tool, the allowed arguments are checked by name only; their values reach the tool as the model sent them.
 
 See also: [process-start.md](process-start.md), [gitlab-reply-client.md](gitlab-reply-client.md), [configuration.md](configuration.md)

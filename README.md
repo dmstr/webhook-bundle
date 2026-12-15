@@ -8,7 +8,7 @@ Incoming webhooks for Symfony and API Platform. Each source gets an endpoint `/w
 
 ## Installation
 
-Requirements: PHP >= 8.5, Symfony 7.4 with SecurityBundle and Messenger, API Platform 4.4, Doctrine ORM 3 with DBAL 3 (3.8 or later) on PostgreSQL or MySQL 8, [dmstr/api-platform-utils-bundle](https://github.com/dmstr/api-platform-utils-bundle) ^0.11, [dmstr/api-configuration-bundle](https://github.com/dmstr/api-configuration-bundle) ^0.9 (with [dmstr/openapi-json-schema-bundle](https://github.com/dmstr/openapi-json-schema-bundle)) and [dmstr/flowable-bundle](https://github.com/dmstr/flowable-bundle) ^0.18 or ^0.19. Optional packages (MonologBundle, the GitLab API client, [dmstr/neuron-ai-bundle](https://github.com/dmstr/neuron-ai-bundle), symfony/mcp-bundle) are listed in [docs/installation.md](docs/installation.md#requirements).
+Requirements: PHP >= 8.5, Symfony 7.4 with SecurityBundle and Messenger, API Platform 4.4, Doctrine ORM 3 with DBAL 3 (3.8 or later) on PostgreSQL or MySQL 8, [dmstr/api-platform-utils-bundle](https://github.com/dmstr/api-platform-utils-bundle) ^0.11, [dmstr/api-configuration-bundle](https://github.com/dmstr/api-configuration-bundle) ^0.9 (with [dmstr/openapi-json-schema-bundle](https://github.com/dmstr/openapi-json-schema-bundle)) and [dmstr/flowable-bundle](https://github.com/dmstr/flowable-bundle) ^0.21. Optional packages (MonologBundle, the GitLab API client, [dmstr/neuron-ai-bundle](https://github.com/dmstr/neuron-ai-bundle), symfony/mcp-bundle) are listed in [docs/installation.md](docs/installation.md#requirements).
 
 ```bash
 composer require dmstr/webhook-bundle
@@ -124,7 +124,7 @@ A delivery handler implements `Dmstr\Webhook\Intake\DeliveryHandlerInterface` an
 - Mode `process`: filters, rate limit per actor and routes to a process definition ([docs/intake.md](docs/intake.md#endpoint-modes))
 - Asynchronous, at-most-once process start in Flowable or another engine, with a catch-up ([docs/process-start.md](docs/process-start.md))
 - Optional classifier fallback: an AI agent picks one of the endpoint's routes for unmatched events ([docs/classifier.md](docs/classifier.md))
-- Optional answer worker: an agent answers the triggering GitLab note, tool calls confined to its project ([docs/answer-worker.md](docs/answer-worker.md))
+- Optional answer worker: an agent answers the triggering GitLab note, tool calls confined to its project and write tools to their classified arguments ([docs/answer-worker.md](docs/answer-worker.md))
 - Mode `handler`: hand-off to the application's delivery handlers after the response ([docs/delivery-handlers.md](docs/delivery-handlers.md))
 - GitLab reply client for the application's own process steps ([docs/gitlab-reply-client.md](docs/gitlab-reply-client.md))
 - CloudEvents-aligned event trail, the payload only behind its own permission ([docs/resources.md](docs/resources.md#events))
