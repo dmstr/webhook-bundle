@@ -1,6 +1,6 @@
 {
     "name": "dmstr/webhook-bundle",
-    "description": "Symfony bundle for incoming webhooks: endpoints per source (slug, encrypted write-only secret, IP allowlist, limits) with an audited admin API for API Platform, an event trail aligned with CloudEvents, and source adapters on the RequestParser contract of symfony/webhook, enabled per source by bundle configuration.",
+    "description": "Symfony bundle for incoming webhooks: endpoints per source with an encrypted write-only secret, IP allowlist and limits, a verifying intake with source adapters on symfony/webhook, and a CloudEvents-aligned event trail. Events are routed to asynchronous process starts in a process engine (Flowable), with an optional AI classifier fallback and answer worker, or handed to delivery handlers of the application; with an audited admin API for API Platform, console twins, retention and read-only MCP tools.",
     "type": "symfony-bundle",
     "license": "MIT",
     "keywords": [
