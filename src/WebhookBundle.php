@@ -197,6 +197,8 @@ use function Symfony\Component\DependencyInjection\Loader\Configurator\tagged_it
  *    (every autoconfigured {@see AnswerReplyPortInterface}, so a host adds
  *    its own); the bundle's {@see GitlabAnswerReplyPort} is registered
  *    exactly with the GitLab reply client, and removed with it.
+ *
+ * @phpstan-import-type ConfiguredWriteToolMap from AnswerWriteTools
  */
 final class WebhookBundle extends AbstractBundle
 {
@@ -461,7 +463,7 @@ final class WebhookBundle extends AbstractBundle
     }
 
     /**
-     * @param array{adapters: array<string, bool>, body_cap: int, rate_limit: int, catch_up: array{min_age: int, max_age: int}, classifier: array{claim_lease: int}, retention: array{days: int}, answer: array{claim_lease: int, max_attempts: int, retry_delay: int, tool_project_arguments: array<string, string>, write_tools: array<string, array{additional_project_arguments: list<string>, free_text_arguments: list<string>}>}} $config
+     * @param array{adapters: array<string, bool>, body_cap: int, rate_limit: int, catch_up: array{min_age: int, max_age: int}, classifier: array{claim_lease: int}, retention: array{days: int}, answer: array{claim_lease: int, max_attempts: int, retry_delay: int, tool_project_arguments: array<string, string>, write_tools: ConfiguredWriteToolMap}} $config
      */
     public function loadExtension(array $config, ContainerConfigurator $container, ContainerBuilder $builder): void
     {
@@ -558,7 +560,7 @@ final class WebhookBundle extends AbstractBundle
      * compile time ({@see ResolveAnswerWorkerPass}). The handlers are
      * autoconfigured, so FlowableBundle tags them for its runner.
      *
-     * @param array{claim_lease: int, max_attempts: int, retry_delay: int, tool_project_arguments: array<string, string>, write_tools: array<string, array{additional_project_arguments: list<string>, free_text_arguments: list<string>}>} $answer
+     * @param array{claim_lease: int, max_attempts: int, retry_delay: int, tool_project_arguments: array<string, string>, write_tools: ConfiguredWriteToolMap} $answer
      */
     private function loadAnswerWorker(array $answer, ContainerConfigurator $container, ContainerBuilder $builder): void
     {

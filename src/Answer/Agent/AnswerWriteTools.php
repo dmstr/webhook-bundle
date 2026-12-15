@@ -27,6 +27,17 @@ namespace Dmstr\Webhook\Answer\Agent;
  * declare its free-text arguments never runs.
  *
  *     ['create_issue' => ['additional_project_arguments' => [], 'free_text_arguments' => ['title', 'description']]]
+ *
+ * The shape as PHPStan types, the one place to change it: `WriteToolEntry`
+ * and `WriteToolMap` are the checked setting of a service (an entry may
+ * omit {@see self::ADDITIONAL_PROJECT_ARGUMENTS}); `ConfiguredWriteToolEntry`
+ * and `ConfiguredWriteToolMap` are the processed bundle configuration,
+ * where the config tree has filled in that default.
+ *
+ * @phpstan-type WriteToolEntry array{additional_project_arguments?: list<string>, free_text_arguments: list<string>}
+ * @phpstan-type WriteToolMap array<string, WriteToolEntry>
+ * @phpstan-type ConfiguredWriteToolEntry array{additional_project_arguments: list<string>, free_text_arguments: list<string>}
+ * @phpstan-type ConfiguredWriteToolMap array<string, ConfiguredWriteToolEntry>
  */
 final class AnswerWriteTools
 {

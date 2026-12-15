@@ -66,6 +66,8 @@ use Dmstr\Webhook\Process\Start\ProcessStartVariables;
  * {@see AnswerAgentRequest::$targetContext}, built from the event's
  * reference columns only; when they do not identify one, the agent runs
  * without it and one `info` line names the failed check. Never throws.
+ *
+ * @phpstan-import-type WriteToolMap from AnswerWriteTools
  */
 final readonly class AnswerHandler implements ExternalWorkerHandlerInterface
 {
@@ -84,7 +86,7 @@ final readonly class AnswerHandler implements ExternalWorkerHandlerInterface
     /** @var array<string, string> */
     private array $toolProjectArguments;
 
-    /** @var array<string, array{additional_project_arguments?: list<string>, free_text_arguments: list<string>}> */
+    /** @var WriteToolMap */
     private array $writeTools;
 
     /**
@@ -92,7 +94,7 @@ final readonly class AnswerHandler implements ExternalWorkerHandlerInterface
      * @param int                   $maxAttempts          setting: attempts per event, the last one gives up instead of retrying (at least 1)
      * @param int                   $retryDelay           setting: seconds before the engine retries a failed attempt (at least 0)
      * @param array<string, string> $toolProjectArguments setting: tool name => name of the argument that carries the project
-     * @param array<string, array{additional_project_arguments?: list<string>, free_text_arguments: list<string>}> $writeTools setting: write tool name => its additional project arguments and free-text arguments ({@see AnswerWriteTools}); every write tool is in $toolProjectArguments
+     * @param WriteToolMap          $writeTools           setting: write tool name => its additional project arguments and free-text arguments ({@see AnswerWriteTools}); every write tool is in $toolProjectArguments
      */
     public function __construct(
         private AnswerJobSteps $steps,
@@ -140,7 +142,7 @@ final readonly class AnswerHandler implements ExternalWorkerHandlerInterface
      * @param array<mixed>          $writeTools
      * @param array<string, string> $toolProjectArguments
      *
-     * @return array<string, array{additional_project_arguments?: list<string>, free_text_arguments: list<string>}>
+     * @return WriteToolMap
      *
      * @throws \InvalidArgumentException otherwise
      */
@@ -151,7 +153,7 @@ final readonly class AnswerHandler implements ExternalWorkerHandlerInterface
             throw new \InvalidArgumentException(\sprintf('The answer worker setting "writeTools" is invalid: %s.', $violation));
         }
 
-        /** @var array<string, array{additional_project_arguments?: list<string>, free_text_arguments: list<string>}> $writeTools */
+        /** @var WriteToolMap $writeTools */
         return $writeTools;
     }
 

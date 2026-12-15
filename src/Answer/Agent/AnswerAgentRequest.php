@@ -37,6 +37,8 @@ namespace Dmstr\Webhook\Answer\Agent;
  * the agent's instructions, never inside the user message. Null when the
  * event's references do not identify a merge request or an issue of a
  * project: the agent then runs without it.
+ *
+ * @phpstan-import-type WriteToolMap from AnswerWriteTools
  */
 final readonly class AnswerAgentRequest
 {
@@ -46,7 +48,7 @@ final readonly class AnswerAgentRequest
      * @param string|null              $projectId            project of the event; null means no tool call is allowed at all
      * @param array<string, string>    $toolProjectArguments tool name => name of the argument that carries the project
      * @param AnswerTargetContext|null $targetContext        project, kind and number of the question's target; null = none
-     * @param array<string, array{additional_project_arguments?: list<string>, free_text_arguments: list<string>}> $writeTools tool name => additional project arguments and free-text arguments ({@see AnswerWriteTools}); empty = no write tools
+     * @param WriteToolMap             $writeTools           tool name => additional project arguments and free-text arguments ({@see AnswerWriteTools}); empty = no write tools
      */
     public function __construct(
         public string $agent,
