@@ -4,6 +4,13 @@
 
 All notable changes to this bundle. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/) and come from the Git tags.
 
+## [0.11.1] - 2026-12-15
+
+### Changed
+
+- Requires `dmstr/flowable-bundle` `^0.21.0`; `^0.18.0` and `^0.19.0` are no longer allowed. 0.21.0 is the first release that installs next to `dmstr/openapi-json-schema-bundle` 0.7, which `dmstr/api-configuration-bundle` requires from its next release on. The bundle's code is unchanged.
+- Development: `dmstr/openapi-json-schema-bundle` is required as `^0.7.0` instead of `^0.6.0` (`require-dev`). The test matrix runs against `dmstr/flowable-bundle` 0.21.0 instead of 0.18.0 and 0.19.0.
+
 ## [0.11.0] - 2026-12-14
 
 The answer agent can be given write tools under confinement. Until now its tool calls were restricted to the event's project through one argument per tool, which is enough for tools that only read. A write tool also names further projects (a target next to a source) and carries free text (titles, descriptions) that the target system renders and executes, quick actions and mentions included, while the arguments of every call are steered by the untrusted comment. The new configuration key `dmstr_webhook.answer.write_tools` marks tools of `tool_project_arguments` as write tools: their additional project arguments may only be absent, null or the event's project, and their free-text arguments reach the tool only sanitized exactly like the posted answer; any other value refuses the call before the tool runs. A write tool whose free-text arguments are not declared never runs. Read tools behave exactly as in 0.10.0. No public name, permission, route, table or migration changes; the process definition is unchanged. It is a minor release: every new constructor argument and property is optional.
