@@ -17,11 +17,11 @@ jobs:
       matrix:
         php: ["8.5"]
         database: [postgresql, mysql]
-        # Both bounds of the constraint of dmstr/flowable-bundle in
-        # composer.json (^0.18.0 || ^0.19.0), as exact versions: the step
+        # The lower bound of the constraint of dmstr/flowable-bundle in
+        # composer.json (^0.21.0), as an exact version: the step
         # "Pin" installs this version and the step after it fails the job
         # when another one is installed.
-        flowable_bundle: ["0.18.0", "0.19.0"]
+        flowable_bundle: ["0.21.0"]
         # dmstr/neuron-ai-bundle is a require-dev and a suggest; the suites
         # run in two forms (tests/Support/NeuronAiBundleForm.php):
         # - installed (every database and flowable-bundle bound): the
@@ -50,7 +50,7 @@ jobs:
           - php: "8.5"
             database: postgresql
             database_url: "postgresql://app:app@127.0.0.1:5432/webhook_test?serverVersion=16&charset=utf8"
-            flowable_bundle: "0.18.0"
+            flowable_bundle: "0.21.0"
             neuron_ai_bundle: removed
             phpunit_options: "--exclude-group neuron-ai-bundle-installed"
     name: PHPUnit (PHP ${{ matrix.php }}, ${{ matrix.database }}, flowable-bundle ${{ matrix.flowable_bundle }}, neuron-ai-bundle ${{ matrix.neuron_ai_bundle }})
