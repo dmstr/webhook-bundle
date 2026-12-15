@@ -60,8 +60,9 @@ use Dmstr\Webhook\Process\Start\ProcessStartVariables;
  * as {@see AnswerAgentRequest::$question}: never a process variable, a log
  * line or a report to the engine. Tools are restricted to the event's
  * project; write tools ($writeTools, {@see AnswerWriteTools}) also in their
- * additional project arguments, and their free-text arguments are sanitized
- * by the agent before the tool runs. The target of the question (project id, `merge_request` or
+ * additional project arguments, their free-text arguments are sanitized
+ * by the agent before the tool runs, and a call with an argument the entry
+ * does not classify is refused. The target of the question (project id, `merge_request` or
  * `issue`, its number) goes to the agent as
  * {@see AnswerAgentRequest::$targetContext}, built from the event's
  * reference columns only; when they do not identify one, the agent runs
@@ -94,7 +95,7 @@ final readonly class AnswerHandler implements ExternalWorkerHandlerInterface
      * @param int                   $maxAttempts          setting: attempts per event, the last one gives up instead of retrying (at least 1)
      * @param int                   $retryDelay           setting: seconds before the engine retries a failed attempt (at least 0)
      * @param array<string, string> $toolProjectArguments setting: tool name => name of the argument that carries the project
-     * @param WriteToolMap          $writeTools           setting: write tool name => its additional project arguments and free-text arguments ({@see AnswerWriteTools}); every write tool is in $toolProjectArguments
+     * @param WriteToolMap          $writeTools           setting: write tool name => its additional project arguments, free-text arguments and allowed arguments ({@see AnswerWriteTools}); every write tool is in $toolProjectArguments
      */
     public function __construct(
         private AnswerJobSteps $steps,

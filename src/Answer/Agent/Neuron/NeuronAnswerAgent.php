@@ -22,7 +22,7 @@ use Psr\Log\LoggerInterface;
 use Symfony\Component\HttpKernel\Exception\UnprocessableEntityHttpException;
 
 /**
- * The answer agent on dmstr/neuron-ai-bundle (0.7): one stateless turn of
+ * The answer agent on dmstr/neuron-ai-bundle (0.8): one stateless turn of
  * the agent's current published version through its headless
  * {@see AgentRunner}, nothing stored. Loadable only with neuron-ai-bundle
  * installed; with {@see FreeTextArgumentSanitizer} it is the only class of
@@ -39,12 +39,18 @@ use Symfony\Component\HttpKernel\Exception\UnprocessableEntityHttpException;
  *     so a call of another project, of an unmapped tool or with an empty map
  *     is refused before the tool runs. For write tools
  *     ({@see AnswerAgentRequest::$writeTools}) the guard also checks their
- *     additional project arguments against the same value, and a
- *     {@see FreeTextArgumentSanitizer} sanitizes their free-text arguments
- *     like the posted answer after the guard allowed a call and before the
- *     tool runs, refusing other values and a write tool without a
- *     free-text declaration; without write tools no rewriter is passed and
- *     tool calls are those of 0.10.0. With a target context
+ *     additional project arguments against the same value and refuses a
+ *     call that carries an argument of no class, by name and whatever its
+ *     value ({@see ToolArgumentGuard::$allowedArguments}, the union built
+ *     by {@see self::toolGuard()}), and a {@see FreeTextArgumentSanitizer}
+ *     sanitizes their free-text arguments like the posted answer after the
+ *     guard allowed a call and before the tool runs, refusing other values
+ *     and a write tool without a free-text declaration. A write tool
+ *     without an allowed declaration is left out of the guard's tool map,
+ *     so the guard refuses it before the rewriter. Allowed arguments reach
+ *     the tool as sent. Without write tools no rewriter and no name lists
+ *     are passed and tool calls are those of 0.10.0; read tools never get a
+ *     name list. With a target context
  *     ({@see AnswerAgentRequest::$targetContext}), its fixed English text
  *     ({@see self::systemBlock()}) is the run's system block
  *     ({@see AgentRunOptions::$systemBlock}): a text block of its own in the
@@ -130,18 +136,49 @@ final readonly class NeuronAnswerAgent implements AnswerAgentInterface
     /**
      * The guard of the run's tool calls: the request's tool map with the
      * event's project as the only allowed value, none for a null project;
-     * the additional project arguments of the write tools; and, when the
-     * request has write tools, the {@see FreeTextArgumentSanitizer} of their
-     * free-text arguments. Throws on an invalid tool map or invalid
-     * additional project arguments (step 4 of the class comment).
+     * the additional project arguments of the write tools; per write tool
+     * the complete list of the argument names a call may carry, the union
+     * of its mapped project argument, its additional project arguments, its
+     * free-text arguments and its allowed arguments; and, when the request
+     * has write tools, the {@see FreeTextArgumentSanitizer} of their
+     * free-text arguments.
+     *
+     * Fail-closed, independent of the configuration check: a write tool
+     * whose entry declares no valid allowed arguments (settings that bypass
+     * the configuration) is removed from the tool map, so the guard refuses
+     * it as not available before the rewriter is asked. A write tool with
+     * allowed but without valid free-text arguments gets no name list and
+     * is refused by the rewriter, as in 0.11.0. Throws on an invalid tool
+     * map or invalid additional project arguments (step 4 of the class
+     * comment).
      */
     private function toolGuard(AnswerAgentRequest $request): ToolArgumentGuard
     {
+        $tools = $request->toolProjectArguments;
+        $writeTools = $request->writeTools;
+        $names = [];
+        foreach ($request->writeTools as $tool => $entry) {
+            $allowed = AnswerWriteTools::allowedArguments($entry);
+            if (null === $allowed) {
+                unset($tools[$tool], $writeTools[$tool]);
+                continue;
+            }
+            $freeText = AnswerWriteTools::freeTextArguments($entry);
+            $mapped = $tools[$tool] ?? null;
+            if (null === $freeText || !\is_string($mapped)) {
+                continue;
+            }
+            $additional = $entry[AnswerWriteTools::ADDITIONAL_PROJECT_ARGUMENTS] ?? [];
+            $additional = \is_array($additional) ? array_filter($additional, \is_string(...)) : [];
+            $names[(string) $tool] = array_values(array_unique([$mapped, ...array_values($additional), ...$freeText, ...$allowed]));
+        }
+
         return new ToolArgumentGuard(
-            $request->toolProjectArguments,
+            $tools,
             null === $request->projectId ? [] : [$request->projectId],
-            AnswerWriteTools::additionalProjectArguments($request->writeTools),
+            AnswerWriteTools::additionalProjectArguments($writeTools),
             [] === $request->writeTools ? null : new FreeTextArgumentSanitizer($request->writeTools, $this->sanitizer ?? new AnswerSanitizer()),
+            $names,
         );
     }
 

@@ -26,9 +26,13 @@ namespace Dmstr\Webhook\Answer\Agent;
  * (`free_text_arguments`, list of argument names, required, may be empty),
  * whose values an implementation sanitizes like the posted answer before
  * the tool runs, refusing any value that is not a string or a list of
- * strings. Every write tool is in {@see self::$toolProjectArguments} too; a
- * write tool without a free-text declaration is refused. A tool without an
- * entry is a read tool, called as before 0.11.0.
+ * strings, and its allowed arguments (`allowed_arguments`, list of
+ * argument names, required since 0.12.0, may be empty), passed as sent.
+ * Every argument has one class; an implementation refuses a call of a
+ * write tool that carries any other argument, by name, whatever its value.
+ * Every write tool is in {@see self::$toolProjectArguments} too; a write
+ * tool without a free-text or an allowed declaration is refused. A tool
+ * without an entry is a read tool, called as before 0.11.0.
  *
  * The target of the question ({@see self::$targetContext}) is built from
  * the reference columns of the event only, never from its payload; its
@@ -48,7 +52,7 @@ final readonly class AnswerAgentRequest
      * @param string|null              $projectId            project of the event; null means no tool call is allowed at all
      * @param array<string, string>    $toolProjectArguments tool name => name of the argument that carries the project
      * @param AnswerTargetContext|null $targetContext        project, kind and number of the question's target; null = none
-     * @param WriteToolMap             $writeTools           tool name => additional project arguments and free-text arguments ({@see AnswerWriteTools}); empty = no write tools
+     * @param WriteToolMap             $writeTools           tool name => additional project arguments, free-text arguments and allowed arguments ({@see AnswerWriteTools}); empty = no write tools
      */
     public function __construct(
         public string $agent,

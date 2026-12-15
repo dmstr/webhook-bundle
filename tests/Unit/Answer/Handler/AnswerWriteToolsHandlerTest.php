@@ -26,8 +26,8 @@ final class AnswerWriteToolsHandlerTest extends TestCase
     use AnswerHandlerFixtures;
 
     private const array WRITE_TOOLS = [
-        'search_issues' => ['additional_project_arguments' => ['target_project_id'], 'free_text_arguments' => ['title', 'description']],
-        'read_file' => ['additional_project_arguments' => [], 'free_text_arguments' => []],
+        'search_issues' => ['additional_project_arguments' => ['target_project_id'], 'free_text_arguments' => ['title', 'description'], 'allowed_arguments' => ['confidential']],
+        'read_file' => ['additional_project_arguments' => [], 'free_text_arguments' => [], 'allowed_arguments' => []],
     ];
 
     private FakeAnswerAgent $agent;
@@ -66,14 +66,31 @@ final class AnswerWriteToolsHandlerTest extends TestCase
     /** @return iterable<string, array{array<mixed>}> */
     public static function invalidWriteTools(): iterable
     {
-        yield 'tool not in the tool map' => [['create_issue' => ['free_text_arguments' => []]]];
-        yield 'free text not declared' => [['search_issues' => ['additional_project_arguments' => []]]];
+        yield 'tool not in the tool map' => [['create_issue' => ['free_text_arguments' => [], 'allowed_arguments' => []]]];
+        yield 'free text not declared' => [['search_issues' => ['additional_project_arguments' => [], 'allowed_arguments' => []]]];
+        yield 'allowed not declared' => [['search_issues' => ['additional_project_arguments' => [], 'free_text_arguments' => ['title']]]];
         yield 'entry not a map' => [['search_issues' => 'title']];
-        yield 'integer argument name' => [['search_issues' => ['free_text_arguments' => [1]]]];
-        yield 'empty argument name' => [['search_issues' => ['free_text_arguments' => ['']]]];
-        yield 'empty tool name' => [['' => ['free_text_arguments' => []]]];
-        yield 'additional is the mapped argument' => [['search_issues' => ['additional_project_arguments' => ['project_id'], 'free_text_arguments' => []]]];
-        yield 'argument additional and free text' => [['search_issues' => ['additional_project_arguments' => ['target'], 'free_text_arguments' => ['target']]]];
+        yield 'integer argument name' => [['search_issues' => ['free_text_arguments' => [1], 'allowed_arguments' => []]]];
+        yield 'empty argument name' => [['search_issues' => ['free_text_arguments' => [''], 'allowed_arguments' => []]]];
+        yield 'allowed not a list' => [['search_issues' => ['free_text_arguments' => [], 'allowed_arguments' => 'confidential']]];
+        yield 'empty allowed name' => [['search_issues' => ['free_text_arguments' => [], 'allowed_arguments' => ['']]]];
+        yield 'empty tool name' => [['' => ['free_text_arguments' => [], 'allowed_arguments' => []]]];
+        yield 'unknown key' => [['search_issues' => ['free_text_arguments' => [], 'allowed_arguments' => [], 'extra' => []]]];
+        yield 'additional is the mapped argument' => [['search_issues' => ['additional_project_arguments' => ['project_id'], 'free_text_arguments' => [], 'allowed_arguments' => []]]];
+        yield 'argument additional and free text' => [['search_issues' => ['additional_project_arguments' => ['target'], 'free_text_arguments' => ['target'], 'allowed_arguments' => []]]];
+        yield 'allowed is the mapped argument' => [['search_issues' => ['free_text_arguments' => [], 'allowed_arguments' => ['project_id']]]];
+        yield 'allowed and additional' => [['search_issues' => ['additional_project_arguments' => ['target'], 'free_text_arguments' => [], 'allowed_arguments' => ['target']]]];
+        yield 'allowed and free text' => [['search_issues' => ['free_text_arguments' => ['title'], 'allowed_arguments' => ['title']]]];
+    }
+
+    public function testAnEmptyAllowedDeclarationIsValidAndReachesTheRequest(): void
+    {
+        $writeTools = ['read_file' => ['free_text_arguments' => [], 'allowed_arguments' => []]];
+        $handler = new AnswerHandler($this->steps([$this->port]), $this->agent, $this->adapters(), new AnswerSanitizer(), toolProjectArguments: self::TOOLS, writeTools: $writeTools);
+
+        $handler->handle($this->job($this->event(), AnswerProcess::ANSWER_TOPIC));
+
+        self::assertSame($writeTools, $this->agent->requests[0]->writeTools);
     }
 
     /**
