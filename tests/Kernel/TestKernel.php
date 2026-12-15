@@ -294,6 +294,7 @@ final class TestKernel extends Kernel implements CompilerPassInterface
         self::ANSWER_WRITE_TOOL => [
             'additional_project_arguments' => ['target-project_id'],
             'free_text_arguments' => ['title', 'description', 'labels'],
+            'allowed_arguments' => ['confidential', 'due-date.v2'],
         ],
     ];
 

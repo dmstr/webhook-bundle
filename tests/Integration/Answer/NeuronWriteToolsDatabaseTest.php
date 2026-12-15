@@ -53,6 +53,12 @@ use Symfony\Bundle\FrameworkBundle\Test\KernelTestCase;
  *   arguments reach the server raw, as before.
  * - A write tool whose settings bypass the configuration without a
  *   free-text declaration: no `tools/call`.
+ * - Since 0.12.0: a write-tool call with an argument of no class (an
+ *   ordinary value, false, null, a key the schema does not declare): no
+ *   `tools/call`, refused by name before the sanitizer, the value never in
+ *   the error; an allowed argument reaches the server unsanitized; a write
+ *   tool whose settings bypass the configuration without an allowed
+ *   declaration is not available in the run.
  * Every refusal is the tool error the model sees; the run still answers.
  */
 #[Group('database')]
@@ -74,6 +80,7 @@ final class NeuronWriteToolsDatabaseTest extends KernelTestCase
         self::WRITE_TOOL => [
             'additional_project_arguments' => ['target_project_id'],
             'free_text_arguments' => ['title', 'description', 'labels', 'notes', 'meta', 'weight'],
+            'allowed_arguments' => ['confidential', 'ref'],
         ],
     ];
 
@@ -81,6 +88,8 @@ final class NeuronWriteToolsDatabaseTest extends KernelTestCase
     private const string HOSTILE = "Fix the build\n/close\nThanks @all ![diagram](https://example.com/a.png)";
     /** {@see self::HOSTILE} as {@see AnswerSanitizer} documents it: the mark before the slash and after the `@`, the image as its alt text. */
     private const string DEFUSED = "Fix the build\n\u{200B}/close\nThanks @\u{200B}all diagram";
+    /** A value that must never appear in a refusal. */
+    private const string SECRET = 'VALUE-MARKER-5b9e';
 
     private FakeProviderFactory $provider;
     private FakeMcpTransportFactory $mcp;
@@ -196,9 +205,68 @@ final class NeuronWriteToolsDatabaseTest extends KernelTestCase
      */
     public function testAWriteToolWithoutAFreeTextDeclarationNeverReachesTheServer(): void
     {
-        $result = $this->refusedCall(self::WRITE_TOOL, ['project_id' => self::PROJECT_ID, 'title' => 'Fine'], writeTools: [self::WRITE_TOOL => ['additional_project_arguments' => []]]);
+        $result = $this->refusedCall(self::WRITE_TOOL, ['project_id' => self::PROJECT_ID, 'title' => 'Fine'], writeTools: [self::WRITE_TOOL => ['additional_project_arguments' => [], 'allowed_arguments' => []]]);
 
         self::assertSame('Tool "create_issue" is refused: its free-text arguments are not declared.', $result);
+    }
+
+    /** @return iterable<string, array{array<string, mixed>, string}> */
+    public static function unclassifiedArguments(): iterable
+    {
+        yield 'ordinary value' => [['assignee_id' => self::SECRET], 'assignee_id'];
+        yield 'false' => [['draft' => false], 'draft'];
+        yield 'null' => [['draft' => null], 'draft'];
+        yield 'key the schema does not declare' => [['undeclared_flag' => self::SECRET], 'undeclared_flag'];
+    }
+
+    /**
+     * An argument of no class refuses the call by name, whatever its value,
+     * before the sanitizer: the error is the guard's, not the rewriter's,
+     * and carries the name but never the value.
+     *
+     * @param array<string, mixed> $extra
+     */
+    #[DataProvider('unclassifiedArguments')]
+    public function testAnUnclassifiedArgumentNeverReachesTheServer(array $extra, string $name): void
+    {
+        $result = $this->refusedCall(self::WRITE_TOOL, ['project_id' => self::PROJECT_ID, 'title' => self::HOSTILE, 'weight' => 5] + $extra);
+
+        self::assertSame(\sprintf('Tool "create_issue" is refused: the argument "%s" is not accepted in this run.', $name), $result);
+        self::assertStringNotContainsString(self::SECRET, $result);
+    }
+
+    public function testAnAllowedArgumentReachesTheServerUnsanitized(): void
+    {
+        $arguments = $this->callReachingTheServer(self::WRITE_TOOL, [
+            'project_id' => self::PROJECT_ID,
+            'title' => self::HOSTILE,
+            'confidential' => false,
+            'ref' => self::HOSTILE,
+        ]);
+
+        self::assertSame([
+            'project_id' => self::PROJECT_ID,
+            'title' => self::DEFUSED,
+            'confidential' => false,
+            'ref' => self::HOSTILE,
+        ], $arguments, 'free text defused, the allowed arguments as sent');
+    }
+
+    /**
+     * Settings that bypass the configuration: a write tool without an
+     * allowed declaration is left out of the guard's tool map, so the guard
+     * refuses it before the sanitizer; the read tool still runs.
+     */
+    public function testAWriteToolWithoutAnAllowedDeclarationIsNotAvailable(): void
+    {
+        $writeTools = [self::WRITE_TOOL => ['additional_project_arguments' => ['target_project_id'], 'free_text_arguments' => ['title']]];
+
+        $result = $this->refusedCall(self::WRITE_TOOL, ['project_id' => self::PROJECT_ID, 'title' => 'Fine'], writeTools: $writeTools);
+        self::assertSame('Tool "create_issue" is refused: it is not available in this run.', $result);
+
+        $this->mcp->reset();
+        $arguments = $this->callReachingTheServer(self::READ_TOOL, ['project_id' => self::PROJECT_ID, 'search' => self::HOSTILE], $writeTools);
+        self::assertSame(['project_id' => self::PROJECT_ID, 'search' => self::HOSTILE], $arguments);
     }
 
     /**
@@ -310,6 +378,9 @@ final class NeuronWriteToolsDatabaseTest extends KernelTestCase
                 'meta' => ['type' => 'object'],
                 'weight' => ['type' => 'integer'],
                 'confidential' => ['type' => 'boolean'],
+                'ref' => ['type' => 'string'],
+                'assignee_id' => ['type' => 'string'],
+                'draft' => ['type' => 'boolean'],
             ],
             'required' => ['project_id'],
         ]));

@@ -4,6 +4,28 @@
 
 All notable changes to this bundle. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/) and come from the Git tags.
 
+## [0.12.0] - 2026-12-15
+
+Every argument of a write tool of the answer agent is classified, and a call with any other argument is refused. Until now a write tool confined its project arguments and sanitized its free-text arguments, but any further argument the model added (an assignee, a confidentiality flag, a key the tool does not even declare) reached the tool raw. The new mandatory key `allowed_arguments` of each entry of `dmstr_webhook.answer.write_tools` lists the further arguments a call may carry; together with the mapped project argument, the additional project arguments and the free-text arguments it forms the complete list of argument names of the tool, and the tool argument guard of `dmstr/neuron-ai-bundle` 0.8 refuses a call with any other name before the tool runs and before any sanitizing. Read tools behave exactly as before. No public name, permission, route, table or migration changes; the process definition is unchanged. It is a minor release of a 0.x line with a breaking configuration change for applications that set `write_tools`.
+
+Upgrade notes (from 0.11.x):
+
+- **BREAKING**: `allowed_arguments` is mandatory for every entry of `write_tools`; a configuration without it fails the container build. Add it to every entry, with the arguments of the tool that are neither project nor free-text arguments and that the agent may pass (`[]` when there are none); any other argument now refuses the call. Allowed arguments are passed unsanitized and their values are not checked, so list an argument that carries rendered text as free text instead. Without `write_tools` nothing changes.
+- Requires `dmstr/neuron-ai-bundle` 0.8 or later where it is installed: the bundle declares a `conflict` with `<0.8`, and `^0.7` is no longer allowed. Without the package nothing changes; it stays a suggestion.
+- No migration and no redeploy of the process definition.
+
+### Added
+
+- The key `allowed_arguments` of an entry of `dmstr_webhook.answer.write_tools` (required list, `[]` is valid and differs from a missing key; constant `AnswerWriteTools::ALLOWED_ARGUMENTS`). The container build and a direct construction of `AnswerHandler` (`\InvalidArgumentException`) fail for an entry without it, a value that is not a list, an empty or non-string name, an allowed argument that is the tool's project argument, one of its additional project arguments or one of its free-text arguments (each argument has exactly one class), and, as before, an unknown key. The check runs with and without `dmstr/neuron-ai-bundle` (`AnswerWriteTools::violation()`).
+- `AnswerWriteTools::allowedArguments()`, the reader of the declared allowed arguments of one entry, null when the entry declares none.
+
+### Changed
+
+- `NeuronAnswerAgent` passes, per write tool, the union of its mapped project argument, its additional project arguments, its free-text arguments and its allowed arguments as the allowed argument names of `ToolArgumentGuard` (its fifth argument). A call of a write tool with any other argument, whatever its value (`null` and `false` included) and whether the tool's schema declares it or not, is refused before the rewriter with `Tool "<tool>" is refused: the argument "<argument>" is not accepted in this run.` (the name only when it is short and plain, never the value). A write tool whose settings carry no valid allowed declaration (possible only when they bypass the configuration) is left out of the guard's tool map and refused as `Tool "<tool>" is refused: it is not available in this run.`, also before the rewriter. Read tools get no name list and are called as before.
+- `FreeTextArgumentSanitizer` is unchanged in code; it only sees calls whose argument names passed the guard.
+- Composer: `dmstr/neuron-ai-bundle` `^0.8` as development requirement, `conflict` with `<0.8`, and the suggestion names version 0.8 or later (the first release whose tool argument guard takes allowed argument names); still never in `require`.
+- Tests: the kernel's `write_tools` carry `allowed_arguments`; `tests/Unit/Answer/Agent/Neuron/NeuronAnswerAgentToolGuardTest.php` runs the guard the agent builds through `GuardedTool` with a counting rewriter, and `tests/Integration/Answer/NeuronWriteToolsDatabaseTest.php` asserts against the fake MCP transport that an unclassified argument (an ordinary value, `false`, `null`, an undeclared key) never reaches `tools/call` and is refused by name without its value, that an allowed argument reaches the server unsanitized, and that a write tool without an allowed declaration is not available in the run.
+
 ## [0.11.1] - 2026-12-15
 
 ### Changed

@@ -14,7 +14,7 @@ use Dmstr\Webhook\Answer\AnswerSanitizer;
 
 /**
  * The input rewriter of the answer agent's tool calls (dmstr/neuron-ai-bundle
- * 0.7, {@see ToolInputRewriter}), built per run by {@see NeuronAnswerAgent}
+ * 0.8, {@see ToolInputRewriter}), built per run by {@see NeuronAnswerAgent}
  * from {@see AnswerAgentRequest::$writeTools}: the free-text arguments of a
  * write tool reach the tool only sanitized exactly like the posted answer
  * ({@see AnswerSanitizer::sanitize()}), because the target system executes
@@ -29,6 +29,14 @@ use Dmstr\Webhook\Answer\AnswerSanitizer;
  *    float, bool, a map, a nested list, a list with a non-string element)
  *    refuses the call. Every other argument, and the key set, stay as they
  *    are; an empty declaration changes nothing.
+ *
+ * It only ever sees calls the tool argument guard allowed: since 0.12.0 the
+ * guard refuses, before this rewriter, a call of a write tool that carries
+ * an argument outside the union of its project, additional project,
+ * free-text and allowed arguments, and a write tool without an allowed
+ * declaration altogether. The other arguments it leaves alone are
+ * therefore project arguments, checked by the guard, and allowed
+ * arguments, which reach the tool unsanitized by design.
  *
  * A refusal is a {@see ToolInputRefused} whose message names the tool and
  * the argument, never a value; the bundle returns it to the model as the

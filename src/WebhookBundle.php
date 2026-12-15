@@ -173,9 +173,11 @@ use function Symfony\Component\DependencyInjection\Loader\Configurator\tagged_it
  *    not published as parameters. The tool map is empty by default and the
  *    bundle ships no tool names: an empty map refuses every tool call of the
  *    agent. `write_tools` (empty by default, since 0.11.0) marks tools of the
- *    tool map as write tools, with their additional project arguments and
- *    their free-text arguments ({@see AnswerWriteTools}); it is validated in
- *    every form, with or without dmstr/neuron-ai-bundle.
+ *    tool map as write tools, with their additional project arguments,
+ *    their free-text arguments and (mandatory since 0.12.0) their allowed
+ *    arguments ({@see AnswerWriteTools}), one class per argument; a call of
+ *    a write tool with an argument of no class is refused. It is validated
+ *    in every form, with or without dmstr/neuron-ai-bundle.
  *  - `classifier.claim_lease`: seconds the claim of a classification attempt
  *    blocks other attempts (default {@see EventClassifier::DEFAULT_CLAIM_LEASE},
  *    longer than one model call, shorter than `catch_up.max_age`); bound to
@@ -197,6 +199,8 @@ use function Symfony\Component\DependencyInjection\Loader\Configurator\tagged_it
  *    (every autoconfigured {@see AnswerReplyPortInterface}, so a host adds
  *    its own); the bundle's {@see GitlabAnswerReplyPort} is registered
  *    exactly with the GitLab reply client, and removed with it.
+ *
+ * @phpstan-import-type ConfiguredWriteToolMap from AnswerWriteTools
  */
 final class WebhookBundle extends AbstractBundle
 {
@@ -341,7 +345,7 @@ final class WebhookBundle extends AbstractBundle
                             ->end()
                         ->end()
                         ->arrayNode('write_tools')
-                            ->info('Write tools of the answer agent: tool name => {additional_project_arguments: [...], free_text_arguments: [...]}, e.g. {"create_issue": {"free_text_arguments": ["title", "description"]}}. Every tool named here must be in tool_project_arguments. additional_project_arguments (optional, default []) are further arguments that name a project (e.g. target_project_id): each must be absent, null or the project of the event. free_text_arguments (required, [] is valid) are the arguments that carry free text: a string or a list of strings, sanitized like the posted answer before the tool runs; any other value refuses the call. List every free-text argument of the tool: an argument not listed is passed raw. Tool and argument names are kept verbatim. Empty by default: every tool of tool_project_arguments is a read tool, as before 0.11.0.')
+                            ->info('Write tools of the answer agent: tool name => {additional_project_arguments: [...], free_text_arguments: [...], allowed_arguments: [...]}, e.g. {"create_issue": {"free_text_arguments": ["title", "description"], "allowed_arguments": ["confidential"]}}. Every tool named here must be in tool_project_arguments. additional_project_arguments (optional, default []) are further arguments that name a project (e.g. target_project_id): each must be absent, null or the project of the event. free_text_arguments (required, [] is valid) are the arguments that carry free text: a string or a list of strings, sanitized like the posted answer before the tool runs; any other value refuses the call. allowed_arguments (required since 0.12.0, [] is valid) are the further arguments a call may carry; they reach the tool unsanitized and their values are not checked. Each argument has exactly one class: the project argument of tool_project_arguments, an additional project argument, a free-text argument or an allowed argument. A call with an argument of none of these classes is refused, whatever its value (null and false included) and whether the tool declares it or not. Tool and argument names are kept verbatim. Empty by default: every tool of tool_project_arguments is a read tool without a name check, as before 0.11.0.')
                             ->useAttributeAsKey('tool')
                             ->normalizeKeys(false)
                             ->arrayPrototype()
@@ -361,6 +365,15 @@ final class WebhookBundle extends AbstractBundle
                                         ->beforeNormalization()
                                             ->ifTrue(static fn (mixed $names): bool => !\is_array($names))
                                             ->then(self::invalidNameList('free_text_arguments is a list of argument names ([] for none)'))
+                                        ->end()
+                                        ->scalarPrototype()->end()
+                                    ->end()
+                                    ->arrayNode(AnswerWriteTools::ALLOWED_ARGUMENTS)
+                                        ->info('The further arguments a call may carry, neither project nor free-text arguments; passed unsanitized, their values unchecked. Required: [] declares that the tool has none. Any other argument refuses the call.')
+                                        ->isRequired()
+                                        ->beforeNormalization()
+                                            ->ifTrue(static fn (mixed $names): bool => !\is_array($names))
+                                            ->then(self::invalidNameList('allowed_arguments is a list of argument names ([] for none)'))
                                         ->end()
                                         ->scalarPrototype()->end()
                                     ->end()
@@ -461,7 +474,7 @@ final class WebhookBundle extends AbstractBundle
     }
 
     /**
-     * @param array{adapters: array<string, bool>, body_cap: int, rate_limit: int, catch_up: array{min_age: int, max_age: int}, classifier: array{claim_lease: int}, retention: array{days: int}, answer: array{claim_lease: int, max_attempts: int, retry_delay: int, tool_project_arguments: array<string, string>, write_tools: array<string, array{additional_project_arguments: list<string>, free_text_arguments: list<string>}>}} $config
+     * @param array{adapters: array<string, bool>, body_cap: int, rate_limit: int, catch_up: array{min_age: int, max_age: int}, classifier: array{claim_lease: int}, retention: array{days: int}, answer: array{claim_lease: int, max_attempts: int, retry_delay: int, tool_project_arguments: array<string, string>, write_tools: ConfiguredWriteToolMap}} $config
      */
     public function loadExtension(array $config, ContainerConfigurator $container, ContainerBuilder $builder): void
     {
@@ -558,7 +571,7 @@ final class WebhookBundle extends AbstractBundle
      * compile time ({@see ResolveAnswerWorkerPass}). The handlers are
      * autoconfigured, so FlowableBundle tags them for its runner.
      *
-     * @param array{claim_lease: int, max_attempts: int, retry_delay: int, tool_project_arguments: array<string, string>, write_tools: array<string, array{additional_project_arguments: list<string>, free_text_arguments: list<string>}>} $answer
+     * @param array{claim_lease: int, max_attempts: int, retry_delay: int, tool_project_arguments: array<string, string>, write_tools: ConfiguredWriteToolMap} $answer
      */
     private function loadAnswerWorker(array $answer, ContainerConfigurator $container, ContainerBuilder $builder): void
     {
