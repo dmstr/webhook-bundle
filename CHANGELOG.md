@@ -9,7 +9,7 @@ All notable changes to this bundle. The format follows [Keep a Changelog](https:
 ### Changed
 
 - Requires `dmstr/flowable-bundle` `^0.21.0`; `^0.18.0` and `^0.19.0` are no longer allowed. 0.21.0 is the first release that installs next to `dmstr/openapi-json-schema-bundle` 0.7, which `dmstr/api-configuration-bundle` requires from its next release on. The bundle's code is unchanged.
-- Development: `dmstr/openapi-json-schema-bundle` is required as `^0.7.0` instead of `^0.6.0` (`require-dev`).
+- Development: `dmstr/openapi-json-schema-bundle` is required as `^0.7.0` instead of `^0.6.0` (`require-dev`). The test matrix runs against `dmstr/flowable-bundle` 0.21.0 instead of 0.18.0 and 0.19.0.
 
 ## [0.11.0] - 2026-12-14
 
