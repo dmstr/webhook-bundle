@@ -8,7 +8,7 @@ Incoming webhooks for Symfony and API Platform. Each source gets an endpoint `/w
 
 ## Installation
 
-Requirements: PHP >= 8.5, Symfony 7.4 with SecurityBundle and Messenger, API Platform 4.4, Doctrine ORM 3 with DBAL 3 (3.8 or later) on PostgreSQL or MySQL 8, [dmstr/api-platform-utils-bundle](https://github.com/dmstr/api-platform-utils-bundle) ^0.11, [dmstr/api-configuration-bundle](https://github.com/dmstr/api-configuration-bundle) ^0.9 (with [dmstr/openapi-json-schema-bundle](https://github.com/dmstr/openapi-json-schema-bundle)) and [dmstr/flowable-bundle](https://github.com/dmstr/flowable-bundle) ^0.21. Optional packages (MonologBundle, the GitLab API client, [dmstr/neuron-ai-bundle](https://github.com/dmstr/neuron-ai-bundle), symfony/mcp-bundle) are listed in [docs/installation.md](docs/installation.md#requirements).
+Requirements: PHP >= 8.5, Symfony 7.4 with SecurityBundle and Messenger, API Platform 4.4, Doctrine ORM 3 with DBAL 3 (3.8 or later) on PostgreSQL or MySQL 8, [dmstr/api-platform-utils-bundle](https://github.com/dmstr/api-platform-utils-bundle) ^0.12, [dmstr/api-configuration-bundle](https://github.com/dmstr/api-configuration-bundle) ^0.9 (with [dmstr/openapi-json-schema-bundle](https://github.com/dmstr/openapi-json-schema-bundle)) and [dmstr/flowable-bundle](https://github.com/dmstr/flowable-bundle) ^0.24. Optional packages (MonologBundle, the GitLab API client, [dmstr/neuron-ai-bundle](https://github.com/dmstr/neuron-ai-bundle), symfony/mcp-bundle) are listed in [docs/installation.md](docs/installation.md#requirements).
 
 ```bash
 composer require dmstr/webhook-bundle
