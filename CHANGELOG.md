@@ -4,7 +4,7 @@
 
 All notable changes to this bundle. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/) and come from the Git tags.
 
-## [Unreleased]
+## [0.13.0] - 2026-12-21
 
 ### Changed
 
@@ -450,7 +450,8 @@ Initial public release.
 - `Adapter\StandardWebhooksParser` takes an optional PSR-20 clock (`?Psr\Clock\ClockInterface`) for the server time of its replay window and falls back to the system time without one; the bundle wires the host's service `clock` when it exists (optional reference, so the container builds without `symfony/clock`). `psr/clock` is a new requirement.
 - `symfony/cache` moved from `require` to `suggest`: the rate limiter uses the pool `cache.rate_limiter` of FrameworkBundle, which installs `symfony/cache` itself.
 
-[Unreleased]: https://github.com/dmstr/webhook-bundle/compare/0.12.0...HEAD
+[Unreleased]: https://github.com/dmstr/webhook-bundle/compare/0.13.0...HEAD
+[0.13.0]: https://github.com/dmstr/webhook-bundle/releases/tag/0.13.0
 [0.12.0]: https://github.com/dmstr/webhook-bundle/releases/tag/0.12.0
 [0.11.1]: https://github.com/dmstr/webhook-bundle/releases/tag/0.11.1
 [0.11.0]: https://github.com/dmstr/webhook-bundle/releases/tag/0.11.0
