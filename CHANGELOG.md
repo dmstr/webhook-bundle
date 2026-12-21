@@ -8,6 +8,7 @@ All notable changes to this bundle. The format follows [Keep a Changelog](https:
 
 ### Changed
 
+- Requires `dmstr/api-platform-utils-bundle` `^0.12.0` (was `^0.11`) and `dmstr/flowable-bundle` `^0.24.0` (was `^0.21.0`), the first flowable release that allows it; the dev requirement `dmstr/neuron-ai-bundle` moves to `^0.9` (was `^0.8`) for the same reason. The 0.11 line of api-platform-utils-bundle and flowable-bundle 0.21 to 0.23 are no longer allowed. api-platform-utils-bundle 0.12.0 adds the invalidation of the cached OpenAPI document and fixes the UUID lookups on PostgreSQL; flowable-bundle 0.22.0 and 0.23.0 come along, see their changelogs.
 - README restructured into Introduction, Installation, Configuration, Usage and Features; the details moved to `docs/`, one file per feature (installation, configuration, permissions, architecture, resources, intake, adapters, process start, classifier, answer worker, delivery handlers, GitLab reply client, retention, MCP tools, logging and proxies, console commands, upgrading, development, roadmap). The upgrade steps live in `docs/upgrading.md`, the list of what is not built yet in `docs/roadmap.md`.
 - The permission contract is described without depending on a specific platform: the container tag `za7_core.permission` is a plain string a voter may collect, and `docs/permissions.md` shows a minimal voter.
 - `docs/architecture.md` is new: the request flow as a diagram, the asynchronous parts with their handlers and failure listeners, the compile-time decisions and the event statuses.
