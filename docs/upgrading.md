@@ -6,6 +6,10 @@
 
 Steps for the releases that need action. All other changes are listed in the [CHANGELOG](../CHANGELOG.md).
 
+## 0.12.x to 0.13.0
+
+0.13.0 requires `dmstr/api-platform-utils-bundle` `^0.12.0` and `dmstr/flowable-bundle` `^0.24.0`; the 0.11 line of api-platform-utils-bundle and flowable-bundle 0.21 to 0.23 are no longer allowed, because flowable-bundle 0.24.0 is the first release that installs next to api-platform-utils-bundle 0.12. Where `dmstr/neuron-ai-bundle` is installed, raise it to `^0.9` for the same reason. Raise the constraints where the application requires these packages itself; flowable-bundle 0.22.0 and 0.23.0 come along, see their upgrade notes.
+
 ## 0.11.x to 0.12.0
 
 0.12.0 refuses every argument of a [write tool](answer-worker.md#write-tools) that the configuration does not classify. Read the upgrade notes of 0.12.0 in [CHANGELOG.md](../CHANGELOG.md). In short:
